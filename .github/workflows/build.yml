@@ -1,0 +1,30 @@
+name: build-windows-exe
+on:
+  push: {branches: [main]}
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: Install
+        run: python -m pip install -e . pytest pyinstaller
+      - name: Tests
+        run: python -m pytest -q
+      - name: GUI smoke test (source)
+        run: python run_gui.py --smoke
+        env: {PATCHPILOT_SMOKE_OUT: smoke-src.txt}
+      - name: Build exe
+        run: pyinstaller --noconsole --onefile --name PatchPilot --collect-all mcp --collect-all uvicorn run_gui.py
+      - name: GUI smoke test (built exe)
+        shell: pwsh
+        run: |
+          $env:PATCHPILOT_SMOKE_OUT = "smoke-exe.txt"
+          $p = Start-Process dist\PatchPilot.exe -ArgumentList "--smoke" -Wait -PassThru
+          Get-Content smoke-exe.txt
+          if ($p.ExitCode -ne 0) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        with: {name: PatchPilot-windows, path: dist/PatchPilot.exe}
