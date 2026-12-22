@@ -3,6 +3,8 @@ on:
   push: {branches: [main]}
   pull_request:
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -27,4 +29,12 @@ jobs:
           Get-Content smoke-exe.txt
           if ($p.ExitCode -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
+        continue-on-error: true
         with: {name: PatchPilot-windows, path: dist/PatchPilot.exe}
+      - name: Publish release (works even when artifact storage is full)
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          gh release create latest dist/PatchPilot.exe --title "PatchPilot (latest build)" --notes "Built by CI from ${{ github.sha }}"
