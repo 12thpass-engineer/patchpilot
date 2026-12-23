@@ -127,6 +127,8 @@ class Vault:
         os.replace(tmp, self.path)                              # atomic; the file inherits the owner-only folder ACL
 
     # hosts: meta (safe to show AI) + secret (never leaves vault)
+    _UNSET = object()
+
     def add_host(self, name, address, kind, user, port=22, password=None, key_pem=None, notes="", extra=None):
         if kind not in ("debian", "fedora", "proxmox", "openwrt", "docker", "portainer"):
             raise VaultError("kind must be debian|fedora|proxmox|openwrt|docker|portainer")
@@ -135,6 +137,45 @@ class Vault:
                                     "notes": notes, "password": password, "key_pem": key_pem,
                                     "fingerprint": None, "last_scan": None, "extra": extra or {}}
         self.save()
+
+    def update_host(self, name, address=None, user=None, port=None, password=_UNSET, key_pem=_UNSET, notes=None, extra=None):
+        with self.lock:
+            h = self.host(name)
+            endpoint_changed = False
+            if address is not None and address != h["address"]:
+                h["address"] = address
+                endpoint_changed = True
+            if port is not None and int(port) != h["port"]:
+                h["port"] = int(port)
+                endpoint_changed = True
+            if endpoint_changed:
+                h["fingerprint"] = None
+            if user is not None:
+                h["user"] = user
+            if notes is not None:
+                h["notes"] = notes
+            if password is not self._UNSET:
+                h["password"] = password
+            if key_pem is not self._UNSET:
+                h["key_pem"] = key_pem
+            if extra:
+                h.setdefault("extra", {}).update(extra)
+        self.log(f"host updated: {name}")
+
+    def add_memory(self, note: str):
+        text = (note or "").strip()
+        if not text:
+            raise VaultError("note cannot be empty")
+        with self.lock:
+            self.data["memory"].append(text)
+        self.log("memory note added")
+
+    def delete_memory(self, index: int):
+        with self.lock:
+            if not (0 <= index < len(self.data["memory"])):
+                raise VaultError("invalid memory note index")
+            self.data["memory"].pop(index)
+        self.log("memory note removed")
 
     def host(self, name):
         try: return self.data["hosts"][name]

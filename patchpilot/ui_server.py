@@ -1,0 +1,1027 @@
+"""Authenticated local HTTP UI server (pure ASGI + uvicorn) and AppController for the PatchPilot desktop UI.
+
+Security guarantees:
+- Binds strictly to 127.0.0.1 on an ephemeral port (separate from the MCP server on 8765).
+- Per-launch 256-bit cryptographic UI session token required for `/` (?token=...) and every `/api/*` call (X-PP-Token).
+- Host and Origin headers are strictly validated against 127.0.0.1:<port> to block DNS rebinding and CSRF.
+- Host passwords and SSH private keys are write-only and NEVER serialized in any API response.
+"""
+import asyncio, concurrent.futures, json, logging, mimetypes, os, secrets, socket, sys, threading, time
+import urllib.parse
+from .vault import Vault, VaultError
+from . import engine, mcp_server, ssh, theme
+
+log = logging.getLogger("patchpilot.ui")
+
+APPDIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
+VAULT_PATH = os.path.join(APPDIR, "vault.pp")
+LOG_PATH = os.path.join(APPDIR, "patchpilot.log")
+APPROVAL_TTL = 900
+AUTO_SCAN_HOURS = 6
+
+TYPES = [
+    {"id": "proxmox", "kind": "proxmox", "title": "Proxmox host",
+     "desc": "Hypervisor. Auto-discover and patch LXC containers through it."},
+    {"id": "openwrt", "kind": "openwrt", "title": "OpenWrt router",
+     "desc": "Routers and access points running OpenWrt (opkg)."},
+    {"id": "debian", "kind": "debian", "title": "Debian",
+     "desc": "Debian server or container (apt + OSV CVE lookup)."},
+    {"id": "ubuntu", "kind": "debian", "title": "Ubuntu",
+     "desc": "Ubuntu server or container (apt + OSV CVE lookup)."},
+    {"id": "fedora", "kind": "fedora", "title": "Fedora",
+     "desc": "Fedora server or workstation (dnf + security advisories)."},
+    {"id": "docker", "kind": "docker", "title": "Docker host",
+     "desc": "Compose stacks and registry image digest update checks."},
+    {"id": "portainer", "kind": "portainer", "title": "Portainer",
+     "desc": "Read-only inventory through the Portainer API."},
+]
+
+
+def web_dir():
+    """Locate bundled web UI assets in both dev/editable installs and PyInstaller --onefile builds."""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "patchpilot", "web"))
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(here, "web"))
+    for p in candidates:
+        if os.path.isdir(p):
+            return p
+    return candidates[-1]
+
+
+def client_configs(url, tok, name="patchpilot"):
+    """Ready-to-paste client configuration snippets for each AI tool."""
+    hdr = f"Bearer {tok}"
+    return {
+        "Antigravity": {
+            "hint": "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers.",
+            "text": json.dumps({"mcpServers": {name: {"serverUrl": url, "headers": {"Authorization": hdr}}}}, indent=2),
+        },
+        "Claude Code": {
+            "hint": "Run this in a terminal:",
+            "text": f'claude mcp add --transport http {name} {url} --header "Authorization: {hdr}"',
+        },
+        "Other / generic": {
+            "hint": "Any client that supports Streamable HTTP MCP servers:",
+            "text": f"URL:      {url}\nHeader:   Authorization: {hdr}",
+        },
+    }
+
+
+def _free_local_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class AppController:
+    """Owns vault lifecycle, MCP server handle, background jobs, live logs, and UI state."""
+
+    def __init__(self, vault_path=None, appdir=None, smoke=False, enable_timers=True):
+        self.smoke = smoke
+        self.appdir = appdir or APPDIR
+        self.vault_path = vault_path or os.path.join(self.appdir, "vault.pp")
+        self.log_path = os.path.join(self.appdir, "patchpilot.log")
+        self.settings = {"theme": "dark", "onboarded": True} if smoke else theme.load_settings(self.appdir)
+        self.v = Vault(self.vault_path)
+        self.srv = None
+        self._lock = threading.RLock()
+        self._lh = False
+        self._log_seq = 0
+        self.logbuf = []
+        self.snaprows = []
+        self.snap_status = ""
+        self.busy = {}
+        self._busy_id = 0
+        self.last_active = time.time()
+        self._stop = threading.Event()
+        self._auto_started = False
+        self._attach_log_listener()
+
+        if enable_timers and not smoke:
+            threading.Thread(target=self._watchdog_loop, daemon=True).start()
+
+    def _attach_log_listener(self):
+        if not self._lh:
+            self.v.listeners.append(self.add_log)
+            self._lh = True
+
+    def touch(self):
+        self.last_active = time.time()
+
+    def save_settings(self):
+        if not self.smoke and "PATCHPILOT_SMOKE_OUT" not in os.environ:
+            theme.save_settings(self.appdir, self.settings)
+
+    def add_log(self, host, level, text):
+        tag = level if level in ("info", "dim", "warn", "bad") else "info"
+        with self._lock:
+            self._log_seq += 1
+            self.logbuf.append({
+                "seq": self._log_seq,
+                "ts": time.strftime("%H:%M:%S"),
+                "host": "app" if host == "*" else str(host),
+                "level": tag,
+                "text": str(text),
+            })
+            if len(self.logbuf) > 500:
+                self.logbuf = self.logbuf[-500:]
+
+    def clear_logs(self):
+        with self._lock:
+            self.logbuf = []
+
+    def _start_busy(self, label):
+        with self._lock:
+            self._busy_id += 1
+            bid = self._busy_id
+            self.busy[bid] = label
+            return bid
+
+    def _end_busy(self, bid):
+        with self._lock:
+            self.busy.pop(bid, None)
+
+    def _run_bg(self, label, fn):
+        bid = self._start_busy(label)
+
+        def worker():
+            try:
+                fn()
+            except Exception as e:
+                log.exception("background task '%s' failed", label)
+                self.add_log("*", "bad", f"{label} failed: {e}")
+            finally:
+                self._end_busy(bid)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_mcp(self):
+        self._attach_log_listener()
+        if self.srv is None:
+            self.srv = mcp_server.serve_in_thread(self.v)
+            threading.Thread(target=lambda: mcp_server.wait_ready(self.srv), daemon=True).start()
+        if not self._auto_started and not self.smoke:
+            self._auto_started = True
+            threading.Thread(target=self._auto_scan_loop, daemon=True).start()
+
+    def _watchdog_loop(self):
+        while not self._stop.wait(15):
+            try:
+                mins = int(self.settings.get("autolock", 30))
+                if not self.v.locked and mins > 0 and time.time() - self.last_active > mins * 60:
+                    self.lock()
+            except Exception:
+                pass
+
+    def _auto_scan_loop(self):
+        if self._stop.wait(60):
+            return
+        while not self._stop.is_set():
+            if not self.v.locked:
+                names = list(self.v.data["hosts"])
+                if names:
+                    self.scan_hosts(names)
+            if self._stop.wait(AUTO_SCAN_HOURS * 3600):
+                break
+
+    def shutdown(self):
+        self._stop.set()
+        ssh.close_all()
+        if self.srv is not None and getattr(self.srv, "server", None) is not None:
+            try:
+                self.srv.should_exit = True
+            except Exception:
+                pass
+
+    # ---------- Vault lifecycle
+    def create_vault(self, pw: str):
+        os.makedirs(os.path.dirname(os.path.abspath(self.vault_path)), exist_ok=True)
+        self.v.create(pw)
+        self.touch()
+        self.start_mcp()
+        self.add_log("*", "info", "vault created and unlocked")
+
+    def unlock_vault(self, pw: str):
+        self.v.unlock(pw)
+        self.touch()
+        self.start_mcp()
+        self.add_log("*", "info", "vault unlocked")
+
+    def lock(self):
+        if not self.v.locked:
+            self.v.lock_now()
+            ssh.close_all()
+            with self._lock:
+                self.snaprows = []
+                self.snap_status = ""
+            log.info("vault locked")
+            self.add_log("*", "warn", "vault locked; MCP requests now return HTTP 503")
+
+    def require_unlocked(self):
+        if self.v.locked:
+            raise VaultError("Vault is locked")
+
+    # ---------- Ordered hosts & secret-free state serialization
+    def _ordered_host_names(self):
+        hosts = self.v.data["hosts"]
+        out = []
+        for n, h in hosts.items():
+            if not h.get("extra", {}).get("parent"):
+                out.append(n)
+                out.extend(engine.guests_of(self.v, n))
+        for n in hosts:
+            if n not in out:
+                out.append(n)
+        return out
+
+    @staticmethod
+    def _auth_type(h):
+        ex = h.get("extra", {})
+        if ex.get("via") == "pct":
+            return "pct"
+        if h["kind"] == "portainer":
+            return "apikey"
+        if h.get("key_pem"):
+            return "key"
+        return "password"
+
+    def get_state(self, since_log_seq=0):
+        mcp_info = {"running": False, "url": "", "error": None}
+        if self.srv is not None:
+            mcp_info = {
+                "running": bool(self.srv.running),
+                "url": getattr(self.srv, "url", ""),
+                "error": self.srv.error,
+            }
+
+        with self._lock:
+            logs = [x for x in self.logbuf if x["seq"] > since_log_seq] if since_log_seq else list(self.logbuf)
+            log_seq = self._log_seq
+            busy_list = list(self.busy.values())
+            snaps = list(self.snaprows)
+            snap_status = self.snap_status
+
+        base = {
+            "locked": self.v.locked,
+            "vault_exists": os.path.exists(self.vault_path),
+            "onboarded": bool(self.settings.get("onboarded", False)),
+            "theme": self.settings.get("theme", "dark"),
+            "autolock": int(self.settings.get("autolock", 30)),
+            "vault_path": self.vault_path,
+            "log_path": self.log_path,
+            "mcp": mcp_info,
+            "types": TYPES,
+            "busy": busy_list,
+            "log_seq": log_seq,
+            "logs": logs,
+        }
+        if self.v.locked:
+            return base
+
+        now = time.time()
+        with self.v.lock:
+            hosts_out = []
+            for n in self._ordered_host_names():
+                h = self.v.data["hosts"][n]
+                ex = h.get("extra", {})
+                hosts_out.append({
+                    "name": n,
+                    "address": h["address"],
+                    "kind": h["kind"],
+                    "label": ex.get("label") or h["kind"],
+                    "user": h["user"],
+                    "port": h["port"],
+                    "notes": h.get("notes", ""),
+                    "fingerprint": h.get("fingerprint"),
+                    "auth_type": self._auth_type(h),
+                    "parent": ex.get("parent"),
+                    "vmid": ex.get("vmid"),
+                    "via": ex.get("via"),
+                    "snapshot": bool(ex.get("snapshot", True)) if ex.get("parent") else False,
+                    "tls_insecure": bool(ex.get("tls_insecure", False)),
+                    "last_scan": h.get("last_scan"),
+                })
+
+            pending_out = []
+            for pid, p in reversed(list(self.v.data["pending"].items())):
+                h = self.v.data["hosts"].get(p["host"], {})
+                ex = h.get("extra", {})
+                status = p["status"]
+                rem = max(0, APPROVAL_TTL - int(now - p["t"])) if status == "pending" else 0
+                if status == "pending" and rem == 0:
+                    status = "expired"
+                pending_out.append({
+                    "id": pid,
+                    "host": p["host"],
+                    "action": p.get("action", "patch"),
+                    "by": p.get("by") or "you",
+                    "cmd": p["cmd"],
+                    "warn": p.get("warn", ""),
+                    "status": status,
+                    "t": p["t"],
+                    "expires_in": rem,
+                    "snapshot": p.get("snapshot", ""),
+                    "tail": p.get("tail", ""),
+                    "will_snapshot": bool(ex.get("parent") and ex.get("snapshot", True) and p.get("action") != "reboot"),
+                    "parent": ex.get("parent"),
+                })
+
+            agents_out = []
+            for key, a in self.v.data["agents"].items():
+                if a["name"] in ("chat", "selftest", "ci"):
+                    continue
+                agents_out.append({
+                    "id": key,
+                    "name": a["name"],
+                    "policy": a.get("policy", "approve"),
+                    "hosts": a["hosts"],
+                    "expires": a["expires"],
+                    "expired": a["expires"] <= now,
+                })
+
+            alerts_out = [
+                {"idx": i, "t": a["t"], "host": a["host"], "level": a["level"], "msg": a["msg"], "ack": bool(a.get("ack"))}
+                for i, a in enumerate(self.v.data["alerts"])
+            ]
+            alerts_out.reverse()
+
+            memory_out = [{"idx": i, "text": m} for i, m in enumerate(self.v.data["memory"])]
+            audit_out = list(reversed(self.v.data["audit"][-150:]))
+
+        base.update({
+            "hosts": hosts_out,
+            "pending": pending_out,
+            "agents": agents_out,
+            "alerts": alerts_out,
+            "memory": memory_out,
+            "audit": audit_out,
+            "snapshots": snaps,
+            "snap_status": snap_status,
+        })
+        return base
+
+    # ---------- Domain actions
+    def update_settings(self, data: dict):
+        changed = False
+        if "theme" in data and data["theme"] in theme.PALETTES:
+            self.settings["theme"] = data["theme"]
+            changed = True
+        if "autolock" in data:
+            self.settings["autolock"] = max(0, min(240, int(data["autolock"])))
+            changed = True
+        if "onboarded" in data:
+            self.settings["onboarded"] = bool(data["onboarded"])
+            changed = True
+        if changed:
+            self.save_settings()
+
+    def add_host(self, data: dict):
+        self.require_unlocked()
+        tid = (data.get("type_id") or data.get("kind") or "").strip()
+        type_meta = next((t for t in TYPES if t["id"] == tid), None)
+        kind = type_meta["kind"] if type_meta else tid
+        name = (data.get("name") or "").strip()
+        addr = (data.get("address") or "").strip()
+        if not name or not addr:
+            raise VaultError("Name and address are required")
+        if name in self.v.data["hosts"]:
+            raise VaultError(f"A machine named '{name}' already exists")
+        password = data.get("password") or None
+        key_pem = data.get("key_pem") or None
+        if not password and not key_pem:
+            raise VaultError("Enter a password / API key, or choose an SSH key file")
+        user = (data.get("user") or "root").strip() or "root"
+        port = int(data.get("port") or 22)
+        notes = (data.get("notes") or "").strip()
+        extra = {"label": tid} if (type_meta and tid != kind) else {}
+        if kind == "portainer":
+            extra["tls_insecure"] = bool(data.get("tls_insecure"))
+        self.v.add_host(name, addr, kind, user, port, password, key_pem, notes, extra=extra)
+        self.v.log(f"host added: {name} ({kind})")
+        if data.get("scan_now", True):
+            adopt = bool(data.get("adopt_key")) and not key_pem and kind != "portainer"
+            self.scan_hosts([name], adopt_key=adopt)
+        return name
+
+    def edit_host(self, name: str, data: dict):
+        self.require_unlocked()
+        kw = {}
+        for f in ("address", "user", "notes"):
+            if f in data and data[f] is not None:
+                kw[f] = str(data[f]).strip()
+        if "port" in data and data["port"] not in (None, ""):
+            kw["port"] = int(data["port"])
+        if data.get("password"):
+            kw["password"] = data["password"]
+        if data.get("key_pem"):
+            kw["key_pem"] = data["key_pem"]
+            if data.get("clear_password"):
+                kw["password"] = None
+        extra = {}
+        if "tls_insecure" in data:
+            extra["tls_insecure"] = bool(data["tls_insecure"])
+        if "snapshot" in data and self.v.host(name).get("extra", {}).get("parent"):
+            extra["snapshot"] = bool(data["snapshot"])
+        if extra:
+            kw["extra"] = extra
+        self.v.update_host(name, **kw)
+
+    def remove_hosts(self, names: list):
+        self.require_unlocked()
+        removed = []
+        with self.v.lock:
+            for n in names:
+                if n in self.v.data["hosts"]:
+                    del self.v.data["hosts"][n]
+                    removed.append(n)
+        if removed:
+            self.v.log(f"removed host(s): {', '.join(removed)}")
+        return removed
+
+    def scan_hosts(self, names: list, adopt_key=False):
+        self.require_unlocked()
+        valid = [n for n in names if n in self.v.data["hosts"]]
+        if not valid:
+            return
+
+        def task():
+            def one(n):
+                try:
+                    engine.scan_host(self.v, n)
+                    if adopt_key:
+                        try:
+                            engine.adopt_key(self.v, n)
+                            self.v.emit(n, "switched to PatchPilot SSH key; password forgotten", "info")
+                        except Exception as e:
+                            self.v.emit(n, f"kept password (SSH key adopt skipped: {e})", "warn")
+                except Exception as e:
+                    log.warning("scan %s failed: %s", n, e)
+                    self.v.emit(n, f"scan failed: {e}", "bad")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                list(ex.map(one, valid))
+
+        label = f"Scanning {valid[0]}" if len(valid) == 1 else f"Scanning {len(valid)} machines..."
+        self._run_bg(label, task)
+
+    def discover_lxc(self, names: list):
+        self.require_unlocked()
+        parents = [n for n in names if n in self.v.data["hosts"] and self.v.host(n)["kind"] == "proxmox"]
+        if not parents:
+            raise VaultError("Select a Proxmox host first")
+
+        def task():
+            for n in parents:
+                try:
+                    res = engine.discover_lxc(self.v, n)
+                    added = sum(r["result"] == "added" for r in res)
+                    self.v.emit(n, f"LXC discovery: {len(res)} checked, {added} added", "info")
+                except Exception as e:
+                    self.v.emit(n, f"LXC discovery failed: {e}", "bad")
+
+        self._run_bg(f"Discovering LXCs on {', '.join(parents)}...", task)
+
+    def set_snapshot_policy(self, names: list, on: bool):
+        self.require_unlocked()
+        guests = [n for n in names if n in self.v.data["hosts"] and self.v.host(n).get("extra", {}).get("parent")]
+        if not guests:
+            raise VaultError("Select one or more Proxmox LXC containers")
+        engine.set_snapshots(self.v, guests, bool(on))
+        return guests
+
+    def adopt_keys(self, names: list):
+        self.require_unlocked()
+        valid = [n for n in names if n in self.v.data["hosts"]]
+        if not valid:
+            raise VaultError("Select a machine first")
+
+        def task():
+            for n in valid:
+                try:
+                    engine.adopt_key(self.v, n)
+                    self.v.emit(n, "now using a PatchPilot Ed25519 SSH key; password forgotten", "info")
+                except Exception as e:
+                    self.v.emit(n, f"SSH key switch failed: {e}", "bad")
+
+        self._run_bg(f"Installing SSH key on {', '.join(valid)}...", task)
+
+    def request_patch(self, names: list):
+        self.require_unlocked()
+        queued, errors = [], []
+        for n in names:
+            try:
+                queued.append(engine.request_patch(self.v, n, "you"))
+            except VaultError as e:
+                errors.append(f"{n}: {e}")
+        self.v.save()
+        return {"queued": queued, "errors": errors}
+
+    def request_patch_all_guests(self, parent_name: str):
+        self.require_unlocked()
+        res = engine.request_patch_all(self.v, parent_name, "you")
+        self.v.save()
+        return res
+
+    def request_reboot(self, names: list):
+        self.require_unlocked()
+        queued, errors = [], []
+        for n in names:
+            try:
+                queued.append(engine.request_reboot(self.v, n, "you"))
+            except VaultError as e:
+                errors.append(f"{n}: {e}")
+        self.v.save()
+        return {"queued": queued, "errors": errors}
+
+    def patch_now(self, names: list):
+        self.require_unlocked()
+        valid = [n for n in names if n in self.v.data["hosts"]]
+        if not valid:
+            raise VaultError("Select a machine first")
+
+        def task():
+            for n in valid:
+                try:
+                    aid = engine.request_patch(self.v, n, "you")
+                    engine.approve(self.v, aid)
+                except Exception as e:
+                    self.v.emit(n, f"patch failed: {e}", "bad")
+
+        self._run_bg(f"Patching {', '.join(valid)}...", task)
+
+    def approve_ids(self, ids: list):
+        self.require_unlocked()
+        valid = [k for k in ids if k in self.v.data["pending"] and self.v.data["pending"][k]["status"] == "pending"]
+        if not valid:
+            raise VaultError("No pending requests selected")
+
+        def task():
+            for k in valid:
+                try:
+                    engine.approve(self.v, k)
+                except Exception as e:
+                    host = self.v.data["pending"].get(k, {}).get("host", k)
+                    self.v.emit(host, f"approval {k} failed: {e}", "bad")
+
+        self._run_bg(f"Running {len(valid)} approved request(s)...", task)
+
+    def reject_ids(self, ids: list):
+        self.require_unlocked()
+        removed = 0
+        with self.v.lock:
+            for k in ids:
+                if self.v.data["pending"].pop(k, None) is not None:
+                    removed += 1
+        if removed:
+            self.v.log(f"{removed} pending action(s) rejected")
+        return removed
+
+    def clear_finished_approvals(self):
+        self.require_unlocked()
+        now = time.time()
+        with self.v.lock:
+            done_keys = [
+                k for k, p in self.v.data["pending"].items()
+                if p["status"] != "pending" or (now - p["t"] > APPROVAL_TTL)
+            ]
+            for k in done_keys:
+                del self.v.data["pending"][k]
+        self.v.save()
+        return len(done_keys)
+
+    def find_snapshots(self):
+        self.require_unlocked()
+        parents = [n for n, h in self.v.data["hosts"].items() if h["kind"] == "proxmox"]
+        if not parents:
+            raise VaultError("No Proxmox host added yet")
+
+        def task():
+            try:
+                rows = engine.list_snapshots(self.v, parents)
+                mine = sum(1 for r in rows if r["ours"])
+                with self._lock:
+                    self.snaprows = rows
+                    self.snap_status = f"{len(rows)} found: {mine} by PatchPilot, {len(rows) - mine} yours (protected)"
+            except Exception as e:
+                with self._lock:
+                    self.snap_status = f"Could not list snapshots: {e}"
+                self.v.emit("*", f"snapshot scan failed: {e}", "bad")
+
+        self._run_bg("Finding Proxmox snapshots...", task)
+
+    def delete_snapshots(self, items: list):
+        self.require_unlocked()
+        pairs = [(str(g), str(s)) for g, s in items]
+        if not pairs:
+            raise VaultError("Select snapshots to delete first")
+
+        def task():
+            res = engine.delete_snapshots(self.v, pairs)
+            deleted_keys = {k for k, v in res.items() if v == "deleted"}
+            with self._lock:
+                self.snaprows = [r for r in self.snaprows if f"{r['guest']}/{r['snap']}" not in deleted_keys]
+                ok = len(deleted_keys)
+                self.snap_status = f"Deleted {ok} of {len(res)} snapshot(s)"
+
+        self._run_bg(f"Deleting {len(pairs)} snapshot(s)...", task)
+
+    def create_agent(self, data: dict):
+        self.require_unlocked()
+        tool = (data.get("tool") or "Antigravity").strip()
+        name = tool.lower().replace(" / generic", "").replace(" ", "-")
+        raw_hosts = (data.get("hosts") or "*").strip()
+        hosts = "*" if raw_hosts in ("", "*") else [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        days = max(1, min(365, int(data.get("days") or 90)))
+        policy = data.get("policy") or "approve"
+        tok = self.v.create_agent(name, hosts, days, policy)
+        url = getattr(self.srv, "url", f"http://127.0.0.1:{mcp_server.DEFAULT_PORT}/mcp")
+        cfgs = client_configs(url, tok)
+        test_ok, test_msg = (False, "MCP server not ready")
+        if self.srv is not None and self.srv.running:
+            test_ok, test_msg = mcp_server.self_test(url, tok)
+        return {"token_created": True, "configs": cfgs, "self_test": {"ok": test_ok, "detail": test_msg}}
+
+    def set_agent_policy(self, key: str, policy: str):
+        self.require_unlocked()
+        if key not in self.v.data["agents"]:
+            raise VaultError("Unknown AI app token")
+        self.v.set_policy(key, policy)
+
+    def revoke_agent(self, key: str):
+        self.require_unlocked()
+        with self.v.lock:
+            a = self.v.data["agents"].pop(key, None)
+        if a:
+            self.v.log(f"agent revoked: {a['name']}")
+
+    def mcp_self_test(self):
+        self.require_unlocked()
+        if self.srv is None or not self.srv.running:
+            return {"ok": False, "detail": self.srv.error if self.srv and self.srv.error else "MCP server not running"}
+        tok = self.v.create_agent("selftest", [], 1, "readonly")
+        try:
+            ok, detail = mcp_server.self_test(self.srv.url, tok)
+            return {"ok": ok, "detail": detail, "url": self.srv.url}
+        finally:
+            self.v.revoke_agent("selftest")
+
+    def ack_alerts(self, idx=None):
+        self.require_unlocked()
+        with self.v.lock:
+            if idx is None:
+                for a in self.v.data["alerts"]:
+                    a["ack"] = True
+            elif 0 <= int(idx) < len(self.v.data["alerts"]):
+                self.v.data["alerts"][int(idx)]["ack"] = True
+        self.v.save()
+
+
+# ---------- Pure ASGI Local UI Server ----------
+def build_asgi(ctrl: AppController, ui_token: str, port: int):
+    expected_host = f"127.0.0.1:{port}"
+    expected_origin = f"http://127.0.0.1:{port}"
+    assets_root = web_dir()
+    csp = (
+        "default-src 'self'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'none'"
+    )
+
+    async def send_bytes(send, status: int, body: bytes, content_type: str):
+        headers = [
+            (b"content-type", content_type.encode()),
+            (b"cache-control", b"no-store"),
+            (b"x-content-type-options", b"nosniff"),
+            (b"content-security-policy", csp.encode()),
+        ]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body})
+
+    async def send_json(send, status: int, obj: dict):
+        await send_bytes(send, status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
+
+    async def read_json(receive):
+        chunks = []
+        total = 0
+        while True:
+            msg = await receive()
+            chunk = msg.get("body", b"")
+            total += len(chunk)
+            if total > 2_000_000:
+                raise VaultError("Request payload too large")
+            chunks.append(chunk)
+            if not msg.get("more_body", False):
+                break
+        raw = b"".join(chunks).strip()
+        if not raw:
+            return {}
+        return json.loads(raw.decode("utf-8"))
+
+    async def asgi(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                msg = await receive()
+                if msg["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif msg["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+            return
+        if scope["type"] != "http":
+            return
+
+        hdrs = {k.lower(): v.decode("latin1") for k, v in scope.get("headers", [])}
+        host_hdr = hdrs.get(b"host", "").lower()
+        if host_hdr != expected_host:
+            await send_json(send, 403, {"ok": False, "error": "Invalid Host header"})
+            return
+        origin_hdr = hdrs.get(b"origin", "")
+        if origin_hdr and origin_hdr.lower() != expected_origin:
+            await send_json(send, 403, {"ok": False, "error": "Cross-origin request rejected"})
+            return
+
+        method = scope.get("method", "GET").upper()
+        path = scope.get("path", "/")
+        qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8"))
+
+        # Static index & assets
+        if method == "GET" and path == "/":
+            tok = (qs.get("token") or [""])[0]
+            if not secrets.compare_digest(tok, ui_token):
+                await send_json(send, 403, {"ok": False, "error": "Missing or invalid UI session token"})
+                return
+            idx_path = os.path.join(assets_root, "index.html")
+            html = open(idx_path, "r", encoding="utf-8").read()
+            html = html.replace("__PP_TOKEN__", ui_token)
+            await send_bytes(send, 200, html.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if method == "GET" and path.startswith("/assets/"):
+            rel = os.path.normpath(path[len("/assets/"):]).replace("\\", "/")
+            if rel.startswith("..") or "/" in rel:
+                await send_json(send, 404, {"ok": False, "error": "Not found"})
+                return
+            fpath = os.path.join(assets_root, rel)
+            if not os.path.isfile(fpath):
+                await send_json(send, 404, {"ok": False, "error": "Asset not found"})
+                return
+            ext = os.path.splitext(fpath)[1].lower()
+            explicit = {
+                ".js": "application/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+                ".html": "text/html; charset=utf-8",
+                ".svg": "image/svg+xml",
+                ".json": "application/json; charset=utf-8",
+            }
+            ctype = explicit.get(ext) or ((mimetypes.guess_type(fpath)[0] or "application/octet-stream") + "; charset=utf-8")
+            await send_bytes(send, 200, open(fpath, "rb").read(), ctype)
+            return
+
+        # Authenticated API
+        if not path.startswith("/api/"):
+            await send_json(send, 404, {"ok": False, "error": "Not found"})
+            return
+
+        req_tok = hdrs.get(b"x-pp-token", "")
+        if not secrets.compare_digest(req_tok, ui_token):
+            await send_json(send, 403, {"ok": False, "error": "Unauthorized UI request"})
+            return
+
+        try:
+            if method != "GET":
+                ctrl.touch()
+
+            if method == "GET" and path == "/api/state":
+                since = int((qs.get("since") or ["0"])[0] or 0)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state(since_log_seq=since)})
+                return
+
+            if method == "POST" and path == "/api/activity":
+                await send_json(send, 200, {"ok": True})
+                return
+
+            body = await read_json(receive) if method in ("POST", "PUT", "PATCH") else {}
+
+            if method == "POST" and path == "/api/vault/create":
+                await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/vault/unlock":
+                await asyncio.to_thread(ctrl.unlock_vault, str(body.get("passphrase", "")))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/vault/lock":
+                ctrl.lock()
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/settings":
+                ctrl.update_settings(body)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+
+            # Hosts
+            if method == "POST" and path == "/api/hosts/test":
+                ctrl.require_unlocked()
+                tid = (body.get("type_id") or body.get("kind") or "debian").strip()
+                tmeta = next((t for t in TYPES if t["id"] == tid), None)
+                kind = tmeta["kind"] if tmeta else tid
+                res = await asyncio.to_thread(
+                    engine.test_connection,
+                    (body.get("address") or "").strip(),
+                    kind,
+                    (body.get("user") or "root").strip() or "root",
+                    int(body.get("port") or 22),
+                    body.get("password") or None,
+                    body.get("key_pem") or None,
+                    bool(body.get("tls_insecure")),
+                )
+                await send_json(send, 200, {"ok": True, "result": res})
+                return
+            if method == "POST" and path == "/api/hosts":
+                name = ctrl.add_host(body)
+                await send_json(send, 200, {"ok": True, "name": name, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/scan":
+                ctrl.scan_hosts(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/discover":
+                ctrl.discover_lxc(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/snapshot-policy":
+                guests = ctrl.set_snapshot_policy(body.get("names") or [], bool(body.get("enabled", True)))
+                await send_json(send, 200, {"ok": True, "guests": guests, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/adopt-key":
+                ctrl.adopt_keys(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/patch-now":
+                ctrl.patch_now(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/patch-all-guests":
+                res = ctrl.request_patch_all_guests(str(body.get("name") or ""))
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/hosts/remove":
+                removed = ctrl.remove_hosts(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "removed": removed, "state": ctrl.get_state()})
+                return
+            if path.startswith("/api/hosts/"):
+                hname = urllib.parse.unquote(path[len("/api/hosts/"):])
+                if method == "PUT":
+                    ctrl.edit_host(hname, body)
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
+                if method == "DELETE":
+                    ctrl.remove_hosts([hname])
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
+
+            # Approvals
+            if method == "POST" and path == "/api/approvals/request-patch":
+                res = ctrl.request_patch(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/approvals/request-reboot":
+                res = ctrl.request_reboot(body.get("names") or [])
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/approvals/approve":
+                ctrl.approve_ids(body.get("ids") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/approvals/reject":
+                n = ctrl.reject_ids(body.get("ids") or [])
+                await send_json(send, 200, {"ok": True, "rejected": n, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/approvals/clear-finished":
+                n = ctrl.clear_finished_approvals()
+                await send_json(send, 200, {"ok": True, "cleared": n, "state": ctrl.get_state()})
+                return
+
+            # Snapshots
+            if method == "POST" and path == "/api/snapshots/find":
+                ctrl.find_snapshots()
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/snapshots/delete":
+                ctrl.delete_snapshots(body.get("items") or [])
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+
+            # AI Agents & MCP
+            if method == "POST" and path == "/api/agents":
+                res = await asyncio.to_thread(ctrl.create_agent, body)
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if path.startswith("/api/agents/"):
+                rest = path[len("/api/agents/"):]
+                if method == "PUT" and rest.endswith("/policy"):
+                    key = urllib.parse.unquote(rest[:-len("/policy")])
+                    ctrl.set_agent_policy(key, str(body.get("policy") or "approve"))
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
+                if method == "DELETE":
+                    key = urllib.parse.unquote(rest)
+                    ctrl.revoke_agent(key)
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
+            if method == "POST" and path == "/api/mcp/self-test":
+                res = await asyncio.to_thread(ctrl.mcp_self_test)
+                await send_json(send, 200, {"ok": True, "result": res})
+                return
+
+            # Alerts, Memory, Logs, System
+            if method == "POST" and path == "/api/alerts/ack":
+                ctrl.ack_alerts(body.get("idx"))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/memory":
+                ctrl.require_unlocked()
+                ctrl.v.add_memory(str(body.get("text") or ""))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "DELETE" and path.startswith("/api/memory/"):
+                ctrl.require_unlocked()
+                idx = int(path[len("/api/memory/"):])
+                ctrl.v.delete_memory(idx)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/logs/clear":
+                ctrl.clear_logs()
+                await send_json(send, 200, {"ok": True})
+                return
+            if method == "POST" and path == "/api/system/open-log":
+                if hasattr(os, "startfile") and os.path.exists(ctrl.log_path):
+                    os.startfile(ctrl.log_path)
+                await send_json(send, 200, {"ok": True})
+                return
+
+            await send_json(send, 404, {"ok": False, "error": f"Unknown endpoint: {method} {path}"})
+        except VaultError as e:
+            status = 423 if "locked" in str(e).lower() else 400
+            await send_json(send, status, {"ok": False, "error": str(e)})
+        except Exception as e:
+            log.exception("UI API error on %s %s", method, path)
+            await send_json(send, 500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+    return asgi
+
+
+def serve_ui_in_thread(ctrl: AppController, port=None):
+    """Start the local authenticated UI HTTP server on 127.0.0.1."""
+    import uvicorn
+
+    class UIHandle:
+        error = None
+        running = False
+        server = None
+        should_exit = property(
+            lambda self: self.server.should_exit if self.server else True,
+            lambda self, val: setattr(self.server, "should_exit", val) if self.server else None,
+        )
+
+    h = UIHandle()
+    h.token = secrets.token_urlsafe(32)
+    try:
+        h.port = port or _free_local_port()
+        asgi = build_asgi(ctrl, h.token, h.port)
+        h.server = uvicorn.Server(
+            uvicorn.Config(asgi, host="127.0.0.1", port=h.port, log_config=None, access_log=False)
+        )
+    except Exception as e:
+        h.error = f"{type(e).__name__}: {e}"
+        log.exception("UI server setup failed")
+        return h
+
+    def run():
+        try:
+            h.server.run()
+        except BaseException as e:
+            h.error = f"{type(e).__name__}: {e}"
+            log.exception("UI server crashed")
+        h.running = False
+
+    threading.Thread(target=run, daemon=True).start()
+    h.base_url = f"http://127.0.0.1:{h.port}"
+    h.url = f"{h.base_url}/?token={h.token}"
+    return h
+
+
+def wait_ui_ready(h, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline and not h.error:
+        if getattr(h, "server", None) is not None and h.server.started:
+            h.running = True
+            return True
+        time.sleep(0.05)
+    return False

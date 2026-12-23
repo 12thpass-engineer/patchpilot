@@ -17,16 +17,21 @@ jobs:
       - name: Tests
         run: python -m pytest -q
       - name: GUI smoke test (source)
-        run: python run_gui.py --smoke
-        env: {PATCHPILOT_SMOKE_OUT: smoke-src.txt}
+        shell: pwsh
+        run: |
+          $env:PATCHPILOT_SMOKE_OUT = "smoke-src.txt"
+          python run_gui.py --smoke
+          $rc = $LASTEXITCODE
+          if (Test-Path smoke-src.txt) { Get-Content smoke-src.txt }
+          if ($rc -ne 0) { exit $rc }
       - name: Build exe
-        run: pyinstaller --noconsole --onefile --name PatchPilot --collect-all mcp --collect-all uvicorn run_gui.py
+        run: pyinstaller --noconsole --onefile --name PatchPilot --collect-all mcp --collect-all uvicorn --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import clr --hidden-import clr_loader --hidden-import pythonnet --add-data "patchpilot/web;patchpilot/web" run_gui.py
       - name: GUI smoke test (built exe)
         shell: pwsh
         run: |
           $env:PATCHPILOT_SMOKE_OUT = "smoke-exe.txt"
           $p = Start-Process dist\PatchPilot.exe -ArgumentList "--smoke" -Wait -PassThru
-          Get-Content smoke-exe.txt
+          if (Test-Path smoke-exe.txt) { Get-Content smoke-exe.txt }
           if ($p.ExitCode -ne 0) { exit 1 }
       - uses: actions/upload-artifact@v4
         continue-on-error: true

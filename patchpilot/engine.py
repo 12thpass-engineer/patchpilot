@@ -119,6 +119,18 @@ def scan_portainer(h):
     return {"stacks": [s["Name"] for s in _portainer(h, "/stacks")], "containers": cs, "updates": []}
 
 
+def test_connection(address, kind, user="root", port=22, password=None, key_pem=None, tls_insecure=False):
+    """Test connectivity to a prospective machine before saving it to the vault."""
+    if kind == "portainer":
+        try:
+            eps = _portainer({"address": address, "password": password, "extra": {"tls_insecure": bool(tls_insecure)}}, "/endpoints")
+            return {"ok": True, "message": f"Connected to Portainer ({len(eps)} endpoint(s))", "fingerprint": None}
+        except Exception as e:
+            return {"ok": False, "message": f"{type(e).__name__}: {e}", "fingerprint": None}
+    ok, msg, fp = ssh.probe({"address": address, "port": int(port), "user": user, "password": password, "key_pem": key_pem})
+    return {"ok": ok, "message": msg, "fingerprint": fp}
+
+
 def scan_host(v, name):
     h = v.host(name)
     prev = (h["last_scan"] or {}).get("updates", []) if h["last_scan"] else None

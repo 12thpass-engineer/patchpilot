@@ -1,18 +1,15 @@
-# PatchPilot (v0.1 core)
-Windows-first tool: AI agents (Claude, Antigravity, ChatGPT) talk to a local MCP server; credentials stay in an encrypted vault and never reach the AI.
+# PatchPilot (v0.7)
+
+Windows-first patching & vulnerability control center: AI agents (Antigravity, Claude Code, Codex) talk to a local MCP server while SSH keys and passwords stay inside an encrypted vault and never reach the AI.
 
 ## Design
-- Vault: scrypt + AES-256-GCM single file; hosts, SSH secrets, shared AI memory, audit log.
-- MCP tools expose metadata and scan results only. `request_patch` only queues; you approve via `patchpilot approve <id>` (15 min expiry).
-- SSH host keys pinned on first use; changes are refused.
-- Platforms: Debian/Ubuntu LXC+VMs (apt), Proxmox (apt dist-upgrade), OpenWrt (opkg), Docker hosts (container inventory; compose update needs per-stack path, next step).
+- **Minimalist Desktop UI (WebView2 + Ronin Dark / Warm Light):** Calm Home overview ("Needs your attention" + Fleet summary), drill-down Machines & Detail pages, focused Approvals queue with 15-minute expiry countdowns, AI Access management, Proxmox safety Snapshots cleanup, Settings (Vault, editable AI Memory, Audit Log), and an on-demand Live Activity Log drawer.
+- **Vault:** AES-256-GCM + scrypt (128 MiB) single encrypted file (`%APPDATA%\PatchPilot\vault.pp`) with owner-only NTFS ACLs and rolling `.bak`.
+- **MCP Server (`http://127.0.0.1:8765/mcp`):** Streamable HTTP with per-app SHA-256-hashed bearer tokens, host scoping, expiry, and `readonly` / `approve` / `auto` policies. Hard limits prevent power-off, file deletion, snapshot deletion, arbitrary commands, or credential access.
+- **Platforms:** Proxmox + LXC discovery (patched & snapshotted via parent `pct`), Debian/Ubuntu (`apt` + OSV CVE lookup), Fedora (`dnf`), OpenWrt (`opkg`), Docker Compose hosts, and Portainer (read-only inventory).
 
-## Run
+## Build & Run
+Built automatically via GitHub Actions (`.github/workflows/build.yml`) with pytest, source smoke test, PyInstaller `--onefile`, and built-exe WebView2 smoke test:
+
     pip install -e .
-    patchpilot init
-    patchpilot add-host pve 192.168.1.10 proxmox root
-    patchpilot scan pve
-MCP: open PatchPilot.exe, unlock, AI agents tab -> New agent token. Point the AI client at http://127.0.0.1:8765/mcp with header "Authorization: Bearer <token>".
-
-## Next
-Tray/GUI (Tauri or PySide) + PyInstaller .exe, DPAPI-wrapped passphrase, CVE feeds (Debian tracker, OpenWrt, Docker image digests), Portainer/Proxmox API connectors, pre-patch snapshots (vzdump), scheduled scans + alerts, remote/phone mode.
+    python run_gui.py

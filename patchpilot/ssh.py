@@ -70,3 +70,35 @@ def run(host: dict, command: str, timeout=120):
             return rc, out, err
         except (paramiko.SSHException, EOFError, OSError):
             if attempt == 1: raise          # a stale pooled connection gets one clean retry
+
+
+def probe(host: dict, timeout=12):
+    """One-shot SSH connectivity test (not pooled). Returns (ok, message, fingerprint)."""
+    seen = {"fp": None}
+
+    class CapturePolicy(paramiko.MissingHostKeyPolicy):
+        def missing_host_key(self, client, hostname, key):
+            seen["fp"] = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+
+    c = paramiko.SSHClient()
+    c.set_missing_host_key_policy(CapturePolicy())
+    pkey = None
+    if host.get("key_pem"):
+        for cls in (paramiko.Ed25519Key, paramiko.RSAKey, paramiko.ECDSAKey):
+            try: pkey = cls.from_private_key(io.StringIO(host["key_pem"])); break
+            except Exception: continue
+        if pkey is None:
+            return False, "Could not parse the provided SSH private key.", None
+    try:
+        c.connect(host["address"], port=int(host.get("port", 22)), username=host.get("user", "root"),
+                  password=host.get("password"), pkey=pkey, timeout=timeout, look_for_keys=False, allow_agent=False)
+        _, o, e = c.exec_command("echo ok", timeout=timeout)
+        out = o.read().decode(errors="replace")
+        if "ok" in out:
+            return True, "SSH connection succeeded", seen["fp"]
+        return False, "Connected, but test command returned unexpected output.", seen["fp"]
+    except Exception as ex:
+        return False, f"{type(ex).__name__}: {ex}", seen["fp"]
+    finally:
+        try: c.close()
+        except Exception: pass
