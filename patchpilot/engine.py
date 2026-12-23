@@ -1,4 +1,4 @@
-import json, shlex, ssl, time, urllib.request, uuid
+import json, re, shlex, ssl, time, urllib.request, uuid
 from . import ssh, scan, vulns
 from .vault import VaultError
 
@@ -235,6 +235,7 @@ def approve(v, aid, max_age=900):
             p.update(status="failed", rc=rc, tail="snapshot failed, patch NOT run (if this storage cannot snapshot, turn snapshots off for this machine): " + (out + err)[-500:])
             v.log(f"patch aborted {aid}: snapshot failed"); v.save(); return p
         p["snapshot"] = f"{tool} rollback {vm} {snap}"
+        v.emit(p["host"], f"safety snapshot {snap} taken (remove it later under the Snapshots tab)", "warn")
     if p.get("action") == "reboot":
         try: rc, out, err = run_on(v, h, p["cmd"], timeout=20)
         except Exception as e: rc, out, err = 0, f"connection closed while rebooting ({type(e).__name__})", ""
@@ -246,3 +247,64 @@ def approve(v, aid, max_age=900):
     p.update(status="done" if rc == 0 else "failed", rc=rc, tail=(out + err)[-1500:])
     v.log(f"patch approved {aid} rc={rc}"); v.save()
     return p
+
+
+# ---- snapshots PatchPilot takes before patching a container (named pp-YYYYMMDD-HHMMSS); nothing else is ever deleted
+SNAP_RE = re.compile(r"^pp-(\d{8})-(\d{6})$")
+
+
+def parse_snapshots(text):
+    """`pct listsnapshot <id>` -> [(name, info)] without the 'current' marker."""
+    out = []
+    for l in text.splitlines():
+        m = re.search(r"->\s+(\S+)\s*(.*)$", l)
+        if m and m[1] != "current":
+            out.append((m[1], m[2].strip()))
+    return out
+
+
+def snapshot_time(name):
+    m = SNAP_RE.match(name)
+    return time.mktime(time.strptime(m[1] + m[2], "%Y%m%d%H%M%S")) if m else None
+
+
+def set_snapshots(v, names, on):
+    for n in names:
+        ex = v.host(n).get("extra", {})
+        if ex.get("parent"): ex["snapshot"] = bool(on)
+    v.log(f"pre-patch snapshots {'ON' if on else 'OFF'} for {', '.join(names)[:150]}"); v.save()
+
+
+def list_snapshots(v, parents):
+    """Every snapshot of every known container on these Proxmox hosts. 'ours' = taken by PatchPilot (safe to bulk-delete)."""
+    rows = []
+    for pn in parents:
+        p = v.host(pn)
+        for g in guests_of(v, pn):
+            vmid = int(v.host(g)["extra"]["vmid"])
+            rc, out, err = ssh.run(p, f"pct listsnapshot {vmid}")
+            if rc != 0:
+                v.emit(g, f"could not list snapshots: {(err or out).strip()[-120:]}", "bad"); continue
+            for name, info in parse_snapshots(out):
+                t = snapshot_time(name)
+                rows.append({"parent": pn, "guest": g, "vmid": vmid, "snap": name, "ours": t is not None, "t": t, "info": info})
+    v.emit("*", f"found {len(rows)} snapshot(s), {sum(r['ours'] for r in rows)} made by PatchPilot")
+    return rows
+
+
+def delete_snapshots(v, items):
+    """items: [(guest, snapshot)]. Refuses anything that is not a PatchPilot snapshot name. Returns {guest/snap: 'deleted'|error}."""
+    res = {}
+    for g, snap in items:
+        key = f"{g}/{snap}"
+        if not SNAP_RE.match(snap):
+            res[key] = "refused: not a PatchPilot snapshot"; continue
+        ex = v.host(g).get("extra", {})
+        if ex.get("via") != "pct":
+            res[key] = "refused: not a container managed through Proxmox"; continue
+        v.emit(g, f"$ pct delsnapshot {ex['vmid']} {snap}", "dim")
+        rc, out, err = ssh.run(v.host(ex["parent"]), f"pct delsnapshot {int(ex['vmid'])} {snap}", timeout=600)
+        res[key] = "deleted" if rc == 0 else f"failed: {(err or out).strip()[-120:]}"
+        v.emit(g, f"snapshot {snap}: {res[key]}", "info" if rc == 0 else "bad")
+    v.log(f"snapshots deleted: {sum(r == 'deleted' for r in res.values())} of {len(res)}")
+    return res

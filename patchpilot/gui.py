@@ -4,7 +4,7 @@ import json, logging, logging.handlers, os, queue, sys, threading, time
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from .vault import Vault, VaultError
-from . import engine, mcp_server, theme
+from . import engine, mcp_server, theme, ssh
 from .theme import T, FONT, MONO
 
 APPDIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
@@ -57,7 +57,7 @@ class App(tk.Tk):
         super().__init__()
         self.title("PatchPilot"); self.geometry("1280x760"); self.minsize(1040, 620)
         self.q = queue.Queue(); self.v = None; self.srv = None; self.render = None
-        self.checked = set(); self.pchecked = set(); self.logbuf = []; self._lh = False; self._auto = False
+        self.checked = set(); self.pchecked = set(); self.schecked = set(); self.snaprows = {}; self.logbuf = []; self._lh = False; self._auto = False
         self.st = {} if smoke else theme.load_settings(APPDIR)
         theme.apply(self, self.st.get("theme", "dark"))
         self.last_active = time.time()
@@ -93,7 +93,7 @@ class App(tk.Tk):
         def w():
             try: r = fn(); self.q.put(lambda: done(r, None))
             except Exception as e:
-                logging.getLogger("patchpilot").exception("background task failed")
+                if not isinstance(e, VaultError): logging.getLogger("patchpilot").exception("background task failed")
                 self.q.put(lambda e=e: done(None, e))
         threading.Thread(target=w, daemon=True).start()
 
@@ -134,7 +134,7 @@ class App(tk.Tk):
 
     def lock(self):
         if self.v is None or self.v.locked: return
-        self.v.lock_now(); self.checked.clear(); self.pchecked.clear()
+        self.v.lock_now(); self.checked.clear(); self.pchecked.clear(); self.schecked.clear(); ssh.close_all()
         logging.getLogger("patchpilot").info("vault locked")
         self.go(self.show_welcome)
 
@@ -165,14 +165,15 @@ class App(tk.Tk):
             pw = p1.get()
             if new and len(pw) < 12: msg.set(f"{len(pw)}/12 characters. Please use at least 12."); return
             if new and pw != p2.get(): msg.set("The two passphrases don't match."); return
-            msg.set("Working..."); self.update_idletasks()
-            try:
-                self.v.create(pw) if new else self.v.unlock(pw)
-            except VaultError as e: msg.set(str(e)); return
-            self.start_server(); self.unbind("<Return>")
-            self._touch()
-            self.go(self.show_dashboard if self.st.get("onboarded") else self.show_connect, True)
-        ttk.Button(c, text="Create vault and continue" if new else "Unlock", style="Accent.TButton", command=go).pack(anchor="w", pady=(14, 0))
+            msg.set("Working (the key is being derived, a second or two)..."); btn.config(state="disabled"); self.update_idletasks()
+            def done(r, e):
+                if not btn.winfo_exists(): return
+                if e is not None:
+                    btn.config(state="normal"); msg.set(str(e) if isinstance(e, VaultError) else f"Could not open the vault: {e}"); return
+                self.start_server(); self.unbind("<Return>"); self._touch()
+                self.go(self.show_dashboard if self.st.get("onboarded") else self.show_connect, True)
+            self.bg(lambda: self.v.create(pw) if new else self.v.unlock(pw), done)
+        btn = ttk.Button(c, text="Create vault and continue" if new else "Unlock", style="Accent.TButton", command=go); btn.pack(anchor="w", pady=(14, 0))
         self.bind("<Return>", go)
 
     # ---------- AI token form (used in onboarding and in the AI & security tab)
@@ -270,7 +271,7 @@ class App(tk.Tk):
         self.pw.add(right, minsize=620, stretch="always")
         self.pw.bind("<ButtonRelease-1>", lambda e: self._log_resized())
         self.nb = nb = ttk.Notebook(right); nb.pack(fill="both", expand=True, padx=(8, 0))
-        self._machines_tab(nb); self._approvals_tab(nb); self._ai_tab(nb); self._alerts_tab(nb)
+        self._machines_tab(nb); self._approvals_tab(nb); self._snaps_tab(nb); self._ai_tab(nb); self._alerts_tab(nb)
         nb.select(tab); self.refresh()
         if not self._auto: self._auto = True; self.after(60_000, self.auto_scan)
 
@@ -337,18 +338,22 @@ class App(tk.Tk):
     @staticmethod
     def box(on): return "[x]" if on else "[ ]"
 
-    def _click_table(self, tree, checked, toggle_all, e, open_row=None):
+    def _click_table(self, tree, checked, toggle_all, e, guard=None):
         region, col = tree.identify_region(e.x, e.y), tree.identify_column(e.x)
         if region == "heading" and col == "#1": toggle_all(); return "break"
         if region == "cell" and col == "#1":
             row = tree.identify_row(e.y)
-            if row: checked.symmetric_difference_update({row}); tree.set(row, "sel", self.box(row in checked)); self._counts()
+            if row and (guard is None or guard(row)): checked.symmetric_difference_update({row}); tree.set(row, "sel", self.box(row in checked)); self._counts()
             return "break"
 
     def _counts(self):
         if hasattr(self, "sel_lbl") and self.sel_lbl.winfo_exists():
             n = len(self.checked); self.sel_lbl.config(text=f"{n} selected" if n else "none selected")
             self.selall.set(bool(self.v.data["hosts"]) and n == len(self.v.data["hosts"]))
+        if hasattr(self, "ssel_lbl") and self.ssel_lbl.winfo_exists():
+            n = len(self.schecked); self.ssel_lbl.config(text=f"{n} selected" if n else "none selected")
+            ours = [k for k, r in self.snaprows.items() if r["ours"]]
+            self.sselall.set(bool(ours) and n == len(ours))
         if hasattr(self, "psel_lbl") and self.psel_lbl.winfo_exists():
             n = len(self.pchecked); self.psel_lbl.config(text=f"{n} selected" if n else "none selected")
             self.pselall.set(bool(self.v.data["pending"]) and n == len(self.v.data["pending"]))
@@ -374,6 +379,11 @@ class App(tk.Tk):
     # ---------- machines tab
     def _machines_tab(self, nb):
         f1 = ttk.Frame(nb, padding=12); nb.add(f1, text="  Machines  ")
+        strip = ttk.Frame(f1); strip.pack(fill="x", pady=(0, 10)); self.stat = {}
+        for key, title in (("hosts", "Machines"), ("updates", "Updates waiting"), ("sec", "Security updates"), ("reboot", "Need a reboot"), ("pend", "Awaiting approval")):
+            c = ttk.Frame(strip, style="Card.TFrame", padding=(16, 8)); c.pack(side="left", padx=(0, 8))
+            self.stat[key] = ttk.Label(c, text="0", style="Card.TLabel", font=(FONT, 16, "bold")); self.stat[key].pack(anchor="w")
+            ttk.Label(c, text=title, style="CardMuted.TLabel").pack(anchor="w")
         bar = ttk.Frame(f1); bar.pack(fill="x", pady=(0, 10))
         ttk.Button(bar, text="+  Add machine", style="Accent.TButton", command=self.add_host).pack(side="left")
         self.selall = tk.BooleanVar()
@@ -385,18 +395,19 @@ class App(tk.Tk):
         for t, cmd in (("Patch now (skip the queue)", lambda: self.patch_now(self.targets())),
                        ("Find LXC containers (Proxmox)", lambda: self.discover(self.targets())),
                        ("Patch all guests of a Proxmox host", lambda: self.req_all(self.targets())),
-                       ("Pre-patch snapshots on/off", lambda: self.toggle_snap(self.targets())),
+                       ("Containers: take a safety snapshot before patching", lambda: self.set_snap(self.targets(), True)),
+                       ("Containers: do NOT snapshot before patching", lambda: self.set_snap(self.targets(), False)),
                        ("Switch to a PatchPilot SSH key (forget password)", lambda: self.adopt(self.targets())),
                        (None, None), ("Remove machine(s)", lambda: self.remove(self.targets()))):
             m.add_separator() if t is None else m.add_command(label=t, command=cmd)
         ttk.Button(bar, text="Request reboot", style="Tool.TButton", command=lambda: self.req_reboot(self.targets())).pack(side="right", padx=4)
         ttk.Button(bar, text="Request patch", style="Tool.TButton", command=lambda: self.req_patch(self.targets())).pack(side="right", padx=4)
         ttk.Button(bar, text="Scan", style="Tool.TButton", command=lambda: self.scan(self.targets())).pack(side="right", padx=4)
-        cols = ("sel", "name", "type", "address", "updates", "security", "vulns", "reboot", "scanned")
+        cols = ("sel", "name", "type", "address", "snap", "updates", "security", "vulns", "reboot", "scanned")
         wrap = ttk.Frame(f1); wrap.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(wrap, columns=cols, show="headings", height=9, selectmode="browse")
-        for c, w, an in (("sel", 44, "center"), ("name", 170, "w"), ("type", 90, "w"), ("address", 170, "w"), ("updates", 70, "center"),
-                         ("security", 70, "center"), ("vulns", 60, "center"), ("reboot", 60, "center"), ("scanned", 135, "center")):
+        for c, w, an in (("sel", 40, "center"), ("name", 140, "w"), ("type", 80, "w"), ("address", 140, "w"), ("snap", 50, "center"), ("updates", 62, "center"),
+                         ("security", 66, "center"), ("vulns", 50, "center"), ("reboot", 55, "center"), ("scanned", 120, "center")):
             self.tree.heading(c, text=self.box(False) if c == "sel" else c.title(), anchor=an); self.tree.column(c, width=w, anchor=an, stretch=c in ("name", "address"))
         self.tree.tag_configure("sec", foreground=T.bad); self.tree.tag_configure("ok", foreground=T.ok)
         self.tree.tag_configure("never", foreground=T.faint); self.tree.tag_configure("warn", foreground=T.warn)
@@ -470,6 +481,83 @@ class App(tk.Tk):
               f"Command: {p['cmd']}\n" + (f"Rollback if needed: {p['snapshot']}\n" if p.get("snapshot") else "") + (f"\nResult:\n{p['tail']}" if p.get("tail") else "")
         self.pdetail.config(state="normal"); self.pdetail.delete("1.0", "end"); self.pdetail.insert("end", txt); self.pdetail.config(state="disabled")
 
+    # ---------- snapshots tab
+    def _snaps_tab(self, nb):
+        f = ttk.Frame(nb, padding=12); nb.add(f, text="  Snapshots  ")
+        ttk.Label(f, style="Muted.TLabel", wraplength=760, justify="left", text=(
+            "Before patching a container, PatchPilot can take a safety snapshot on the Proxmox host (named pp-date-time). Snapshots use disk space and stay "
+            "until you remove them. Find them here and delete the ones you no longer need. Snapshots you made yourself are shown but never touched. "
+            "Turn snapshots on or off per container in Machines > More.")).pack(anchor="w", pady=(0, 8))
+        bar = ttk.Frame(f); bar.pack(fill="x", pady=(0, 8))
+        ttk.Button(bar, text="Find snapshots", style="Accent.TButton", command=self.snap_find).pack(side="left")
+        self.sselall = tk.BooleanVar()
+        ttk.Checkbutton(bar, text="Select all", variable=self.sselall, command=self.toggle_all_snaps).pack(side="left", padx=(14, 4))
+        self.ssel_lbl = ttk.Label(bar, text="none selected", style="Muted.TLabel"); self.ssel_lbl.pack(side="left", padx=6)
+        ttk.Button(bar, text="Delete selected", style="Danger.TButton", command=self.snap_delete).pack(side="right")
+        ttk.Button(bar, text="Select", style="Tool.TButton", command=self.snap_select_old).pack(side="right", padx=(0, 6))
+        self.snapdays = ttk.Spinbox(bar, from_=0, to=365, width=4); self.snapdays.set(7); self.snapdays.pack(side="right", padx=4)
+        ttk.Label(bar, text="Older than (days):", style="Muted.TLabel").pack(side="right")
+        cols = ("sel", "guest", "host", "snap", "taken", "age", "owner")
+        self.snaps = ttk.Treeview(f, columns=cols, show="headings", height=10, selectmode="browse")
+        for c, w, an in (("sel", 44, "center"), ("guest", 150, "w"), ("host", 110, "w"), ("snap", 170, "w"), ("taken", 140, "center"), ("age", 80, "center"), ("owner", 190, "w")):
+            self.snaps.heading(c, text=self.box(False) if c == "sel" else c.title(), anchor=an); self.snaps.column(c, width=w, anchor=an, stretch=c == "owner")
+        self.snaps.tag_configure("mine", foreground=T.faint)
+        self.snaps.pack(fill="both", expand=True)
+        self.snaps.bind("<Button-1>", self._snap_click)
+        self.snapmsg = ttk.Label(f, text="Click 'Find snapshots' to look at every container you manage through Proxmox.", style="Muted.TLabel"); self.snapmsg.pack(anchor="w", pady=6)
+        self._fill_snaps()
+
+    def _snap_click(self, e):
+        return self._click_table(self.snaps, self.schecked, self.toggle_all_snaps, e, guard=lambda row: self.snaprows.get(row, {}).get("ours"))
+
+    def _fill_snaps(self):
+        if not hasattr(self, "snaps") or not self.snaps.winfo_exists(): return
+        self.snaps.delete(*self.snaps.get_children())
+        for iid, r in self.snaprows.items():
+            age = "" if r["t"] is None else f"{int((time.time() - r['t']) // 86400)} d"
+            self.snaps.insert("", "end", iid=iid, tags=() if r["ours"] else ("mine",), values=(
+                self.box(iid in self.schecked) if r["ours"] else "-", r["guest"], r["parent"], r["snap"],
+                time.strftime("%d %b %Y %H:%M", time.localtime(r["t"])) if r["t"] else "", age,
+                "PatchPilot safety snapshot" if r["ours"] else "yours (protected, not touched)"))
+        self._counts()
+
+    def toggle_all_snaps(self):
+        ours = {k for k, r in self.snaprows.items() if r["ours"]}
+        self.schecked = set() if self.schecked == ours else ours
+        self._fill_snaps()
+
+    def snap_select_old(self):
+        try: days = int(self.snapdays.get())
+        except ValueError: return
+        self.schecked = {k for k, r in self.snaprows.items() if r["ours"] and r["t"] and time.time() - r["t"] >= days * 86400}
+        self._fill_snaps(); self.snapmsg.config(text=f"{len(self.schecked)} snapshot(s) older than {days} day(s) selected. Review them, then 'Delete selected'.")
+
+    def snap_find(self):
+        parents = [n for n, h in self.v.data["hosts"].items() if h["kind"] == "proxmox"]
+        if not parents: self.snapmsg.config(text="No Proxmox host added yet."); return
+        self.snapmsg.config(text="Looking... (asks each Proxmox host)")
+        def done(r, e):
+            if e is not None: self.snapmsg.config(text=f"Could not list snapshots: {e}"); return
+            self.snaprows = {f"{x['guest']}/{x['snap']}": x for x in r}; self.schecked &= set(self.snaprows); self._fill_snaps()
+            mine = sum(x["ours"] for x in r)
+            self.snapmsg.config(text=f"{len(r)} snapshot(s) found: {mine} made by PatchPilot, {len(r) - mine} made by you (protected).")
+        self.bg(lambda: engine.list_snapshots(self.v, parents), done)
+
+    def snap_delete(self):
+        items = [(self.snaprows[k]["guest"], self.snaprows[k]["snap"]) for k in self.snaprows if k in self.schecked]
+        if not items: self.snapmsg.config(text="Tick the snapshots to delete first."); return
+        lines = "\n".join(f"{g}: {s}" for g, s in items[:15]) + (f"\n... and {len(items) - 15} more" if len(items) > 15 else "")
+        if not messagebox.askyesno("PatchPilot", f"Delete {len(items)} PatchPilot snapshot(s) from Proxmox?\n\n{lines}\n\nThis cannot be undone: you will no longer be able to roll those containers back to these points.\nSnapshots you made yourself are not touched."): return
+        self.snapmsg.config(text="Deleting...")
+        def done(r, e):
+            if e is not None: self.snapmsg.config(text=f"Failed: {e}"); return
+            ok = sum(v == "deleted" for v in r.values()); self.schecked.clear()
+            self.snapmsg.config(text=f"{ok} deleted" + (f", {len(r) - ok} failed (see the live log)" if ok < len(r) else "") + ".")
+            for k, v in r.items():
+                if v == "deleted": self.snaprows.pop(k, None)
+            self._fill_snaps(); self.refresh()
+        self.bg(lambda: engine.delete_snapshots(self.v, items), done)
+
     # ---------- AI & security tab
     def _ai_tab(self, nb):
         outer = ttk.Frame(nb); nb.add(outer, text="  AI & security  ")
@@ -536,6 +624,7 @@ class App(tk.Tk):
                 tag = "never" if not s else ("sec" if s["security_updates"] else ("warn" if s.get("reboot_required") else "ok"))
                 self.tree.insert("", "end", iid=n, tags=(tag,), values=(
                     self.box(n in self.checked), ("   ↳ " if guest else "") + n, h.get("extra", {}).get("label") or h["kind"], h["address"],
+                    ("on" if h["extra"].get("snapshot", True) else "off") if guest else "-",
                     len(s["updates"]) if s else "-", s["security_updates"] if s else "-", len(s.get("vulns", {})) if s else "-",
                     ("yes" if s.get("reboot_required") else "no") if s else "-",
                     time.strftime("%d %b %H:%M", time.localtime(s["t"])) if s else "never"))
@@ -561,6 +650,13 @@ class App(tk.Tk):
             txt = "ALERTS\n" + ("\n".join(f'[{a["level"].upper()}] {a["host"]}: {a["msg"]}' for a in al[-40:]) or "none") + \
                   "\n\nAI MEMORY (notes your AI apps saved)\n" + ("\n".join("- " + m for m in self.v.data["memory"]) or "none") + f"\n\nLog file: {LOG}"
             self.mem.config(state="normal"); self.mem.delete("1.0", "end"); self.mem.insert("end", txt); self.mem.config(state="disabled")
+        if hasattr(self, "stat") and self.stat["hosts"].winfo_exists():
+            sc = [h["last_scan"] for h in hosts.values() if h["last_scan"]]
+            sec = sum(x["security_updates"] for x in sc)
+            for k, val in (("hosts", len(hosts)), ("updates", sum(len(x["updates"]) for x in sc)), ("sec", sec),
+                           ("reboot", sum(bool(x.get("reboot_required")) for x in sc)),
+                           ("pend", sum(p["status"] == "pending" for p in self.v.data["pending"].values()))):
+                self.stat[k].config(text=str(val), foreground=T.bad if (k == "sec" and val) else (T.warn if (k in ("reboot", "pend") and val) else T.ink))
         self._counts()
 
     def _detail_text(self, h):
@@ -636,18 +732,20 @@ class App(tk.Tk):
     def _scan(self, names, adopt_key=False):
         if not names: return
         self.toast(f"Scanning {', '.join(names)}...")
+        def one(n):
+            try:
+                engine.scan_host(self.v, n); r = "ok"
+                if adopt_key:
+                    try: engine.adopt_key(self.v, n); r = "ok, now using a PatchPilot SSH key"
+                    except Exception as e: r = f"ok (kept password: {e})"
+            except Exception as e:
+                logging.getLogger("patchpilot").warning("scan %s failed: %s", n, e); r = f"FAILED ({e})"
+                self.v.emit(n, f"scan failed: {e}", "bad")
+            return n, r
         def run():
-            out = {}
-            for n in names:
-                try:
-                    engine.scan_host(self.v, n); out[n] = "ok"
-                    if adopt_key:
-                        try: engine.adopt_key(self.v, n); out[n] = "ok, now using a PatchPilot SSH key"
-                        except Exception as e: out[n] = f"ok (kept password: {e})"
-                except Exception as e:
-                    logging.getLogger("patchpilot").warning("scan %s failed: %s", n, e); out[n] = f"FAILED ({e})"
-                    self.v.emit(n, f"scan failed: {e}", "bad")
-            return out
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=4) as ex:      # several machines at once
+                return dict(ex.map(one, names))
         self.bg(run, lambda r, e: (self.toast("; ".join(f"{k}: {x}" for k, x in (r or {}).items()) or str(e)), self.refresh()))
 
     def scan(self, names): self._scan(names)
@@ -675,6 +773,12 @@ class App(tk.Tk):
             if not ex.get("parent"): continue
             ex["snapshot"] = not ex.get("snapshot", True); self.toast(f"{n}: pre-patch snapshots {'ON' if ex['snapshot'] else 'OFF'}")
         self.v.save()
+
+    def set_snap(self, names, on):
+        g = [n for n in names if self.v.host(n).get("extra", {}).get("parent")]
+        if not g: messagebox.showinfo("PatchPilot", "Select one or more containers (the machines shown under a Proxmox host)."); return
+        if not on and not messagebox.askyesno("PatchPilot", "Patch these containers without a safety snapshot?\nOnly do this if you have your own backups.\n\n" + ", ".join(g)): return
+        engine.set_snapshots(self.v, g, on); self.refresh(); self.toast(f"Safety snapshots {'ON' if on else 'OFF'} for {len(g)} container(s).")
 
     def adopt(self, names):
         if not names: return
@@ -744,7 +848,12 @@ class App(tk.Tk):
         ids = [k for k in self._chosen_pending() if self.v.data["pending"][k]["status"] == "pending"]
         if not ids: self.toast("Tick the requests to approve first."); return
         P = self.v.data["pending"]; rb = [k for k in ids if P[k].get("action") == "reboot"]
-        msg = f"Run {len(ids)} request(s) now?\n\n" + "\n".join(f"{P[k]['host']}: {P[k].get('action', 'patch')}" for k in ids[:12])
+        def snap_note(k):
+            ex = self.v.host(P[k]["host"]).get("extra", {}) if P[k]["host"] in self.v.data["hosts"] else {}
+            if P[k].get("action") == "reboot" or not ex.get("parent"): return ""
+            return "  (safety snapshot first)" if ex.get("snapshot", True) else "  (NO snapshot)"
+        msg = f"Run {len(ids)} request(s) now?\n\n" + "\n".join(f"{P[k]['host']}: {P[k].get('action', 'patch')}{snap_note(k)}" for k in ids[:12])
+        if any("snapshot first" in snap_note(k) for k in ids): msg += "\n\nSnapshots stay on Proxmox until you remove them in the Snapshots tab."
         if rb: msg += "\n\nReboots interrupt everything running on those machines." + "".join(f"\n{P[k]['warn']}" for k in rb if P[k].get("warn"))
         if not messagebox.askyesno("PatchPilot", msg): return
         self.toast("Working...")
@@ -803,7 +912,7 @@ def smoke():
         for _ in range(20):
             a.update(); time.sleep(0.05)
         logged = any("smoke line" in r for _, r in a.logbuf)                                                  # live log feed
-        a.toggle_log(); a.toggle_log(); shown = a.logshown
+        a.toggle_log(); a.toggle_log(); shown = a.logshown and hasattr(a, "snaps") and a.stat["hosts"].cget("text") == "1"
         a.toggle_theme(); a.update(); light = T.name == "light" and "demo" in a.tree.get_children()          # theme switch rebuilds the dashboard
         a.v.lock_now(); locked = mcp_server.self_test(a.srv.url, tok)                                        # locked vault => 503
         a.destroy()

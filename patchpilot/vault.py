@@ -21,16 +21,25 @@ def _aad(kdf: dict) -> bytes:
     return b"patchpilot-v2|" + json.dumps({k: kdf[k] for k in ("name", "n", "r", "p", "salt")}, sort_keys=True).encode()
 
 
+def _icacls(path, grant):
+    me = os.environ.get("USERNAME")
+    if me:
+        subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{me}:{grant}"], capture_output=True, timeout=15,
+                       creationflags=0x08000000)
+
+
 def harden_file(path):
     """Owner-only access: chmod 600 on POSIX; on Windows drop inherited ACEs and grant only the current user."""
     try:
-        if os.name == "nt":
-            me = os.environ.get("USERNAME")
-            if me:
-                subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{me}:F"], capture_output=True, timeout=15,
-                               creationflags=0x08000000)
-        else:
-            os.chmod(path, 0o600)
+        _icacls(path, "F") if os.name == "nt" else os.chmod(path, 0o600)
+    except Exception:
+        pass
+
+
+def harden_dir(path):
+    """Same for the vault folder, with the grant inherited by files created later (so each save needs no extra work)."""
+    try:
+        _icacls(path, "(OI)(CI)F") if os.name == "nt" else os.chmod(path, 0o700)
     except Exception:
         pass
 
@@ -67,7 +76,7 @@ class Vault:
         self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
         self.data = self.empty()
         self.save()
-        harden_file(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
+        harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
 
     def unlock(self, pw: str):
         try:
@@ -91,7 +100,7 @@ class Vault:
             self.save()                              # upgrade to the stronger KDF
         else:
             self._kdf, self._key = blob["kdf"], key
-        harden_file(self.path)
+        harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
 
     def lock_now(self):
         """Forget the key and the decrypted data (auto-lock). Python cannot wipe memory, but nothing references it afterwards."""
@@ -115,8 +124,7 @@ class Vault:
         if os.path.exists(self.path):
             try: shutil.copy2(self.path, self.path + ".bak")   # one rolling backup of the last good file
             except OSError: pass
-        os.replace(tmp, self.path)                              # atomic
-        harden_file(self.path)
+        os.replace(tmp, self.path)                              # atomic; the file inherits the owner-only folder ACL
 
     # hosts: meta (safe to show AI) + secret (never leaves vault)
     def add_host(self, name, address, kind, user, port=22, password=None, key_pem=None, notes="", extra=None):
