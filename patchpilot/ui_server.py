@@ -777,11 +777,14 @@ class AppController:
             perms = self.v.clean_perms(data["perms"])
         tok = self.v.create_agent(name, hosts, days, policy, perms)
         url = getattr(self.srv, "url", "") or f"http://127.0.0.1:{mcp_server.DEFAULT_PORT}/mcp"
-        lan = self.lan_urls() if perms and perms["network"] else []
-        cfgs = client_configs(lan[0] if lan else url, tok)
+        if perms and perms["network"]:           # for another device: this PC's network address, also while the switch is still off
+            ips = mcp_server.lan_addresses()
+            if ips:
+                url = f"http://{ips[0]}:{getattr(self.srv, 'port', mcp_server.DEFAULT_PORT)}/mcp"
+        cfgs = client_configs(url, tok)
         test_ok, test_msg = (False, "MCP server not ready")
         if self.srv is not None and self.srv.running:
-            test_ok, test_msg = mcp_server.self_test(url, tok)
+            test_ok, test_msg = mcp_server.self_test(self.srv.url, tok)
         return {"token_created": True, "configs": cfgs, "self_test": {"ok": test_ok, "detail": test_msg}}
 
     def set_agent_policy(self, key: str, policy: str):

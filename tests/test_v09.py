@@ -48,8 +48,9 @@ def session(url, tok, work):
                     if res.isError: return "ERROR " + text
                     data = res.structuredContent
                     if data is not None: return data["result"] if set(data) == {"result"} else data
-                    try: return json.loads(text)
+                    try: items = [json.loads(c.text) for c in res.content]         # a list comes back as one block per item
                     except ValueError: return text
+                    return items[0] if len(items) == 1 else items
                 return await work(call)
     return asyncio.run(go())
 
@@ -366,5 +367,8 @@ def test_network_switch_keeps_the_address_and_survives_restart(tmp_path):
         if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"]
         assert r["self_test"]["ok"]
         c.set_network(False)
+        r = c.create_agent({"tool": "Claude Code", "hosts": "*", "perms": {"network": True}})     # made for later use on another device
+        if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"]
+        assert r["self_test"]["ok"]
         assert c.srv.url == url and post(url, tok) == 200 and c.get_state()["mcp"]["lan_urls"] == []
     finally: c.shutdown()
