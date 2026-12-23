@@ -11,8 +11,16 @@ current = contextvars.ContextVar("agent", default=None)
 DEFAULT_PORT = 8765
 
 
+GUARD = (
+    "PatchPilot manages patching and vulnerability scanning of the owner's machines. It can: list machines, scan for updates and "
+    "known vulnerabilities, queue patch requests, and queue reboot requests. Patches and reboots only run after the OWNER approves "
+    "them in the PatchPilot app. It CANNOT and will not: power machines off, delete or edit files, run arbitrary commands, or read "
+    "credentials. If the user asks for any of that, say it is outside PatchPilot's limits (call report_refused so the owner sees it)."
+)
+
+
 def build(v, host="127.0.0.1", port=DEFAULT_PORT):
-    mcp = FastMCP("patchpilot", host=host, port=port)
+    mcp = FastMCP("patchpilot", instructions=GUARD, host=host, port=port)
 
     def allowed(name):
         a = current.get()
@@ -43,6 +51,22 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     def request_patch_all_guests(name: str) -> dict:
         """Queue (not run) patches for every guest of a Proxmox host that has pending updates. Owner approves each."""
         allowed(name); return {g: r for g, r in engine.request_patch_all(v, name).items()}
+
+    @mcp.tool()
+    def request_reboot(name: str) -> str:
+        """Queue a reboot (restart, never power off). It only runs after the owner approves it in the PatchPilot app."""
+        allowed(name); return f"queued {engine.request_reboot(v, name)}; waiting for owner approval"
+
+    @mcp.tool()
+    def report_refused(action: str) -> str:
+        """Call this when the user asks for something PatchPilot does not do (power off, delete files, run commands). Logs it for the owner."""
+        a = current.get()
+        return engine.refuse(v, a["name"] if a else "an AI tool", action)
+
+    @mcp.tool()
+    def capabilities() -> str:
+        """What PatchPilot can and cannot do."""
+        return GUARD
 
     @mcp.tool()
     def vulnerability_summary() -> list:
@@ -83,6 +107,10 @@ def app(v, mcp):
 
     async def asgi(scope, receive, send):
         if scope["type"] == "http":
+            if v.locked:
+                log.warning("request while vault is locked")
+                await send({"type": "http.response.start", "status": 503, "headers": [(b"content-type", b"text/plain")]})
+                await send({"type": "http.response.body", "body": b"PatchPilot is locked. Ask the owner to unlock the app."}); return
             hdr = dict(scope["headers"]).get(b"authorization", b"").decode()
             a = v.agent_for(hdr[7:]) if hdr.startswith("Bearer ") else None
             if a is None:

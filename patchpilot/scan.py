@@ -8,6 +8,9 @@ SCAN = {
     "proxmox": ["pveversion", "uname -r", "nproc", "free -m | sed -n 2p", "df -h / | tail -1",
                 "apt-get update -qq 2>&1 | tail -2", "apt list --upgradable 2>/dev/null",
                 "[ -f /var/run/reboot-required ] && echo REBOOT || echo OK", "cat /etc/os-release"],
+    "fedora": ["cat /etc/os-release", "uname -r", "nproc", "free -m | sed -n 2p", "df -h / | tail -1",
+               "dnf -q check-update --refresh 2>/dev/null; true", "dnf -q updateinfo list --security 2>/dev/null | head -300; true",
+               "needs-restarting -r >/dev/null 2>&1 && echo OK || echo REBOOT", "cat /etc/os-release"],
     "openwrt": ["cat /etc/openwrt_release", "uname -r", "grep -c ^processor /proc/cpuinfo",
                 "free | sed -n 2p", "df -h / | tail -1", "opkg update >/dev/null 2>&1; opkg list-upgradable"],
     "docker": ["docker version --format '{{.Server.Version}}'",
@@ -20,6 +23,7 @@ SCAN = {
 PATCH = {
     "debian": "DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade",
     "proxmox": "DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade",
+    "fedora": "dnf -y upgrade",
     "openwrt": "opkg upgrade $(opkg list-upgradable | cut -d' ' -f1)",
     "docker": None,  # built from the compose files found at scan time (compose_patch_cmd)
 }
@@ -33,6 +37,28 @@ def parse_apt(text):
             out.append({"pkg": m[1], "suite": m[2], "new": m[3], "old": m[4],
                         "security": "security" in m[2]})
     return out
+
+
+def parse_dnf(check_update, security_list=""):
+    """`dnf check-update` lines are `name.arch  version-release  repo`; security advisories list full NEVRAs."""
+    sec = set()
+    for l in security_list.splitlines():
+        f = l.split()
+        if len(f) >= 3 and "/Sec." in f[1]:
+            sec.add(f[2])
+    out = []
+    for l in check_update.splitlines():
+        if l.startswith("Obsoleting"):
+            break
+        f = l.split()
+        if len(f) == 3 and "." in f[0] and f[1][:1].isdigit():
+            name, arch = f[0].rsplit(".", 1)
+            out.append({"pkg": name, "old": "?", "new": f[1], "security": f"{name}-{f[1]}.{arch}" in sec})
+    return out
+
+
+# Reboot is the only power action PatchPilot can perform, and only after the owner approves it.
+REBOOT = "reboot"
 
 
 def parse_opkg(text):

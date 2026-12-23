@@ -1,68 +1,121 @@
-"""Encrypted vault: scrypt -> AES-256-GCM. Holds hosts, secrets, memory, pending actions."""
-import base64, hashlib, json, os, secrets, tempfile, threading, time
+"""Encrypted vault: scrypt (128 MiB) -> AES-256-GCM. Holds hosts, secrets, memory, pending actions.
+File format v2: {"v":2,"kdf":{...,"salt"},"nonce","ct"}; the kdf block is authenticated (AAD) so it cannot be downgraded.
+v1 files (lighter scrypt) are still readable and are upgraded on first unlock."""
+import base64, hashlib, json, os, secrets, shutil, subprocess, tempfile, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
-N, R, P = 2**15, 8, 1
+KDF_N, KDF_R, KDF_P = 2**17, 8, 1          # ~128 MiB, a few tenths of a second
+LEGACY_N = 2**15
 
 
 class VaultError(Exception):
     pass
 
 
-def _key(pw: str, salt: bytes) -> bytes:
-    return Scrypt(salt=salt, length=32, n=N, r=R, p=P).derive(pw.encode())
+def _derive(pw: str, salt: bytes, n=KDF_N, r=KDF_R, p=KDF_P) -> bytes:
+    return Scrypt(salt=salt, length=32, n=n, r=r, p=p).derive(pw.encode())
+
+
+def _aad(kdf: dict) -> bytes:
+    return b"patchpilot-v2|" + json.dumps({k: kdf[k] for k in ("name", "n", "r", "p", "salt")}, sort_keys=True).encode()
+
+
+def harden_file(path):
+    """Owner-only access: chmod 600 on POSIX; on Windows drop inherited ACEs and grant only the current user."""
+    try:
+        if os.name == "nt":
+            me = os.environ.get("USERNAME")
+            if me:
+                subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", f"{me}:F"], capture_output=True, timeout=15,
+                               creationflags=0x08000000)
+        else:
+            os.chmod(path, 0o600)
+    except Exception:
+        pass
 
 
 class Vault:
     def __init__(self, path):
-        self.path, self.data, self._pw = path, None, None
+        self.path, self.data, self._key, self._kdf = os.fspath(path), None, None, None
         self.lock = threading.RLock()
+
+    @property
+    def locked(self):
+        return self.data is None
 
     @staticmethod
     def empty():
-        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": []}
+        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": [], "chat": []}
+
+    def _new_kdf(self):
+        return {"name": "scrypt", "n": KDF_N, "r": KDF_R, "p": KDF_P, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
 
     def create(self, pw: str):
         if os.path.exists(self.path):
             raise VaultError("vault already exists")
         if len(pw) < 12:
             raise VaultError("master passphrase must be at least 12 characters")
-        self._pw, self.data = pw, self.empty()
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        self._kdf = self._new_kdf()
+        self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
+        self.data = self.empty()
         self.save()
+        harden_file(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
 
     def unlock(self, pw: str):
         try:
             blob = json.load(open(self.path))
-            salt = base64.b64decode(blob["salt"])
-            plain = AESGCM(_key(pw, salt)).decrypt(
-                base64.b64decode(blob["nonce"]), base64.b64decode(blob["ct"]), b"patchpilot-v1")
+            nonce, ct = base64.b64decode(blob["nonce"]), base64.b64decode(blob["ct"])
+            if blob.get("v") == 2:
+                kdf = blob["kdf"]; salt = base64.b64decode(kdf["salt"])
+                key = _derive(pw, salt, kdf["n"], kdf["r"], kdf["p"])
+                plain = AESGCM(key).decrypt(nonce, ct, _aad(kdf)); legacy = False
+            else:                                    # v1
+                salt = base64.b64decode(blob["salt"])
+                key = _derive(pw, salt, LEGACY_N, 8, 1)
+                plain = AESGCM(key).decrypt(nonce, ct, b"patchpilot-v1"); legacy = True
         except Exception:
             raise VaultError("wrong passphrase or corrupt vault") from None
-        self._pw, self.data = pw, json.loads(plain)
-        self.data.setdefault("agents", {}); self.data.setdefault("alerts", [])
+        self.data = json.loads(plain)
+        for k, dv in (("agents", {}), ("alerts", []), ("chat", [])): self.data.setdefault(k, dv)
+        if legacy or (blob["kdf"]["n"], blob["kdf"]["r"], blob["kdf"]["p"]) != (KDF_N, KDF_R, KDF_P):
+            self._kdf = self._new_kdf(); self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
+            shutil.copy2(self.path, self.path + ".v1.bak") if legacy else None
+            self.save()                              # upgrade to the stronger KDF
+        else:
+            self._kdf, self._key = blob["kdf"], key
+        harden_file(self.path)
+
+    def lock_now(self):
+        """Forget the key and the decrypted data (auto-lock). Python cannot wipe memory, but nothing references it afterwards."""
+        with self.lock:
+            self.data, self._key = None, None
 
     def save(self):
         with self.lock:
+            if self.data is None:
+                raise VaultError("vault is locked")
             self._save()
 
     def _save(self):
-        salt, nonce = secrets.token_bytes(16), secrets.token_bytes(12)
-        ct = AESGCM(_key(self._pw, salt)).encrypt(nonce, json.dumps(self.data).encode(), b"patchpilot-v1")
-        blob = {"v": 1, "salt": base64.b64encode(salt).decode(),
-                "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
+        nonce = secrets.token_bytes(12)
+        ct = AESGCM(self._key).encrypt(nonce, json.dumps(self.data).encode(), _aad(self._kdf))
+        blob = {"v": 2, "kdf": self._kdf, "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
         d = os.path.dirname(os.path.abspath(self.path))
         fd, tmp = tempfile.mkstemp(dir=d)
         with os.fdopen(fd, "w") as f:
             json.dump(blob, f)
-        os.replace(tmp, self.path)  # atomic
-        try: os.chmod(self.path, 0o600)
-        except OSError: pass
+        if os.path.exists(self.path):
+            try: shutil.copy2(self.path, self.path + ".bak")   # one rolling backup of the last good file
+            except OSError: pass
+        os.replace(tmp, self.path)                              # atomic
+        harden_file(self.path)
 
     # hosts: meta (safe to show AI) + secret (never leaves vault)
     def add_host(self, name, address, kind, user, port=22, password=None, key_pem=None, notes="", extra=None):
-        if kind not in ("debian", "proxmox", "openwrt", "docker", "portainer"):
-            raise VaultError("kind must be debian|proxmox|openwrt|docker|portainer")
+        if kind not in ("debian", "fedora", "proxmox", "openwrt", "docker", "portainer"):
+            raise VaultError("kind must be debian|fedora|proxmox|openwrt|docker|portainer")
         with self.lock:
           self.data["hosts"][name] = {"address": address, "kind": kind, "user": user, "port": port,
                                     "notes": notes, "password": password, "key_pem": key_pem,

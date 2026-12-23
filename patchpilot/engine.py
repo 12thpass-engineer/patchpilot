@@ -3,6 +3,40 @@ from . import ssh, scan, vulns
 from .vault import VaultError
 
 
+def new_ssh_key():
+    """Fresh ed25519 keypair: (OpenSSH private key PEM, authorized_keys line)."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives import serialization as S
+    k = Ed25519PrivateKey.generate()
+    pem = k.private_bytes(S.Encoding.PEM, S.PrivateFormat.OpenSSH, S.NoEncryption()).decode()
+    pub = k.public_key().public_bytes(S.Encoding.OpenSSH, S.PublicFormat.OpenSSH).decode() + " patchpilot"
+    return pem, pub
+
+
+def adopt_key(v, name):
+    """Replace a stored password with a PatchPilot-only SSH key: install the public key, prove it works, then forget the password."""
+    h = v.host(name)
+    if h.get("extra", {}).get("via") == "pct" or h["kind"] == "portainer":
+        raise VaultError("this machine does not use an SSH password")
+    if not h.get("password"):
+        raise VaultError("this machine already uses a key")
+    pem, pub = new_ssh_key()
+    ak = "/etc/dropbear/authorized_keys" if h["kind"] == "openwrt" else "~/.ssh/authorized_keys"
+    cmd = (f"umask 077; mkdir -p $(dirname {ak}); touch {ak}; grep -qF {shlex.quote(pub)} {ak} || echo {shlex.quote(pub)} >> {ak}; "
+           f"chmod 600 {ak}" + ("" if h["kind"] == "openwrt" else "; chmod 700 ~/.ssh"))
+    rc, out, err = ssh.run(h, cmd)
+    if rc != 0:
+        raise VaultError("could not install the key: " + (err or out)[-200:])
+    test = dict(h, password=None, key_pem=pem)               # key only, no password
+    rc, out, err = ssh.run(test, "echo ok")
+    if rc != 0 or "ok" not in out:
+        raise VaultError("the new key did not work, so your password was kept")
+    with v.lock:
+        h["key_pem"], h["password"] = pem, None
+    v.log(f"{name}: switched from password to PatchPilot SSH key"); v.save()
+    return "ok"
+
+
 def run_on(v, h, cmd, timeout=120):
     """Run a command on a host. LXC guests added via their Proxmox host run through `pct exec` on the parent:
     no separate login or credentials for the container are needed."""
@@ -133,6 +167,9 @@ def _scan_ssh(v, h):
             info["vulns"] = vulns.lookup(up, vulns.ecosystem(outs[8]))
         except Exception as e:
             info["vulns"] = {}; info["vuln_lookup_error"] = str(e)[:120]
+    elif k == "fedora":
+        info = {"os": outs[0].splitlines()[0], "kernel": outs[1].strip(), "cpus": outs[2].strip(), "mem_mb": outs[3].strip(),
+                "disk": outs[4].strip(), "reboot_required": "REBOOT" in outs[7], "updates": scan.parse_dnf(outs[5], outs[6])}
     elif k == "openwrt":
         info = {"release": outs[0], "kernel": outs[1].strip(), "cpus": outs[2].strip(),
                 "updates": scan.parse_opkg(outs[5])}
@@ -157,12 +194,35 @@ def request_patch(v, name):
     return aid
 
 
+def request_reboot(v, name):
+    """Reboot is allowed, but never without the owner's approval in the app."""
+    h = v.host(name)
+    if h["kind"] in ("portainer", "docker"):
+        raise VaultError("reboot is only available for Linux/OpenWrt/Proxmox machines")
+    aid = uuid.uuid4().hex[:8]
+    warn = "This will take down ALL containers and VMs on this Proxmox host." if h["kind"] == "proxmox" else ""
+    with v.lock:
+        v.data["pending"][aid] = {"host": name, "cmd": scan.REBOOT, "t": int(time.time()), "status": "pending",
+                                  "action": "reboot", "warn": warn}
+    v.log(f"reboot requested {name} {aid}")
+    return aid
+
+
+def refuse(v, tool, action, reason=""):
+    """An AI tool asked for something PatchPilot never does (power off, delete files, run commands...). Log it visibly."""
+    v.alert("*", "warn", f"{tool} asked PatchPilot to: {action[:160]}. Refused: PatchPilot only scans, patches and (with your approval) reboots.")
+    v.log(f"refused request from {tool}: {action[:120]}"); v.save()
+    return ("REFUSED. PatchPilot is limited to vulnerability scanning, patching and reboot-with-owner-approval. "
+            "It cannot power machines off, delete files or run arbitrary commands. Tell the user this request was declined "
+            "and that they can do it themselves outside PatchPilot.")
+
+
 def approve(v, aid, max_age=900):
     p = v.data["pending"].get(aid)
     if not p or p["status"] != "pending": raise VaultError("no such pending action")
     if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
     h = v.host(p["host"]); ex = h.get("extra", {})
-    if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True):  # snapshot the guest from its Proxmox host first; abort if it fails
+    if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True) and p.get("action") != "reboot":  # snapshot the guest from its Proxmox host first; abort if it fails
         vm = str(int(ex["vmid"])); tool = "qm" if ex.get("guest_type") == "vm" else "pct"
         snap = f"pp-{time.strftime('%Y%m%d-%H%M%S')}"
         rc, out, err = ssh.run(v.host(ex["parent"]), f"{tool} snapshot {vm} {snap}", timeout=600)
@@ -170,6 +230,11 @@ def approve(v, aid, max_age=900):
             p.update(status="failed", rc=rc, tail="snapshot failed, patch NOT run (if this storage cannot snapshot, turn snapshots off for this machine): " + (out + err)[-500:])
             v.log(f"patch aborted {aid}: snapshot failed"); v.save(); return p
         p["snapshot"] = f"{tool} rollback {vm} {snap}"
+    if p.get("action") == "reboot":
+        try: rc, out, err = run_on(v, h, p["cmd"], timeout=20)
+        except Exception as e: rc, out, err = 0, f"connection closed while rebooting ({type(e).__name__})", ""
+        p.update(status="done", rc=rc, tail="reboot command sent: " + (out + err)[-300:])
+        v.log(f"reboot approved {aid}"); v.save(); return p
     rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
     p.update(status="done" if rc == 0 else "failed", rc=rc, tail=(out + err)[-1500:])
     v.log(f"patch approved {aid} rc={rc}"); v.save()
