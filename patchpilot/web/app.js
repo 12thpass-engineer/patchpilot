@@ -1,50 +1,99 @@
 /* PatchPilot Minimalist Web UI Controller */
 (() => {
   const TOKEN = document.querySelector('meta[name="pp-token"]')?.content || "";
+  const $ = (id) => document.getElementById(id);
 
   const ui = {
     state: null,
     view: "home",            // home | machines | machine-detail | approvals | ai | snapshots | settings
     selectedHost: null,
     detailTab: "updates",    // updates | safety
+    stack: [],               // where "Back" goes: [{view, host, tab, scroll}]
     machineFilter: "all",    // all | attention
     machineSearch: "",
+    visibleNames: [],        // machines currently listed (for "select all")
     expandedParents: new Set(),
     selectedHosts: new Set(),
     expandedCmds: new Set(),
     expandedOutputs: new Set(),
+    expandedVulns: new Set(),
+    notesDrafts: new Map(),  // machine -> unsaved notes text
     showApprovalHistory: false,
+    approvedHere: new Set(), // requests approved in this session keep showing their result
+    knownPending: null,      // ids already seen, so only new AI requests announce themselves
     selectedSnaps: new Set(),
     snapDays: 7,
     settingsTab: "vault",    // vault | memory | audit
+    showAllAudit: false,
     logOpen: false,
     logFilter: "all",
     logFontSize: 12,
+    logUnseenProblem: false,
     logs: [],
     lastLogSeq: 0,
     moreMenuOpen: false,
-    modal: null,
+    modalGuard: null,        // () => warning text when closing the dialog would lose something
+    modalReturn: null,       // element that gets focus back when the dialog closes
     lastRenderHash: "",
+    lastViewKey: "",
     lastActivityPing: 0,
+    lockedByUser: false,
+    missedPolls: 0,
   };
 
   // ---------- API Helper ----------
-  async function api(method, path, body = null) {
-    const opts = {
-      method,
-      headers: { "X-PP-Token": TOKEN },
-    };
+  async function request(method, path, body) {
+    const opts = { method, headers: { "X-PP-Token": TOKEN } };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
-    const resp = await fetch(path, opts);
+    let resp;
+    try {
+      resp = await fetch(path, opts);
+    } catch {
+      throw new Error("PatchPilot is not responding. Close it and open it again.");
+    }
     const data = await resp.json().catch(() => ({ ok: false, error: `HTTP ${resp.status}` }));
     if (!resp.ok || data.ok === false) {
       throw new Error(data.error || `Request failed (${resp.status})`);
     }
     if (data.state) applyState(data.state);
     return data;
+  }
+
+  // A double click must not add a machine twice or create two tokens: identical requests in flight are shared.
+  const inflight = new Map();
+  function api(method, path, body = null) {
+    if (method === "GET") return request(method, path, body);
+    const key = `${method} ${path} ${body === null ? "" : JSON.stringify(body)}`;
+    if (!inflight.has(key)) {
+      inflight.set(key, request(method, path, body).finally(() => inflight.delete(key)));
+    }
+    return inflight.get(key);
+  }
+
+  // Run a UI action; any failure is shown to the user instead of being lost.
+  async function attempt(fn) {
+    try {
+      return await fn();
+    } catch (e) {
+      toast(e.message, "bad");
+      return undefined;
+    }
+  }
+
+  // Disable a button and say what is happening while its request runs.
+  async function withBusy(btn, label, fn) {
+    const html = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = `<span class="spin" aria-hidden="true"></span>${esc(label)}`;
+    try {
+      return await fn();
+    } finally {
+      btn.disabled = false;
+      btn.innerHTML = html;
+    }
   }
 
   // ---------- Formatting Helpers ----------
@@ -57,15 +106,31 @@
       .replace(/'/g, "&#39;");
 
   const jsArg = (v) => esc(JSON.stringify(v));
+  const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  const ICONS = {
+    right: '<path d="m9 6 6 6-6 6"/>',
+    down: '<path d="m6 9 6 6 6-6"/>',
+    left: '<path d="m15 6-6 6 6 6"/>',
+    close: '<path d="M6 6l12 12M18 6 6 18"/>',
+    lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  };
+  const icon = (name, size = 14) =>
+    `<svg class="icon" aria-hidden="true" focusable="false" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+  const SPIN = '<span class="spin" aria-hidden="true"></span>';
+  const dotHtml = (cls) => `<span class="dot ${cls}" aria-hidden="true"></span>`;
 
   function relTime(epoch) {
     if (!epoch) return "never";
-    const diff = Math.max(0, Math.floor(Date.now() / 1000) - Number(epoch));
+    const diff = Math.max(0, nowSec() - Number(epoch));
     if (diff < 60) return "just now";
     if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
     return `${Math.floor(diff / 86400)}d ago`;
   }
+  // Live text: the ticker below keeps these current without redrawing the page.
+  const relSpan = (epoch) => `<span data-rel="${Number(epoch) || 0}">${relTime(epoch)}</span>`;
 
   function fmtDate(epoch) {
     if (!epoch) return "";
@@ -86,31 +151,82 @@
     const r = s % 60;
     return m > 0 ? `${m}m ${String(r).padStart(2, "0")}s left` : `${r}s left`;
   }
+  const expSpan = (p) => {
+    const left = p.expAt - nowSec();
+    return `<span class="small num nowrap ${left < 120 ? "warn-text strong" : "faint"}" data-exp="${p.expAt}">${fmtMins(left)}</span>`;
+  };
 
-  let toastTimer = null;
-  function toast(msg) {
-    const el = document.getElementById("toast");
-    el.textContent = msg;
-    el.classList.remove("hidden");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
+  setInterval(() => {
+    document.querySelectorAll("[data-rel]").forEach((el) => {
+      const t = relTime(Number(el.dataset.rel));
+      if (el.textContent !== t) el.textContent = t;
+    });
+    document.querySelectorAll("[data-exp]").forEach((el) => {
+      const left = Number(el.dataset.exp) - nowSec();
+      const t = fmtMins(left);
+      if (el.textContent !== t) el.textContent = t;
+      if (left < 120) { el.classList.remove("faint"); el.classList.add("warn-text", "strong"); }
+    });
+  }, 1000);
+
+  // Plain-language next step for the errors people actually meet.
+  function explain(msg) {
+    const m = String(msg || "").toLowerCase();
+    if (m.includes("host key changed")) return "This machine's identity key is different from the one PatchPilot saved. If you reinstalled it, remove it here and add it again. If you did not, another device may be using its address.";
+    if (m.includes("authentication") || m.includes("permission denied") || m.includes("401")) return "The machine refused the login. Check the user name and the password or key.";
+    if (m.includes("getaddrinfo") || m.includes("name or service")) return "That name was not found on your network. Try the IP address instead.";
+    if (m.includes("certificate")) return "Its TLS certificate is not trusted. If it is self-signed, tick 'Allow a self-signed TLS certificate'.";
+    if (/timed out|timeout|unable to connect|refused|unreachable|no route/.test(m)) return "PatchPilot could not reach it. Check that it is switched on and that the address and port are right.";
+    return "";
+  }
+
+  // Confirmations fade out. Errors stay until dismissed, so they cannot be missed.
+  function toast(msg, kind = "ok", action = null) {
+    const box = $("toasts");
+    const el = document.createElement("div");
+    el.className = `toast ${kind === "bad" ? "bad" : ""}`;
+    if (kind === "bad") el.setAttribute("role", "alert");
+    const text = document.createElement("span");
+    text.className = "toast-text";
+    text.textContent = msg;
+    el.append(text);
+    if (action) {
+      const b = document.createElement("button");
+      b.className = "btn sm";
+      b.textContent = action.label;
+      b.addEventListener("click", () => { el.remove(); action.run(); });
+      el.append(b);
+    }
+    const x = document.createElement("button");
+    x.className = "icon-btn";
+    x.setAttribute("aria-label", "Dismiss");
+    x.innerHTML = icon("close");
+    x.addEventListener("click", () => el.remove());
+    el.append(x);
+    [...box.children].filter((c) => c.firstChild.textContent === msg).forEach((c) => c.remove());
+    box.append(el);
+    while (box.children.length > 3) box.firstChild.remove();
+    if (kind !== "bad") setTimeout(() => el.remove(), action ? 10000 : 4000);
   }
 
   async function copyText(text, label = "Copied") {
     try {
       await navigator.clipboard.writeText(text);
       toast(label);
+      return true;
     } catch {
       const ta = document.createElement("textarea");
       ta.value = text;
-      document.body.appendChild(ta);
+      ($("modalBackdrop").classList.contains("hidden") ? document.body : $("modalBody")).appendChild(ta);
       ta.select();
-      document.execCommand("copy");
+      const ok = document.execCommand("copy");
       ta.remove();
-      toast(label);
+      toast(ok ? label : "Could not copy. Select the text and press Ctrl+C.", ok ? "ok" : "bad");
+      return ok;
     }
   }
 
+  // ---------- Machine status (one source of truth for every page) ----------
   function hostByName(name) {
     return (ui.state?.hosts || []).find((h) => h.name === name);
   }
@@ -122,80 +238,202 @@
       scanned: true,
       updates: (s.updates || []).length,
       sec: Number(s.security_updates || 0),
-      vulns: Object.keys(s.vulns || {}).length,
+      vulns: Object.values(s.vulns || {}).reduce((n, ids) => n + ids.length, 0),
       reboot: Boolean(s.reboot_required),
     };
+  }
+
+  const openRequests = () => (ui.state?.pending || []).filter((p) => p.status === "pending");
+  const requestFor = (name, action) =>
+    (ui.state?.pending || []).find((p) => p.host === name && p.action === action && (p.status === "pending" || p.status === "running"));
+
+  function hostJob(h) {
+    if (h.job) return h.job;
+    const p = (ui.state?.pending || []).find((x) => x.host === h.name && x.status === "running");
+    return p ? (p.action === "reboot" ? "Rebooting" : "Patching") : "";
+  }
+
+  const needsAttention = (h) => {
+    const c = hostCounts(h);
+    return Boolean(c.sec || c.reboot || h.scan_error);
+  };
+
+  function describeHost(h) {
+    const c = hostCounts(h);
+    const parts = [];
+    if (h.scan_error) parts.push("Last scan failed");
+    if (c.sec) parts.push(plural(c.sec, "security update"));
+    if (c.vulns) parts.push(plural(c.vulns, "known vulnerability", "known vulnerabilities"));
+    if (c.reboot) parts.push("Reboot needed");
+    return parts.join(" · ");
+  }
+
+  // Worst news first. A machine that was never scanned, or whose scan failed, is never shown as fine.
+  function statusOf(list) {
+    const cs = list.map(hostCounts);
+    const sum = (k) => cs.reduce((n, c) => n + Number(c[k]), 0);
+    const job = list.map(hostJob).find(Boolean);
+    const failed = list.filter((h) => h.scan_error).length;
+    const unscanned = list.filter((h) => !h.last_scan && !h.scan_error).length;
+    const sec = sum("sec"), upd = sum("updates"), reboot = cs.some((c) => c.reboot);
+    const text = (t) => `<span class="small muted nowrap">${t}</span>`;
+    if (job) return { dot: "dot-acc pulse", html: `<span class="status-text">${SPIN}${job}…</span>` };
+    const pills = [];
+    if (failed) pills.push(`<span class="pill pill-bad">${list.length > 1 ? `${failed} scan failed` : "Scan failed"}</span>`);
+    if (sec) pills.push(`<span class="pill pill-bad">${sec} security</span>`);
+    if (pills.length) return { dot: "dot-bad", html: pills.join("") };
+    if (reboot) return { dot: "dot-warn", html: `<span class="pill pill-warn">Reboot needed</span>` };
+    if (upd) return { dot: "dot-warn", html: text(plural(upd, "update")) };
+    if (unscanned) return { dot: "dot-muted", html: text(list.length > 1 ? `${unscanned} not scanned` : "Not scanned") };
+    return { dot: "dot-ok", html: text("Up to date") };
+  }
+
+  const osRelease = (s) => {
+    const raw = String(s?.os || s?.release || "");
+    const m = raw.match(/(?:PRETTY_NAME|DISTRIB_DESCRIPTION)=["']?([^"'\n]+)/) || raw.match(/^NAME=["']?([^"'\n]+)/);
+    return m ? m[1] : raw.split("\n")[0];
+  };
+
+  // ---------- DOM patching ----------
+  // Update the page in place instead of rebuilding it, so background refreshes never drop keyboard focus,
+  // swallow a click, close a selection or wipe text that is being typed.
+  const keyOf = (n) => (n.nodeType === 1 ? n.getAttribute("data-key") || n.id || "" : "");
+  const sameNode = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName && keyOf(a) === keyOf(b);
+
+  function patchNode(cur, want) {
+    if (cur.nodeType !== 1) {
+      if (cur.nodeValue !== want.nodeValue) cur.nodeValue = want.nodeValue;
+      return;
+    }
+    for (const { name } of [...cur.attributes]) if (!want.hasAttribute(name)) cur.removeAttribute(name);
+    for (const { name, value } of [...want.attributes]) if (cur.getAttribute(name) !== value) cur.setAttribute(name, value);
+    if (cur.nodeName === "TEXTAREA") {
+      if (cur.defaultValue !== want.defaultValue) {
+        cur.defaultValue = want.defaultValue;
+        if (cur !== document.activeElement) cur.value = want.defaultValue;
+      }
+      return;
+    }
+    if (cur.nodeName === "INPUT") {
+      if (cur.type === "checkbox" || cur.type === "radio") cur.checked = want.hasAttribute("checked");
+      else if (want.hasAttribute("value") && cur !== document.activeElement && cur.value !== want.getAttribute("value")) cur.value = want.getAttribute("value");
+      return;
+    }
+    patchChildren(cur, want);
+  }
+
+  function patchChildren(parent, want) {
+    const wanted = new Set([...want.childNodes].map(keyOf).filter(Boolean));
+    let cur = parent.firstChild;
+    const drop = () => { const next = cur.nextSibling; cur.remove(); cur = next; };
+    for (const w of [...want.childNodes]) {
+      while (cur && keyOf(cur) && !wanted.has(keyOf(cur))) drop();       // rows that no longer exist
+      let hit = cur && sameNode(cur, w) ? cur : null;
+      if (!hit && keyOf(w)) for (let s = cur; s && !hit; s = s.nextSibling) if (sameNode(s, w)) hit = s;
+      if (!hit) { parent.insertBefore(w, cur); continue; }
+      if (hit === cur) cur = cur.nextSibling;
+      else parent.insertBefore(hit, cur);
+      patchNode(hit, w);
+    }
+    while (cur) drop();
   }
 
   // ---------- State Sync ----------
   function applyState(nextState) {
     if (!nextState) return;
     if (nextState.logs && nextState.logs.length) {
-      if (ui.lastLogSeq === 0) {
-        ui.logs = nextState.logs.slice(-500);
-      } else {
-        for (const item of nextState.logs) {
-          if (item.seq > ui.lastLogSeq) ui.logs.push(item);
-        }
-        if (ui.logs.length > 500) ui.logs = ui.logs.slice(-500);
-      }
+      const first = ui.lastLogSeq === 0;
+      const fresh = first ? nextState.logs.slice(-500) : nextState.logs.filter((l) => l.seq > ui.lastLogSeq);
+      ui.logs = first ? fresh : ui.logs.concat(fresh).slice(-500);
       ui.lastLogSeq = nextState.log_seq || ui.lastLogSeq;
-      renderLogs();
-    } else if (nextState.log_seq === 0 && ui.logs.length > 0) {
-      ui.logs = [];
-      ui.lastLogSeq = 0;
-      renderLogs();
+      if (fresh.length) {
+        appendLogs(fresh, first);
+        if (!first && !nextState.locked) reportProblems(fresh);
+      }
     }
 
     const prevLocked = ui.state?.locked;
+    const t = nowSec();
+    for (const p of nextState.pending || []) p.expAt = t + p.expires_in;
     ui.state = nextState;
+    if (!nextState.locked) announceRequests();
 
     // Sync theme immediately
     const th = nextState.theme === "light" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", th);
-    const themeBtn = document.getElementById("btnThemeToggle");
-    if (themeBtn) themeBtn.textContent = th === "dark" ? "Light" : "Dark";
+    const themeBtn = $("btnThemeToggle");
+    themeBtn.textContent = th === "dark" ? "Light" : "Dark";
+    themeBtn.setAttribute("aria-label", `Switch to ${th === "dark" ? "light" : "dark"} theme`);
 
-    // Prune stale selections
-    const validHosts = new Set((nextState.hosts || []).map((h) => h.name));
-    for (const n of [...ui.selectedHosts]) if (!validHosts.has(n)) ui.selectedHosts.delete(n);
-
-    const validSnaps = new Set((nextState.snapshots || []).filter((r) => r.ours).map((r) => `${r.guest}/${r.snap}`));
-    for (const k of [...ui.selectedSnaps]) if (!validSnaps.has(k)) ui.selectedSnaps.delete(k);
+    // Prune stale selections (only while unlocked: a locked state carries no machine list)
+    if (!nextState.locked) {
+      const validHosts = new Set((nextState.hosts || []).map((h) => h.name));
+      for (const n of [...ui.selectedHosts]) if (!validHosts.has(n)) ui.selectedHosts.delete(n);
+      const validSnaps = new Set((nextState.snapshots || []).filter((r) => r.ours).map((r) => `${r.guest}/${r.snap}`));
+      for (const k of [...ui.selectedSnaps]) if (!validSnaps.has(k)) ui.selectedSnaps.delete(k);
+    }
 
     if (prevLocked === false && nextState.locked === true) {
       closeModal();
-      ui.selectedHost = null;
-      ui.view = "home";
+      Object.assign(ui, { selectedHost: null, view: "home", stack: [], knownPending: null, moreMenuOpen: false, lastViewKey: "", lastRenderHash: "" });
+      ui.selectedHosts.clear();
+      ui.notesDrafts.clear();
+      $("viewRoot").innerHTML = "";
+      $("toasts").innerHTML = "";
     }
 
     renderChrome();
+    renderScreen();
+  }
 
-    // Avoid blowing away an actively focused text input during background polling
-    const activeTag = document.activeElement?.tagName;
-    const isTypingInCanvas =
-      document.activeElement &&
-      document.getElementById("viewRoot")?.contains(document.activeElement) &&
-      (activeTag === "INPUT" || activeTag === "TEXTAREA" || activeTag === "SELECT");
+  // Background jobs report through the log, which is closed by default: bring failures to the user.
+  function reportProblems(fresh) {
+    const bad = fresh.filter((l) => l.level === "bad" && !/^(scan finished|ALERT )/.test(l.text));
+    if (!bad.length) return;
+    if (!ui.logOpen) ui.logUnseenProblem = true;
+    const open = { label: "Open log", run: () => { if (!ui.logOpen) toggleLogDrawer(); } };
+    if (bad.length > 2) toast(`${bad.length} things went wrong in the background.`, "bad", open);
+    else bad.forEach((l) => toast(`${l.host === "app" ? "" : `${l.host}: `}${l.text}`, "bad", open));
+  }
 
-    if (!isTypingInCanvas) {
-      renderScreen(false);
+  // An AI tool asked for something: say so wherever the user is, because requests expire in 15 minutes.
+  function announceRequests() {
+    const open = openRequests();
+    if (ui.knownPending) {
+      const fresh = open.filter((p) => !ui.knownPending.has(p.id) && p.by !== "you");
+      if (fresh.length && ui.view !== "approvals") {
+        const p = fresh[0];
+        toast(
+          fresh.length === 1 ? `${p.by} asks to ${p.action} ${p.host}.` : `${fresh.length} new requests are waiting for your approval.`,
+          "ok",
+          { label: "Review", run: () => go("approvals") }
+        );
+      }
     }
+    ui.knownPending = new Set((ui.state.pending || []).map((p) => p.id));
   }
 
   async function pollState() {
     try {
       const qs = ui.lastLogSeq ? `?since=${ui.lastLogSeq}` : "";
       await api("GET", `/api/state${qs}`);
+      ui.missedPolls = 0;
     } catch {
-      // Transient local hiccup; retry on next tick
+      ui.missedPolls += 1;
+    }
+    const lost = ui.missedPolls >= 3;
+    $("connBanner").classList.toggle("hidden", !lost);
+    if (lost) {
+      $("mcpDot").className = "dot dot-bad";
+      $("mcpText").textContent = "Not responding";
+      const err = $("authErr");
+      if (err && ui.state?.locked) { err.className = "err-text"; err.textContent = "PatchPilot is not responding. Close it and open it again."; }
     }
   }
 
   function schedulePoll() {
     const busy = (ui.state?.busy || []).length > 0;
-    const hasPending = (ui.state?.pending || []).some((p) => p.status === "pending");
-    const delay = busy ? 900 : hasPending ? 1500 : 2500;
+    const delay = busy ? 900 : openRequests().length ? 1500 : 2500;
     setTimeout(async () => {
       await pollState();
       schedulePoll();
@@ -212,351 +450,395 @@
   }
 
   // ---------- Navigation ----------
-  function go(view, hostName = null) {
-    ui.view = view;
-    ui.moreMenuOpen = false;
-    if (hostName !== null) {
-      ui.selectedHost = hostName;
-      ui.detailTab = "updates";
-    }
+  function show(view, host, tab, scroll) {
+    Object.assign(ui, { view, selectedHost: host, detailTab: tab, moreMenuOpen: false });
     renderChrome();
     renderScreen(true);
+    $("main").scrollTop = scroll;
+    // The control that was used is gone, so continue reading from the new page.
+    if (document.activeElement === document.body) $("main").focus({ preventScroll: true });
+  }
+
+  function go(view, hostName = null, topLevel = false) {
+    if (topLevel) ui.stack = [];
+    else if (view !== ui.view || hostName !== ui.selectedHost) {
+      ui.stack.push({ view: ui.view, host: ui.selectedHost, tab: ui.detailTab, scroll: $("main").scrollTop });
+      ui.stack = ui.stack.slice(-20);
+    }
+    show(view, hostName, "updates", 0);
+  }
+
+  function back() {
+    let p = ui.stack.pop();
+    while (p && p.host && !hostByName(p.host)) p = ui.stack.pop();      // that machine was removed meanwhile
+    if (p) show(p.view, p.host, p.tab, p.scroll);
+    else if (ui.view === "machine-detail") show("machines", null, "updates", 0);
+  }
+
+  function backLabel() {
+    const p = ui.stack.at(-1);
+    return p?.host || { home: "Home", approvals: "Approvals" }[p?.view] || "Machines";
   }
 
   // ---------- Render Chrome (Sidebar, MCP pill, Busy state) ----------
   function renderChrome() {
     const st = ui.state;
     if (!st) return;
-
-    const authLayer = document.getElementById("authLayer");
-    const appShell = document.getElementById("appShell");
-
-    if (st.locked || !st.onboarded) {
-      appShell.classList.add("hidden");
-      authLayer.classList.remove("hidden");
-      document.getElementById("logDrawer").classList.add("hidden");
-      ui.logOpen = false;
+    const authLayer = $("authLayer");
+    const appShell = $("appShell");
+    const outside = st.locked || !st.onboarded;
+    authLayer.classList.toggle("hidden", !outside);
+    appShell.classList.toggle("hidden", outside);
+    $("skipLink").classList.toggle("hidden", outside);
+    if (outside) {
+      if (ui.logOpen) toggleLogDrawer();
       return;
     }
-
-    authLayer.classList.add("hidden");
-    appShell.classList.remove("hidden");
+    authLayer.dataset.wasOpen = "1";
 
     // MCP pill
-    const dot = document.getElementById("mcpDot");
-    const txt = document.getElementById("mcpText");
-    if (st.mcp?.error) {
-      dot.className = "dot dot-bad";
-      txt.textContent = "MCP failed";
-    } else if (st.mcp?.running) {
-      dot.className = "dot dot-ok";
-      txt.textContent = "MCP active · local";
-    } else {
-      dot.className = "dot dot-warn";
-      txt.textContent = "MCP starting...";
-    }
+    const mcp = st.mcp || {};
+    $("mcpDot").className = `dot ${mcp.error ? "dot-bad" : mcp.running ? "dot-ok" : "dot-warn"}`;
+    $("mcpText").textContent = mcp.error ? "MCP server failed" : mcp.running ? "MCP active · local" : "MCP starting…";
 
     // Active nav
     const navTarget = ui.view === "machine-detail" ? "machines" : ui.view;
     document.querySelectorAll("[data-nav]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.nav === navTarget);
+      const on = btn.dataset.nav === navTarget;
+      btn.classList.toggle("active", on);
+      if (on) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
 
     // Badges
-    document.getElementById("badgeMachines").textContent = String((st.hosts || []).length);
-    const pendingN = (st.pending || []).filter((p) => p.status === "pending").length;
-    const ab = document.getElementById("badgeApprovals");
+    $("badgeMachines").textContent = String((st.hosts || []).length);
+    const pendingN = openRequests().length;
+    const ab = $("badgeApprovals");
     ab.textContent = String(pendingN);
+    ab.setAttribute("aria-label", `${pendingN} waiting for approval`);
     ab.classList.toggle("hidden", pendingN === 0);
 
     // Busy indicator
     const busy = st.busy || [];
-    const bb = document.getElementById("busyBanner");
-    const logDot = document.getElementById("logStatusDot");
-    if (busy.length > 0) {
-      bb.classList.remove("hidden");
-      document.getElementById("busyText").textContent = busy[0];
-      logDot.className = "dot dot-acc pulse";
-    } else {
-      bb.classList.add("hidden");
-      logDot.className = "dot dot-ok";
+    $("busyBanner").classList.toggle("hidden", busy.length === 0);
+    if (busy.length) {
+      const label = busy.length > 1 ? `${busy[0]} (+${busy.length - 1} more)` : busy[0];
+      if ($("busyText").textContent !== label) $("busyText").textContent = label;
+      $("busyBanner").title = busy.join("\n");
     }
+    $("logStatusDot").className = `dot ${ui.logUnseenProblem ? "dot-bad" : busy.length ? "dot-acc pulse" : "dot-ok"}`;
+    $("logToggleText").textContent = ui.logUnseenProblem ? "Log: problem" : "Live log";
   }
 
   // ---------- Render Screens ----------
+  const VIEWS = {
+    home: viewHome, machines: viewMachines, "machine-detail": viewMachineDetail, approvals: viewApprovals,
+    ai: viewAi, snapshots: viewSnapshots, settings: viewSettings,
+  };
+
   function renderScreen(force = false) {
     const st = ui.state;
     if (!st) return;
+    if (st.locked) { renderAuthScreen(); return; }
+    if (!st.onboarded) { renderOnboardingScreen(); return; }
 
-    if (st.locked) {
-      renderAuthScreen(force);
-      return;
-    }
-    if (!st.onboarded) {
-      renderOnboardingScreen(force);
-      return;
-    }
-
-    const root = document.getElementById("viewRoot");
-    const stateSnap = JSON.stringify([
-      ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch,
-      [...ui.expandedParents], [...ui.selectedHosts], [...ui.expandedCmds], [...ui.expandedOutputs],
-      ui.showApprovalHistory, [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.moreMenuOpen,
-      st.hosts, st.pending, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp,
+    const steady = (st.pending || []).map(({ expires_in, expAt, ...p }) => p);   // countdowns tick on their own
+    const hash = JSON.stringify([
+      ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts],
+      [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
+      [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
+      steady, st.hosts, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
     ]);
-    if (!force && stateSnap === ui.lastRenderHash) return;
-    ui.lastRenderHash = stateSnap;
+    if (!force && hash === ui.lastRenderHash) return;
+    ui.lastRenderHash = hash;
 
-    const canvas = document.querySelector(".main-canvas");
-    const prevScroll = canvas ? canvas.scrollTop : 0;
-
-    if (ui.view === "home") root.innerHTML = viewHome();
-    else if (ui.view === "machines") root.innerHTML = viewMachines();
-    else if (ui.view === "machine-detail") root.innerHTML = viewMachineDetail();
-    else if (ui.view === "approvals") root.innerHTML = viewApprovals();
-    else if (ui.view === "ai") root.innerHTML = viewAi();
-    else if (ui.view === "snapshots") root.innerHTML = viewSnapshots();
-    else if (ui.view === "settings") root.innerHTML = viewSettings();
-
-    if (canvas) canvas.scrollTop = prevScroll;
+    const root = $("viewRoot");
+    const html = VIEWS[ui.view]();
+    const viewKey = `${ui.view}|${ui.selectedHost || ""}`;
+    if (viewKey !== ui.lastViewKey) {
+      ui.lastViewKey = viewKey;
+      root.innerHTML = html;
+    } else {
+      const tpl = document.createElement("template");
+      tpl.innerHTML = html;
+      patchChildren(root, tpl.content);
+    }
+    root.querySelectorAll("[data-some]").forEach((el) => { el.indeterminate = el.dataset.some === "1"; });
   }
 
   // ---------- Auth (Unlock / Create Vault) ----------
-  function renderAuthScreen(force) {
-    const el = document.getElementById("authLayer");
+  function renderAuthScreen() {
+    const el = $("authLayer");
     const mode = ui.state.vault_exists ? "unlock" : "create";
-    if (!force && el.dataset.mode === mode) return;
+    if (el.dataset.mode === mode) return;
     el.dataset.mode = mode;
+    const create = mode === "create";
+    const idleLock = !create && el.dataset.wasOpen === "1" && !ui.lockedByUser && ui.state.autolock > 0;
+    ui.lockedByUser = false;
 
     el.innerHTML = `
       <div class="auth-box">
         <div class="auth-brand">
-          <div class="brand-mark">PP</div>
+          <div class="brand-mark" aria-hidden="true">PP</div>
           <h1 class="h1">PatchPilot</h1>
-          <p class="sub">${mode === "create"
+          <p class="sub">${create
             ? "Create a master passphrase to encrypt your local vault."
+            : idleLock
+            ? `Locked after ${ui.state.autolock} minutes without activity. Enter your master passphrase to continue.`
             : "Enter your master passphrase to unlock the vault."}</p>
         </div>
 
-        <form id="authForm" class="card card-pad form-stack">
+        <form id="authForm" class="card card-pad form-stack" novalidate>
           <div>
             <label class="field-label" for="pw1">Master passphrase</label>
-            <input id="pw1" type="password" class="input" autocomplete="off" autofocus
-              placeholder="${mode === "create" ? "At least 12 characters" : "Enter passphrase"}" />
+            <input id="pw1" type="password" class="input" autocomplete="off" />
+            ${create ? `<div id="pw1_hint" class="field-hint">Use at least 12 characters. A few unrelated words work well.</div>` : ""}
           </div>
-          ${mode === "create" ? `
+          ${create ? `
             <div>
               <label class="field-label" for="pw2">Repeat passphrase</label>
-              <input id="pw2" type="password" class="input" autocomplete="off" placeholder="Repeat passphrase" />
+              <input id="pw2" type="password" class="input" autocomplete="off" />
             </div>
-            <p class="row-sub">
-              Encrypted with AES-256-GCM (scrypt 128 MiB). Never sent anywhere, and AI tools never see your passwords or SSH keys. If forgotten, the vault cannot be recovered.
-            </p>
+            <div class="caution-box">Write it down somewhere safe. If you forget it, nobody can recover the vault.</div>
+            <p class="row-sub">Encrypted with AES-256-GCM on this PC only. AI tools never see your passwords or SSH keys.</p>
           ` : `
-            <p class="row-sub">Locks automatically when you are away. AI tools receive HTTP 503 while locked.</p>
+            <p class="row-sub">While the vault is locked, AI tools cannot scan or patch anything.</p>
           `}
-          <div id="authErr" class="err-text"></div>
+          <div id="authErr" class="err-text" role="alert"></div>
           <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">
-            ${mode === "create" ? "Create vault and continue" : "Unlock vault"}
+            ${create ? "Create vault and continue" : "Unlock vault"}
           </button>
         </form>
       </div>
     `;
 
-    const form = document.getElementById("authForm");
-    form.addEventListener("submit", async (e) => {
+    const pw1El = $("pw1");
+    const err = $("authErr");
+    pw1El.focus();
+    if (create) {
+      pw1El.addEventListener("input", () => {
+        const n = pw1El.value.length;
+        $("pw1_hint").textContent = n === 0 ? "Use at least 12 characters. A few unrelated words work well." : n < 12 ? `${n} of 12 characters` : "Long enough";
+      });
+    }
+    const caps = (e) => {
+      if (!e.getModifierState) return;
+      const on = e.getModifierState("CapsLock");
+      if (on && !err.textContent) { err.className = "err-text"; err.textContent = "Caps Lock is on."; }
+      else if (!on && err.textContent === "Caps Lock is on.") err.textContent = "";
+    };
+    $("authForm").addEventListener("keyup", caps);
+
+    $("authForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const pw1 = document.getElementById("pw1").value;
-      const err = document.getElementById("authErr");
-      const btn = document.getElementById("authSubmit");
-      if (mode === "create") {
-        const pw2 = document.getElementById("pw2").value;
-        if (pw1.length < 12) {
-          err.textContent = `${pw1.length}/12 characters. Please use at least 12.`;
-          return;
-        }
-        if (pw1 !== pw2) {
-          err.textContent = "The two passphrases do not match.";
-          return;
-        }
+      const pw1 = pw1El.value;
+      err.className = "err-text";
+      err.textContent = "";
+      if (!pw1) { fieldError("pw1", "Enter your master passphrase."); pw1El.focus(); return; }
+      if (create) {
+        if (pw1.length < 12) { fieldError("pw1", `That is ${pw1.length} characters. Use at least 12.`); pw1El.focus(); return; }
+        if (pw1 !== $("pw2").value) { fieldError("pw2", "The two passphrases do not match."); $("pw2").focus(); return; }
       }
-      err.textContent = "Deriving key (a second or two)...";
-      btn.disabled = true;
       try {
-        await api("POST", mode === "create" ? "/api/vault/create" : "/api/vault/unlock", { passphrase: pw1 });
-        el.dataset.mode = "";
+        await withBusy($("authSubmit"), create ? "Creating vault…" : "Unlocking…", () =>
+          api("POST", create ? "/api/vault/create" : "/api/vault/unlock", { passphrase: pw1 }));
+        el.dataset.wasOpen = "1";
+        if (el.dataset.mode === mode) el.dataset.mode = "";
+        if (ui.state.onboarded) { el.innerHTML = ""; $("main").focus({ preventScroll: true }); }
       } catch (ex) {
-        err.textContent = ex.message;
-        btn.disabled = false;
+        err.textContent = /wrong passphrase/i.test(ex.message)
+          ? "That passphrase did not open the vault. Check Caps Lock and keyboard layout, then try again."
+          : ex.message;
+        pw1El.focus();
+        pw1El.select();
       }
     });
   }
 
   // ---------- First-Time Onboarding: Connect AI App ----------
-  function renderOnboardingScreen(force) {
-    const el = document.getElementById("authLayer");
-    if (!force && el.dataset.mode === "onboard") return;
+  function renderOnboardingScreen() {
+    const el = $("authLayer");
+    if (el.dataset.mode === "onboard") return;
     el.dataset.mode = "onboard";
+    el.dataset.wasOpen = "1";
 
     el.innerHTML = `
       <div class="auth-box wide">
         <div>
           <h1 class="h1">Connect your AI app</h1>
-          <p class="sub">PatchPilot runs a private MCP server on this PC only. Create a token for Antigravity, Claude Code, or another MCP client — or skip and do this later in AI Access.</p>
+          <p class="sub">PatchPilot runs a private MCP server on this PC only. Create a token for Antigravity, Claude Code or another MCP client. You can also skip this and do it later under AI Access.</p>
         </div>
-        <div class="card card-pad form-stack" id="onboardTokenBox">
-          ${tokenFormHtml("onboard")}
-        </div>
+        <div class="card card-pad form-stack">${tokenFormHtml("onboard")}</div>
+        <div id="onboardGuard" class="caution-box hidden" role="alert">You have not copied the config yet, and it is shown only once.</div>
         <div class="btn-row" style="justify-content:flex-end;">
-          <button id="btnFinishOnboard" class="btn-acc">Continue to Home →</button>
+          <button id="btnFinishOnboard" class="btn">Skip for now</button>
         </div>
       </div>
     `;
-    wireTokenForm("onboard");
-    document.getElementById("btnFinishOnboard").addEventListener("click", async () => {
-      el.dataset.mode = "";
-      await api("POST", "/api/settings", { onboarded: true });
-      go("home");
+    const finish = $("btnFinishOnboard");
+    let warned = false;
+    const form = wireTokenForm("onboard", () => {
+      finish.textContent = "Continue to Home";
+      if (form.copied()) $("onboardGuard").classList.add("hidden");
     });
+    $("onboard_tool").focus();
+    finish.addEventListener("click", () => attempt(async () => {
+      if (form.created() && !form.copied() && !warned) {
+        warned = true;
+        $("onboardGuard").classList.remove("hidden");
+        finish.textContent = "Continue without copying";
+        return;
+      }
+      await api("POST", "/api/settings", { onboarded: true });
+      el.dataset.mode = "";
+      el.innerHTML = "";
+      go("home", null, true);
+    }));
   }
 
   // ---------- 1. HOME (Calm, Minimalist Overview) ----------
   function viewHome() {
     const hosts = ui.state.hosts || [];
-    const pending = (ui.state.pending || []).filter((p) => p.status === "pending");
-    const alerts = (ui.state.alerts || []).filter((a) => !a.ack);
+    const pending = openRequests();
+    const needy = hosts.filter(needsAttention);
+    const needyNames = new Set(needy.map((h) => h.name));
+    const unscanned = hosts.filter((h) => !h.last_scan && !h.scan_error).length;
+    const totalSec = hosts.reduce((n, h) => n + hostCounts(h).sec, 0);
+    const latestScan = Math.max(0, ...hosts.map((h) => h.last_scan?.t || 0));
 
-    let totalSec = 0;
-    let attentionCount = 0;
-    let latestScan = 0;
-    for (const h of hosts) {
-      const c = hostCounts(h);
-      totalSec += c.sec;
-      if (c.sec > 0 || c.reboot) attentionCount += 1;
-      if (h.last_scan?.t && h.last_scan.t > latestScan) latestScan = h.last_scan.t;
-    }
+    // Unread notices that the machine rows do not already say. Notices about fixed problems stay in Settings > Audit.
+    const seen = new Set();
+    const notices = (ui.state.alerts || []).filter((a) => {
+      if (a.ack) return false;
+      if (a.host === "*") return true;
+      const h = hostByName(a.host);
+      if (a.level !== "info" || !h || needyNames.has(a.host) || seen.has(a.host) || !hostCounts(h).updates) return false;
+      seen.add(a.host);
+      return true;
+    });
 
-    const allClear = hosts.length > 0 && pending.length === 0 && alerts.length === 0 && attentionCount === 0;
-    const headline =
-      hosts.length === 0
-        ? "Add your first machine"
-        : allClear
-        ? "Everything looks healthy"
-        : attentionCount > 0
-        ? `${attentionCount} machine${attentionCount === 1 ? "" : "s"} need attention`
-        : `${pending.length + alerts.length} item${pending.length + alerts.length === 1 ? "" : "s"} waiting for you`;
+    const waiting = pending.length + notices.length;
+    const [headline, dotClass] =
+      hosts.length === 0 ? ["Add your first machine", "dot-muted"]
+      : needy.length ? [`${plural(needy.length, "machine")} ${needy.length === 1 ? "needs" : "need"} attention`, totalSec || needy.some((h) => h.scan_error) ? "dot-bad" : "dot-warn"]
+      : waiting ? [`${plural(waiting, "item")} waiting for you`, "dot-warn"]
+      : unscanned ? [unscanned === hosts.length ? "Not scanned yet" : `${plural(unscanned, "machine")} not scanned yet`, "dot-muted"]
+      : ["Everything looks healthy", "dot-ok"];
 
-    const dotClass =
-      hosts.length === 0 ? "dot-muted" : allClear ? "dot-ok" : totalSec > 0 ? "dot-bad" : "dot-warn";
-
-    const topHosts = hosts.filter((h) => !h.parent);
+    const facts = [plural(hosts.length, "machine")];
+    if (latestScan) facts.push(plural(totalSec, "security update"));
+    facts.push(`${pending.length} waiting for approval`);
+    if (unscanned) facts.push(`${unscanned} not scanned`);
+    const scanningAll = hosts.length > 0 && hosts.every((h) => h.job);
+    const topHosts = hosts.filter((h) => !h.parent || !hostByName(h.parent));
+    const shown = needy.slice(0, 6);
 
     return `
       <section class="page-hero">
         <div>
           <div class="hero-title-row">
-            <span class="dot ${dotClass}"></span>
+            ${dotHtml(dotClass)}
             <h1 class="h1">${esc(headline)}</h1>
           </div>
-          <p class="sub">
-            ${hosts.length} machine${hosts.length === 1 ? "" : "s"} · ${totalSec} security update${totalSec === 1 ? "" : "s"} · ${pending.length} waiting for approval${latestScan ? ` · last scan ${relTime(latestScan)}` : ""}
-          </p>
+          ${hosts.length ? `<p class="sub">${facts.join(" · ")}${latestScan ? ` · last scan ${relSpan(latestScan)}` : ""}</p>` : ""}
         </div>
-        <div class="btn-row">
-          <button class="btn" onclick="PP.openAddMachine()">+ Add machine</button>
-          ${hosts.length ? `<button class="btn-acc" onclick="PP.scanAll()">Scan all</button>` : ""}
-        </div>
+        ${hosts.length ? `
+          <div class="btn-row">
+            <button class="btn" onclick="PP.openAddMachine()">Add machine</button>
+            <button class="btn-acc" ${scanningAll ? "disabled" : ""} onclick="PP.scanAll()">${scanningAll ? "Scanning…" : "Scan all"}</button>
+          </div>
+        ` : ""}
       </section>
 
-      <section class="section">
+      <section class="section" data-key="attention">
         <div class="section-head">
           <h2 class="section-label">Needs your attention</h2>
-          ${pending.length ? `<button class="link-btn" onclick="PP.go('approvals')">Open queue →</button>` : ""}
+          ${pending.length ? `<button class="link-btn" onclick="PP.go('approvals')">Open approvals (${pending.length}) ${icon("right", 12)}</button>` : ""}
         </div>
-        ${pending.length === 0 && alerts.length === 0 ? `
-          <div class="card">
+        ${!waiting && !needy.length ? `
+          <div class="card" data-key="calm">
             <div class="empty-state">
-              <div class="empty-title">Nothing waiting for you</div>
-              <div class="empty-sub">${hosts.length ? "No pending approvals or unread alerts." : "Add a Proxmox host, Linux machine, OpenWrt router, or Docker host to begin."}</div>
+              ${!hosts.length ? `
+                <div class="empty-title">No machines yet</div>
+                <div class="empty-sub">Start with a Proxmox host, a Linux machine, an OpenWrt router or a Docker host. PatchPilot then finds the updates they need.</div>
+                <div class="btn-row"><button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button></div>
+              ` : unscanned ? `
+                <div class="empty-title">Nothing known yet</div>
+                <div class="empty-sub">${unscanned === hosts.length ? "Scan your machines" : `Scan the remaining ${plural(unscanned, "machine")}`} to find out which updates they need.</div>
+              ` : `
+                <div class="empty-title">Nothing waiting for you</div>
+                <div class="empty-sub">No approvals, failed scans, security updates or reboots.</div>
+              `}
             </div>
           </div>
         ` : `
-          <div class="card">
-            ${alerts.slice(0, 4).map((a) => `
-              <div class="list-row">
+          <div class="card" data-key="list">
+            ${pending.slice(0, 5).map((p) => `
+              <div class="list-row row-link" data-key="p:${esc(p.id)}">
                 <div class="row-main">
-                  <span class="dot ${a.level === "high" ? "dot-bad" : "dot-warn"}"></span>
+                  ${dotHtml(p.action === "reboot" ? "dot-bad" : "dot-warn")}
+                  <button class="row-open" onclick="PP.go('approvals')">
+                    <span class="row-title">${esc(p.by)} ${p.by === "you" ? "asked" : "asks"} to ${esc(p.action)} ${esc(p.host)}</span>
+                    <span class="row-sub">${p.warn ? esc(p.warn) : p.will_snapshot ? `Safety snapshot on ${esc(p.parent)} first` : "Waiting for your approval"}</span>
+                  </button>
+                </div>
+                <div class="row-right">${expSpan(p)}<span class="btn sm" aria-hidden="true">Review</span></div>
+              </div>
+            `).join("")}
+            ${pending.length > 5 ? `<div class="list-head" data-key="p:more">${plural(pending.length - 5, "more request")} under Approvals</div>` : ""}
+            ${shown.map((h) => `
+              <div class="list-row row-link" data-key="h:${esc(h.name)}">
+                <div class="row-main">
+                  ${dotHtml(statusOf([h]).dot)}
+                  <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+                    <span class="row-title">${esc(h.name)}</span>
+                    <span class="row-sub">${esc(describeHost(h))}</span>
+                  </button>
+                </div>
+                <div class="row-right">${hostJob(h) ? statusOf([h]).html : `<span class="btn sm" aria-hidden="true">Open</span>`}</div>
+              </div>
+            `).join("")}
+            ${needy.length > shown.length ? `<div class="list-head" data-key="h:more"><button class="link-btn" onclick="PP.showAttention()">Show all ${needy.length} machines that need attention</button></div>` : ""}
+            ${notices.slice(0, 5).map((a) => `
+              <div class="list-row" data-key="a:${a.idx}">
+                <div class="row-main">
+                  ${dotHtml(a.level === "info" ? "dot-muted" : "dot-warn")}
                   <div class="row-text">
-                    <div class="row-title">${esc(a.host === "*" ? "Security guardrail" : a.host)}</div>
+                    <div class="row-title">${esc(a.host === "*" ? "Blocked request" : a.host)} <span class="small faint" style="font-weight:400;">${relSpan(a.t)}</span></div>
                     <div class="row-sub">${esc(a.msg)}</div>
                   </div>
                 </div>
                 <div class="row-right">
-                  ${a.host !== "*" && hostByName(a.host) ? `<button class="btn sm" onclick="PP.go('machine-detail', ${jsArg(a.host)})">Open</button>` : ""}
                   <button class="ghost-btn sm" onclick="PP.ackAlert(${a.idx})">Dismiss</button>
                 </div>
               </div>
             `).join("")}
-            ${pending.slice(0, 4).map((p) => `
-              <div class="list-row">
-                <div class="row-main">
-                  <span class="dot ${p.action === "reboot" ? "dot-bad" : "dot-warn"}"></span>
-                  <div class="row-text">
-                    <div class="row-title">${esc(p.host)} · ${esc(p.action)} requested by ${esc(p.by)}</div>
-                    <div class="row-sub">${p.warn ? esc(p.warn) : p.will_snapshot ? `Safety snapshot will be taken on ${esc(p.parent)} first` : esc(p.cmd.slice(0, 76))}</div>
-                  </div>
-                </div>
-                <div class="row-right">
-                  <span class="faint" style="font-size:12px;">${fmtMins(p.expires_in)}</span>
-                  <button class="btn sm" onclick="PP.go('approvals')">Review</button>
-                </div>
-              </div>
-            `).join("")}
+            ${notices.length > 5 ? `<div class="list-head" data-key="a:more"><button class="link-btn" onclick="PP.openAudit()">${plural(notices.length - 5, "more notice")} in Settings</button></div>` : ""}
           </div>
         `}
       </section>
 
       ${topHosts.length ? `
-        <section class="section">
+        <section class="section" data-key="fleet">
           <div class="section-head">
-            <h2 class="section-label">Fleet summary</h2>
-            <button class="link-btn" onclick="PP.go('machines')">All ${hosts.length} machines →</button>
+            <h2 class="section-label">All machines</h2>
+            <button class="link-btn" onclick="PP.go('machines')">Open list (${hosts.length}) ${icon("right", 12)}</button>
           </div>
           <div class="card">
             ${topHosts.map((h) => {
               const kids = hosts.filter((c) => c.parent === h.name);
-              const own = hostCounts(h);
-              const groupSec = own.sec + kids.reduce((n, k) => n + hostCounts(k).sec, 0);
-              const groupUpd = own.updates + kids.reduce((n, k) => n + hostCounts(k).updates, 0);
-              const groupReb = own.reboot || kids.some((k) => hostCounts(k).reboot);
-              const anyScan = own.scanned || kids.some((k) => hostCounts(k).scanned);
-              const dot = !anyScan ? "dot-muted" : groupSec ? "dot-bad" : groupReb || groupUpd ? "dot-warn" : "dot-ok";
-              const statusPill = !anyScan
-                ? `<span class="faint" style="font-size:12px;">Not scanned</span>`
-                : groupSec
-                ? `<span class="pill pill-bad">${groupSec} security</span>`
-                : groupReb
-                ? `<span class="pill pill-warn">Reboot needed</span>`
-                : groupUpd
-                ? `<span class="muted" style="font-size:12px;">${groupUpd} updates</span>`
-                : `<span class="muted" style="font-size:12px;">Up to date</span>`;
+              const s = statusOf([h, ...kids]);
               return `
-                <button class="list-row clickable" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+                <div class="list-row row-link" data-key="${esc(h.name)}">
                   <div class="row-main">
-                    <span class="dot ${dot}"></span>
-                    <div class="row-text">
-                      <div class="row-title">
-                        <span>${esc(h.name)}</span>
-                        ${kids.length ? `<span class="muted" style="font-weight:400; font-size:12px;">+ ${kids.length} container${kids.length === 1 ? "" : "s"}</span>` : ""}
-                      </div>
-                      <div class="row-sub">${esc(h.label)} · ${esc(h.address)}</div>
-                    </div>
+                    ${dotHtml(s.dot)}
+                    <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+                      <span class="row-title">${esc(h.name)}${kids.length ? ` <span class="small muted" style="font-weight:400;">+ ${plural(kids.length, "container")}</span>` : ""}</span>
+                      <span class="row-sub">${esc(h.label)} · ${esc(h.address)}</span>
+                    </button>
                   </div>
-                  <div class="row-right">
-                    ${statusPill}
-                    <span class="faint">›</span>
-                  </div>
-                </button>
+                  <div class="row-right">${s.html}<span class="faint">${icon("right")}</span></div>
+                </div>
               `;
             }).join("")}
           </div>
@@ -569,219 +851,229 @@
   function viewMachines() {
     const hosts = ui.state.hosts || [];
     const q = ui.machineSearch.trim().toLowerCase();
+    const filtering = Boolean(q) || ui.machineFilter === "attention";
 
     const matches = (h) => {
-      const c = hostCounts(h);
-      if (ui.machineFilter === "attention" && !(c.sec > 0 || c.reboot || c.updates > 0)) return false;
-      if (q) {
-        const hay = `${h.name} ${h.address} ${h.label} ${h.kind} ${h.notes}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+      if (ui.machineFilter === "attention" && !(needsAttention(h) || hostCounts(h).updates > 0)) return false;
+      return !q || `${h.name} ${h.address} ${h.label} ${h.kind} ${h.notes}`.toLowerCase().includes(q);
     };
 
     const rows = [];
-    hosts.filter((h) => !h.parent).forEach((p) => {
+    hosts.filter((h) => !h.parent || !hostByName(h.parent)).forEach((p) => {
       const kids = hosts.filter((c) => c.parent === p.name);
       const visKids = kids.filter(matches);
-      if (matches(p) || visKids.length) {
-        rows.push({ h: p, kidsCount: kids.length, isChild: false });
-        if (ui.expandedParents.has(p.name) || q || ui.machineFilter === "attention") {
-          visKids.forEach((k) => rows.push({ h: k, kidsCount: 0, isChild: true }));
-        }
-      }
-    });
-    // Include any orphan hosts if present
-    const placed = new Set(rows.map((r) => r.h.name));
-    hosts.forEach((h) => {
-      if (!placed.has(h.name) && matches(h)) rows.push({ h, kidsCount: 0, isChild: Boolean(h.parent) });
+      if (!matches(p) && !visKids.length) return;
+      const open = filtering ? visKids.length > 0 : ui.expandedParents.has(p.name);
+      rows.push({ h: p, kids: kids.length, open, isChild: false });
+      if (open) visKids.forEach((k) => rows.push({ h: k, kids: 0, isChild: true }));
     });
 
-    const selN = ui.selectedHosts.size;
-    const selectedGuests = [...ui.selectedHosts].filter((n) => hostByName(n)?.parent);
+    const names = rows.map((r) => r.h.name);
+    ui.visibleNames = names;
+    const selected = [...ui.selectedHosts];
+    const selN = selected.length;
+    const hiddenSel = selected.filter((n) => !names.includes(n)).length;
+    const visSel = selN - hiddenSel;
+    const hasGuests = selected.some((n) => hostByName(n)?.parent);
 
     return `
       <div class="page-head">
         <div>
           <h1 class="h2">Machines</h1>
-          <p class="sub">Click a machine for updates, CVEs, snapshots, and SSH key settings.</p>
+          <p class="sub">Open a machine to see its updates, known vulnerabilities, snapshots and login.</p>
         </div>
-        <div class="btn-row">
-          ${hosts.length ? `<button class="btn" onclick="PP.scanAll()">Scan all</button>` : ""}
-          <button class="btn-acc" onclick="PP.openAddMachine()">+ Add machine</button>
-        </div>
+        ${hosts.length ? `
+          <div class="btn-row">
+            <button class="btn" onclick="PP.scanAll()">Scan all</button>
+            <button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button>
+          </div>
+        ` : ""}
       </div>
 
       ${hosts.length ? `
-        <div class="toolbar">
-          <input id="machineSearchInput" class="input search-input" value="${esc(ui.machineSearch)}"
-            oninput="PP.setSearch(this.value)" placeholder="Filter machines..." />
-          <div class="seg">
-            <button class="${ui.machineFilter === "all" ? "active" : ""}" onclick="PP.setMachineFilter('all')">All</button>
-            <button class="${ui.machineFilter === "attention" ? "active" : ""}" onclick="PP.setMachineFilter('attention')">Updates &amp; alerts</button>
+        <div class="toolbar" data-key="toolbar">
+          <input id="machineSearchInput" type="search" class="input search-input" value="${esc(ui.machineSearch)}" aria-label="Filter machines"
+            oninput="PP.setSearch(this.value)" placeholder="Filter by name, address or note" />
+          <div class="seg" role="group" aria-label="Which machines to show">
+            <button class="${ui.machineFilter === "all" ? "active" : ""}" aria-pressed="${ui.machineFilter === "all"}" onclick="PP.setMachineFilter('all')">All</button>
+            <button class="${ui.machineFilter === "attention" ? "active" : ""}" aria-pressed="${ui.machineFilter === "attention"}" onclick="PP.setMachineFilter('attention')">With updates or problems</button>
           </div>
         </div>
       ` : ""}
 
+      <div class="card" data-key="list">
+        ${rows.length === 0 ? `
+          <div class="empty-state">
+            <div class="empty-title">${!hosts.length ? "No machines yet" : q ? "No machine matches" : "No updates or problems"}</div>
+            <div class="empty-sub">${!hosts.length ? "Add your first machine and PatchPilot checks it for updates right away." : q ? `Nothing found for "${esc(ui.machineSearch.trim())}".` : "Every scanned machine is up to date."}</div>
+            <div class="btn-row">
+              ${hosts.length ? `<button class="btn" onclick="PP.clearFilters()">Show all machines</button>` : `<button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button>`}
+            </div>
+          </div>
+        ` : `
+          <div class="list-row list-head" data-key="head">
+            <div class="row-main">
+              <label class="check"><input type="checkbox" aria-label="Select all listed machines" data-some="${visSel > 0 && visSel < names.length ? 1 : 0}"
+                ${visSel === names.length ? "checked" : ""} onchange="PP.selectListed(this.checked)" /></label>
+              <span>${selN ? `${selN} selected` : `${plural(rows.length, "machine")} listed`}</span>
+            </div>
+          </div>
+          ${rows.map(({ h, kids, open, isChild }) => {
+            const s = statusOf([h]);
+            return `
+              <div class="list-row row-link ${isChild ? "indented" : ""}" data-key="${esc(h.name)}">
+                <div class="row-main">
+                  <label class="check above"><input type="checkbox" aria-label="Select ${esc(h.name)}" ${ui.selectedHosts.has(h.name) ? "checked" : ""}
+                    onchange="PP.toggleHostSel(${jsArg(h.name)}, this.checked)" /></label>
+                  ${dotHtml(s.dot)}
+                  <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+                    <span class="row-title">${esc(h.name)}${h.vmid ? ` <span class="small faint" style="font-weight:400;">CT ${esc(h.vmid)}</span>` : ""}</span>
+                    <span class="row-sub">${esc(h.label)} · ${esc(h.address)}${h.last_scan?.t ? ` · scanned ${relSpan(h.last_scan.t)}` : ""}</span>
+                  </button>
+                  ${kids ? `
+                    <button class="chip-btn above" aria-expanded="${open}" ${filtering ? "disabled" : ""} onclick="PP.toggleParent(${jsArg(h.name)})">
+                      ${plural(kids, "container")} ${icon(open ? "down" : "right", 12)}
+                    </button>
+                  ` : ""}
+                </div>
+                <div class="row-right">${s.html}<span class="faint">${icon("right")}</span></div>
+              </div>
+            `;
+          }).join("")}
+        `}
+      </div>
+
       ${selN > 0 ? `
-        <div class="bulk-bar">
-          <span style="font-size:12.5px; font-weight:600;">${selN} selected</span>
+        <div class="bulk-bar" data-key="bulk" role="region" aria-label="Actions for selected machines">
+          <div class="btn-row">
+            <span class="strong">${selN} selected${hiddenSel ? ` <span class="warn-text">(${hiddenSel} not in this list)</span>` : ""}</span>
+            <button class="ghost-btn sm" onclick="PP.clearHostSelection()">Clear</button>
+          </div>
           <div class="btn-row">
             <button class="btn sm" onclick="PP.bulkAction('scan')">Scan</button>
             <button class="btn-acc sm" onclick="PP.bulkAction('patch')">Queue patch</button>
-            <button class="btn sm" onclick="PP.bulkAction('reboot')">Reboot</button>
-            ${selectedGuests.length ? `<button class="btn sm" onclick="PP.bulkAction('snap-on')">Snap ON</button><button class="btn sm" onclick="PP.bulkAction('snap-off')">Snap OFF</button>` : ""}
+            <button class="btn sm" onclick="PP.bulkAction('reboot')">Queue reboot</button>
+            ${hasGuests ? `<button class="btn sm" onclick="PP.bulkAction('snap-on')">Snapshots on</button><button class="btn sm" onclick="PP.bulkAction('snap-off')">Snapshots off</button>` : ""}
             <button class="btn-danger sm" onclick="PP.bulkAction('remove')">Remove</button>
-            <button class="ghost-btn sm" onclick="PP.clearHostSelection()">Clear</button>
           </div>
         </div>
       ` : ""}
-
-      <div class="card">
-        ${rows.length === 0 ? `
-          <div class="empty-state">
-            <div class="empty-title">${hosts.length ? "No matching machines" : "No machines added yet"}</div>
-            <div class="empty-sub">${hosts.length ? "Try clearing your search or filter." : "Click '+ Add machine' to add your first host."}</div>
-          </div>
-        ` : rows.map(({ h, kidsCount, isChild }) => {
-          const c = hostCounts(h);
-          const exp = ui.expandedParents.has(h.name);
-          const dot = !c.scanned ? "dot-muted" : c.sec ? "dot-bad" : c.reboot || c.updates ? "dot-warn" : "dot-ok";
-          const status = !c.scanned
-            ? `<span class="faint" style="font-size:12px;">Not scanned</span>`
-            : c.sec
-            ? `<span class="pill pill-bad">${c.sec} security</span>`
-            : c.reboot
-            ? `<span class="pill pill-warn">Reboot</span>`
-            : c.updates
-            ? `<span class="muted" style="font-size:12px;">${c.updates} updates</span>`
-            : `<span class="faint" style="font-size:12px;">Up to date</span>`;
-          return `
-            <div class="list-row hoverable ${isChild ? "indented" : ""}" style="cursor:pointer;" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
-              <div class="row-main">
-                <input type="checkbox" ${ui.selectedHosts.has(h.name) ? "checked" : ""}
-                  onclick="event.stopPropagation()" onchange="PP.toggleHostSel(${jsArg(h.name)}, this.checked)" />
-                <span class="dot ${dot}"></span>
-                <div class="row-text">
-                  <div class="row-title">
-                    <span>${esc(h.name)}</span>
-                    ${h.vmid ? `<span class="faint" style="font-weight:400; font-size:12px;">CT ${h.vmid}</span>` : ""}
-                    ${kidsCount ? `
-                      <button class="chip-btn" onclick="event.stopPropagation(); PP.toggleParent(${jsArg(h.name)})">
-                        ${kidsCount} container${kidsCount === 1 ? "" : "s"} ${exp ? "▾" : "▸"}
-                      </button>
-                    ` : ""}
-                  </div>
-                  <div class="row-sub">${esc(h.label)} · ${esc(h.address)}${h.last_scan?.t ? ` · ${relTime(h.last_scan.t)}` : ""}</div>
-                </div>
-              </div>
-              <div class="row-right">
-                ${status}
-                <span class="faint">›</span>
-              </div>
-            </div>
-          `;
-        }).join("")}
-      </div>
     `;
   }
 
   // ---------- 2b. MACHINE DETAIL PAGE ----------
   function viewMachineDetail() {
     const h = hostByName(ui.selectedHost);
+    const backBtn = `<div data-key="back"><button class="link-btn" onclick="PP.back()">${icon("left", 13)} Back to ${esc(backLabel())}</button></div>`;
     if (!h) {
-      return `
-        <div><button class="link-btn" onclick="PP.go('machines')">← Back to Machines</button></div>
-        <div class="card"><div class="empty-state"><div class="empty-title">Machine not found</div></div></div>
-      `;
+      return `${backBtn}<div class="card"><div class="empty-state"><h1 class="empty-title" style="margin:0;">This machine was removed</h1></div></div>`;
     }
 
     const s = h.last_scan;
     const c = hostCounts(h);
+    const job = hostJob(h);
     const kids = (ui.state.hosts || []).filter((x) => x.parent === h.name);
+    const patchable = h.kind !== "portainer";
+    const patchReq = requestFor(h.name, "patch");
     const specs = [];
-    if (s?.os) specs.push(s.os);
-    else if (s?.release) specs.push(s.release.split("\n")[0]);
-    else if (s?.docker) specs.push(`Docker ${s.docker}`);
+    if (osRelease(s)) specs.push(osRelease(s));
+    if (s?.docker) specs.push(`Docker ${s.docker}`);
     if (s?.kernel) specs.push(`kernel ${s.kernel}`);
-    if (s?.cpus) specs.push(`${s.cpus} cores`);
-    if (s?.disk) specs.push(`disk ${s.disk.split(/\s+/)[4] || s.disk}`);
+    if (s?.cpus) specs.push(plural(Number(s.cpus) || 0, "core"));
+    const mem = String(s?.mem_mb || "").match(/Mem:\s+(\d+)/);
+    if (mem) specs.push(`${Math.max(1, Math.round(Number(mem[1]) / 1024))} GB memory`);
+    if (s?.disk) { const used = s.disk.split(/\s+/).find((x) => /^\d+%$/.test(x)); if (used) specs.push(`disk ${used} full`); }
 
-    const updates = s?.updates || [];
     const vulns = s?.vulns || {};
-    const sortedUpdates = [...updates].sort((a, b) => Number(Boolean(b.security)) - Number(Boolean(a.security)));
+    const updates = [...(s?.updates || [])].sort((a, b) => Number(Boolean(b.security)) - Number(Boolean(a.security)));
+    const scanFirst = !s || Boolean(h.scan_error);
+    const patchFirst = !scanFirst && c.updates > 0;
 
     return `
-      <div>
-        <button class="link-btn" onclick="PP.go('machines')">← Back to Machines</button>
-      </div>
+      ${backBtn}
 
-      <section class="page-hero">
-        <div style="min-width:0;">
+      <section class="page-hero" data-key="hero">
+        <div style="min-width:0; flex:1 1 280px;">
           <div class="hero-title-row">
             <h1 class="h1">${esc(h.name)}</h1>
-            ${h.vmid ? `<span class="pill pill-neutral">CT ${h.vmid}</span>` : ""}
+            ${h.vmid ? `<span class="pill pill-neutral">CT ${esc(h.vmid)}</span>` : ""}
             ${c.reboot ? `<span class="pill pill-warn">Reboot needed</span>` : ""}
           </div>
-          <p class="sub">${esc(h.label)} · ${esc(h.address)}${s?.t ? ` · scanned ${relTime(s.t)}` : " · not scanned yet"}</p>
-          ${specs.length ? `<p class="row-sub" style="margin-top:4px;">${esc(specs.join(" · "))}</p>` : ""}
+          <p class="sub">${esc(h.label)} · ${esc(h.address)}${s?.t ? ` · scanned ${relSpan(s.t)}` : ""}</p>
+          ${specs.length ? `<p class="row-sub" style="margin:4px 0 0;">${esc(specs.join(" · "))}</p>` : ""}
         </div>
 
         <div class="btn-row">
-          <button class="btn" onclick="PP.scanHosts([${jsArg(h.name)}])">Scan</button>
-          ${h.kind !== "portainer" ? `<button class="btn-acc" onclick="PP.requestPatch([${jsArg(h.name)}])">Queue patch</button>` : ""}
+          <button class="${scanFirst ? "btn-acc" : "btn"}" ${job ? "disabled" : ""} onclick="PP.scanHosts([${jsArg(h.name)}])">${h.job ? "Scanning…" : "Scan"}</button>
+          ${!patchable ? "" : patchReq?.status === "pending"
+            ? `<button class="btn-acc" onclick="PP.go('approvals')">Review waiting patch</button>`
+            : `<button class="${patchFirst ? "btn-acc" : "btn"}" ${patchReq ? "disabled" : ""} onclick="PP.requestPatch([${jsArg(h.name)}])">${patchReq ? "Patching…" : "Queue patch"}</button>`}
           <div class="dropdown">
-            <button class="btn" onclick="event.stopPropagation(); PP.toggleMoreMenu()">More ▾</button>
+            <button id="moreMenuBtn" class="btn" aria-haspopup="menu" aria-expanded="${ui.moreMenuOpen}" onclick="event.stopPropagation(); PP.toggleMoreMenu()">More ${icon("down", 12)}</button>
             ${ui.moreMenuOpen ? `
-              <div class="dropdown-menu" onclick="event.stopPropagation()">
-                ${h.kind !== "portainer" ? `<button onclick="PP.patchNow([${jsArg(h.name)}])">Patch now (skip queue)</button>` : ""}
-                ${!["portainer", "docker"].includes(h.kind) ? `<button onclick="PP.requestReboot([${jsArg(h.name)}])">Request reboot</button>` : ""}
+              <div id="moreMenu" class="dropdown-menu" role="menu" aria-label="More actions" onclick="event.stopPropagation()">
+                ${patchable && !patchReq ? `<button role="menuitem" onclick="PP.patchNow([${jsArg(h.name)}])">Patch now (skip approval)</button>` : ""}
+                ${!["portainer", "docker"].includes(h.kind) ? `<button role="menuitem" onclick="PP.requestReboot([${jsArg(h.name)}])">Queue reboot</button>` : ""}
                 ${h.kind === "proxmox" ? `
-                  <div class="dd-sep"></div>
-                  <button onclick="PP.discoverLxc([${jsArg(h.name)}])">Find LXC containers</button>
-                  <button onclick="PP.patchAllGuests(${jsArg(h.name)})">Queue patch all guests</button>
+                  <div class="dd-sep" role="separator"></div>
+                  <button role="menuitem" onclick="PP.discoverLxc([${jsArg(h.name)}])">Find containers</button>
+                  ${kids.length ? `<button role="menuitem" onclick="PP.patchAllGuests(${jsArg(h.name)})">Queue patch for all containers</button>` : ""}
                 ` : ""}
-                <div class="dd-sep"></div>
-                <button onclick="PP.openEditMachine(${jsArg(h.name)})">Edit machine</button>
-                <button class="danger" onclick="PP.confirmRemove([${jsArg(h.name)}])">Remove machine</button>
+                <div class="dd-sep" role="separator"></div>
+                <button role="menuitem" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit machine</button>
+                <button role="menuitem" class="danger" onclick="PP.confirmRemove([${jsArg(h.name)}])">Remove machine</button>
               </div>
             ` : ""}
           </div>
         </div>
       </section>
 
-      <div class="seg" style="align-self:flex-start;">
-        <button class="${ui.detailTab === "updates" ? "active" : ""}" onclick="PP.setDetailTab('updates')">Updates (${updates.length})</button>
-        <button class="${ui.detailTab === "safety" ? "active" : ""}" onclick="PP.setDetailTab('safety')">Safety &amp; Settings</button>
+      ${h.scan_error && !job ? `
+        <div class="warn-box" data-key="scan-error">
+          <div class="strong" style="color:inherit;">Last scan failed ${relSpan(h.scan_error.t)}</div>
+          ${explain(h.scan_error.msg) ? `<div>${esc(explain(h.scan_error.msg))}</div>` : ""}
+          <div class="detail mono">${esc(h.scan_error.msg)}</div>
+          <div class="btn-row">
+            <button class="btn sm" onclick="PP.scanHosts([${jsArg(h.name)}])">Try again</button>
+            ${h.auth_type === "pct" ? "" : `<button class="btn sm" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit connection</button>`}
+          </div>
+        </div>
+      ` : ""}
+
+      <div class="seg" style="align-self:flex-start;" role="group" aria-label="Machine details" data-key="tabs">
+        <button class="${ui.detailTab === "updates" ? "active" : ""}" aria-pressed="${ui.detailTab === "updates"}" onclick="PP.setDetailTab('updates')">Updates${s ? ` (${updates.length})` : ""}</button>
+        <button class="${ui.detailTab === "safety" ? "active" : ""}" aria-pressed="${ui.detailTab === "safety"}" onclick="PP.setDetailTab('safety')">Safety and login</button>
       </div>
 
       ${ui.detailTab === "updates" ? `
+        ${s?.vuln_lookup_error ? `
+          <div class="caution-box" data-key="vuln-error">Known vulnerabilities could not be checked during the last scan, so none are listed below. Scan again when this PC is online.</div>
+        ` : ""}
         ${!s ? `
-          <div class="card"><div class="empty-state">
-            <div class="empty-title">Not scanned yet</div>
-            <div class="empty-sub">Click Scan above to inspect packages, specs, and known vulnerabilities.</div>
+          <div class="card" data-key="updates"><div class="empty-state">
+            <div class="empty-title">${h.job ? "Scanning now" : "Not scanned yet"}</div>
+            <div class="empty-sub">${h.job ? "The first scan can take a minute. Results appear here when it is done." : "Scan this machine to list its updates and known vulnerabilities."}</div>
           </div></div>
-        ` : sortedUpdates.length === 0 ? `
-          <div class="card"><div class="empty-state">
-            <div class="empty-title">Up to date</div>
-            <div class="empty-sub">No pending updates found in the last scan.</div>
+        ` : updates.length === 0 ? `
+          <div class="card" data-key="updates"><div class="empty-state">
+            <div class="empty-title">${patchable ? "Up to date" : "No update check here"}</div>
+            <div class="empty-sub">${patchable ? `The scan found no updates (${relSpan(s.t)}).` : "Portainer is shown for inventory only. Add its Docker host to check for updates."}</div>
           </div></div>
         ` : `
-          <div class="card">
-            ${sortedUpdates.map((u) => {
+          <div class="card" data-key="updates">
+            ${updates.map((u) => {
               const ids = vulns[u.pkg] || [];
+              const all = ui.expandedVulns.has(u.pkg);
               return `
-                <div class="list-row">
-                  <div class="row-text">
-                    <div class="row-title">
-                      <span class="mono">${esc(u.pkg)}</span>
-                      ${u.security ? `<span class="pill pill-bad">Security</span>` : ""}
-                    </div>
+                <div class="list-row wrap" data-key="u:${esc(u.pkg)}">
+                  <div class="row-text" style="flex:1 1 240px;">
+                    <div class="row-title"><span class="mono">${esc(u.pkg)}</span>${u.security ? `<span class="pill pill-bad">Security</span>` : ""}</div>
                     <div class="row-sub mono">${esc(u.old || "?")} → ${esc(u.new || "?")}</div>
                   </div>
                   ${ids.length ? `
                     <div class="btn-row">
-                      ${ids.slice(0, 3).map((id) => `<span class="pill pill-bad mono">${esc(id)}</span>`).join("")}
+                      ${(all ? ids : ids.slice(0, 3)).map((id) => `<span class="pill pill-bad mono">${esc(id)}</span>`).join("")}
+                      ${ids.length > 3 ? `<button class="chip-btn" aria-expanded="${all}" onclick="PP.toggleVulns(${jsArg(u.pkg)})">${all ? "Show fewer" : `+${ids.length - 3} more`}</button>` : ""}
                     </div>
                   ` : ""}
                 </div>
@@ -791,8 +1083,8 @@
         `}
 
         ${s?.containers && s.containers.length ? `
-          <section class="section">
-            <h3 class="section-label">Containers (${s.containers.length})</h3>
+          <section class="section" data-key="docker">
+            <h2 class="section-label">Docker containers (${s.containers.length})</h2>
             <div class="card">
               ${s.containers.map((ct) => `
                 <div class="list-row">
@@ -808,76 +1100,84 @@
         ` : ""}
 
         ${h.kind === "proxmox" ? `
-          <section class="section">
+          <section class="section" data-key="lxc">
             <div class="section-head">
-              <h3 class="section-label">LXC Containers (${kids.length})</h3>
-              <div class="btn-row">
-                <button class="link-btn" onclick="PP.discoverLxc([${jsArg(h.name)}])">Discover LXCs</button>
-                ${kids.length ? `<button class="link-btn" onclick="PP.patchAllGuests(${jsArg(h.name)})">Queue patch all guests</button>` : ""}
-              </div>
+              <h2 class="section-label">Containers on this host (${kids.length})</h2>
+              ${kids.length ? `
+                <div class="btn-row">
+                  <button class="link-btn" onclick="PP.discoverLxc([${jsArg(h.name)}])">Find containers</button>
+                  <button class="link-btn" onclick="PP.patchAllGuests(${jsArg(h.name)})">Queue patch for all</button>
+                </div>
+              ` : ""}
             </div>
             <div class="card">
               ${kids.length === 0 ? `
                 <div class="empty-state">
-                  <div class="empty-title">No LXC containers discovered yet</div>
-                  <div class="empty-sub">Click Discover LXCs to add Debian/Ubuntu containers managed through this host.</div>
+                  <div class="empty-title">No containers found yet</div>
+                  <div class="empty-sub">PatchPilot can add this host's Debian and Ubuntu containers and patch them through the host. They need no login of their own.</div>
+                  <div class="btn-row"><button class="btn" onclick="PP.discoverLxc([${jsArg(h.name)}])">Find containers</button></div>
                 </div>
               ` : kids.map((k) => {
-                const kc = hostCounts(k);
+                const ks = statusOf([k]);
                 return `
-                  <button class="list-row clickable" onclick="PP.go('machine-detail', ${jsArg(k.name)})">
-                    <div class="row-text">
-                      <div class="row-title">${esc(k.name)} <span class="faint" style="font-weight:400; font-size:12px;">CT ${k.vmid} · Snapshot ${k.snapshot ? "ON" : "OFF"}</span></div>
+                  <div class="list-row row-link" data-key="k:${esc(k.name)}">
+                    <div class="row-main">
+                      ${dotHtml(ks.dot)}
+                      <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(k.name)})">
+                        <span class="row-title">${esc(k.name)}</span>
+                        <span class="row-sub">CT ${esc(k.vmid)} · safety snapshots ${k.snapshot ? "on" : "off"}</span>
+                      </button>
                     </div>
-                    <div class="row-right">
-                      <span class="${kc.sec ? "pill pill-bad" : "muted"}" style="font-size:12px;">
-                        ${!kc.scanned ? "Not scanned" : kc.sec ? `${kc.sec} security` : kc.updates ? `${kc.updates} updates` : "Up to date"}
-                      </span>
-                      <span class="faint">›</span>
-                    </div>
-                  </button>
+                    <div class="row-right">${ks.html}<span class="faint">${icon("right")}</span></div>
+                  </div>
                 `;
               }).join("")}
             </div>
           </section>
         ` : ""}
       ` : `
-        <div class="form-stack">
+        <div class="form-stack" data-key="safety">
           ${h.parent ? `
             <div class="card card-pad" style="display:flex; align-items:center; justify-content:space-between; gap:14px;">
               <div>
-                <div style="font-weight:600;">Safety snapshot before patching</div>
-                <div class="row-sub">Takes a Proxmox <span class="mono">pp-</span> snapshot on ${esc(h.parent)} before running upgrades.</div>
+                <div class="strong" id="snapLabel">Safety snapshot before patching</div>
+                <div class="row-sub">Takes a Proxmox snapshot on ${esc(h.parent)} first, so a bad update can be rolled back.</div>
               </div>
-              <button class="${h.snapshot ? "btn-acc" : "btn"}" onclick="PP.toggleHostSnapshot(${jsArg(h.name)}, ${!h.snapshot})">
-                ${h.snapshot ? "Enabled" : "Off"}
+              <button class="switch" role="switch" aria-checked="${h.snapshot}" aria-labelledby="snapLabel" onclick="PP.toggleHostSnapshot(${jsArg(h.name)}, ${!h.snapshot})">
+                <span class="track" aria-hidden="true"></span>${h.snapshot ? "On" : "Off"}
               </button>
             </div>
           ` : ""}
 
-          <div class="card card-pad" style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:14px;">
-            <div>
-              <div style="font-weight:600;">Authentication &amp; host key pinning</div>
-              <div class="row-sub">
-                ${h.auth_type === "pct"
-                  ? `Reached via ${esc(h.parent)} (pct exec) — no separate container credentials stored.`
-                  : h.fingerprint
-                  ? `Pinned host key: <span class="mono">${esc(h.fingerprint)}</span>`
-                  : "Host key will be pinned on first SSH connection."}
-              </div>
+          <div class="card card-pad form-stack">
+            <div class="section-head">
+              <div class="strong">Login</div>
+              <span class="pill ${h.auth_type === "password" ? "pill-warn" : "pill-ok"}">${{ key: "SSH key", pct: "Through the Proxmox host", apikey: "API key", password: "Password" }[h.auth_type] || esc(h.auth_type)}</span>
             </div>
-            ${h.auth_type === "password"
-              ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to PatchPilot SSH key</button>`
-              : `<span class="pill pill-ok">${h.auth_type === "key" ? "SSH key active" : h.auth_type === "pct" ? "Via Proxmox host" : "API key stored"}</span>`}
+            <div class="row-sub">
+              ${h.auth_type === "pct"
+                ? `PatchPilot reaches this container through ${esc(h.parent)}. No separate login is stored.`
+                : h.kind === "portainer"
+                ? "The API key is stored in the encrypted vault."
+                : h.fingerprint
+                ? `Pinned identity key: <span class="mono">${esc(h.fingerprint)}</span>`
+                : "The machine's identity key is pinned the first time PatchPilot connects."}
+            </div>
+            ${h.auth_type === "pct" ? "" : `
+              <div class="btn-row">
+                ${h.auth_type === "password" ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
+                <button class="btn" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit connection</button>
+              </div>
+              ${h.auth_type === "password" ? `<div class="row-sub">Switching installs a key that only PatchPilot has, checks that it works, then forgets the password.</div>` : ""}
+            `}
           </div>
 
           <div class="card card-pad form-stack">
-            <div class="section-head">
-              <div style="font-weight:600;">Notes</div>
-              <button class="btn sm" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit connection details</button>
-            </div>
-            <textarea id="hostNotesInput" class="textarea" placeholder="Add notes about maintenance windows, services, etc.">${esc(h.notes)}</textarea>
-            <div style="display:flex; justify-content:flex-end;">
+            <label class="strong" for="hostNotesInput">Notes</label>
+            <textarea id="hostNotesInput" class="textarea" placeholder="Maintenance windows, what runs here, who to tell…"
+              oninput="PP.draftNotes(${jsArg(h.name)}, this.value)">${esc(ui.notesDrafts.get(h.name) ?? h.notes)}</textarea>
+            <div class="btn-row" style="justify-content:flex-end;">
+              ${ui.notesDrafts.has(h.name) ? `<span class="small warn-text">Not saved yet</span>` : ""}
               <button class="btn sm" onclick="PP.saveHostNotes(${jsArg(h.name)})">Save notes</button>
             </div>
           </div>
@@ -887,82 +1187,87 @@
   }
 
   // ---------- 3. APPROVALS ----------
+  const STATUS_PILL = {
+    running: `<span class="status-text">${SPIN}Running…</span>`,
+    done: `<span class="pill pill-ok">Completed</span>`,
+    failed: `<span class="pill pill-bad">Failed</span>`,
+    expired: `<span class="pill pill-neutral">Expired</span>`,
+  };
+
   function viewApprovals() {
     const all = ui.state.pending || [];
-    const pending = all.filter((p) => p.status === "pending");
-    const items = ui.showApprovalHistory ? all : pending;
-    const finishedCount = all.length - pending.length;
+    const pending = openRequests();
+    const running = all.filter((p) => p.status === "running");
+    const finished = all.filter((p) => p.status !== "pending" && p.status !== "running");
+    const recent = finished.filter((p) => ui.approvedHere.has(p.id));
+    const older = finished.length - recent.length;
+    const items = [...pending, ...running, ...(ui.showApprovalHistory ? finished : recent)];
 
     return `
       <div class="page-head">
         <div>
           <h1 class="h2">Approvals</h1>
-          <p class="sub">Nothing runs until you approve it. Pending requests expire after 15 minutes.</p>
+          <p class="sub">Requests from "Ask me" apps wait here for you. They expire after 15 minutes.</p>
         </div>
         <div class="btn-row">
-          ${finishedCount > 0 ? `
-            <button class="ghost-btn" onclick="PP.toggleApprovalHistory()">
-              ${ui.showApprovalHistory ? "Pending only" : `Show history (${finishedCount})`}
-            </button>
-            <button class="btn" onclick="PP.clearFinishedApprovals()">Clear finished</button>
-          ` : ""}
-          ${pending.length > 1 ? `<button class="btn-acc" onclick="PP.confirmApprove(${JSON.stringify(pending.map((p) => p.id)).replace(/"/g, "&quot;")})">Approve all (${pending.length})</button>` : ""}
+          ${older > 0 ? `<button class="ghost-btn" aria-pressed="${ui.showApprovalHistory}" onclick="PP.toggleApprovalHistory()">${ui.showApprovalHistory ? "Hide history" : `Show history (${older})`}</button>` : ""}
+          ${finished.length ? `<button class="btn" onclick="PP.clearFinishedApprovals()">Clear finished</button>` : ""}
+          ${pending.length > 1 ? `<button class="btn-acc" onclick="PP.confirmApprove(${jsArg(pending.map((p) => p.id))})">Approve all (${pending.length})</button>` : ""}
         </div>
       </div>
 
       ${items.length === 0 ? `
-        <div class="card"><div class="empty-state">
-          <div class="empty-title">All caught up</div>
-          <div class="empty-sub">No patches or reboots waiting for your approval.</div>
+        <div class="card" data-key="empty"><div class="empty-state">
+          <div class="empty-title">Nothing to approve</div>
+          <div class="empty-sub">When an AI app asks to patch or reboot a machine, the request shows up here.</div>
         </div></div>
       ` : `
-        <div class="form-stack">
+        <div class="form-stack" data-key="items">
           ${items.map((p) => {
             const cmdOpen = ui.expandedCmds.has(p.id);
             const outOpen = ui.expandedOutputs.has(p.id);
-            const badge = p.status === "pending"
-              ? `<span class="faint" style="font-size:12px;">${fmtMins(p.expires_in)}</span>`
-              : p.status === "done"
-              ? `<span class="pill pill-ok">Completed</span>`
-              : p.status === "failed"
-              ? `<span class="pill pill-bad">Failed</span>`
-              : `<span class="pill pill-neutral">${esc(p.status)}</span>`;
+            const retry = (p.status === "failed" || p.status === "expired") && hostByName(p.host) && !requestFor(p.host, p.action);
+            const verb = p.action === "reboot" ? "Reboot" : "Patch";
             return `
-              <div class="approval-card">
+              <article class="approval-card" data-key="${esc(p.id)}" aria-label="${verb} ${esc(p.host)}">
                 <div class="section-head">
-                  <div>
-                    <div class="row-title">
-                      <span>${esc(p.host)}</span>
-                      <span class="pill ${p.action === "reboot" ? "pill-bad" : "pill-neutral"}">${esc(p.action)}</span>
-                      <span class="faint" style="font-size:12px; font-weight:400;">by ${esc(p.by)} · ${fmtDateTime(p.t)}</span>
-                    </div>
+                  <div class="row-text">
+                    <h2 class="row-title" style="margin:0;">${verb} ${esc(p.host)}</h2>
+                    <div class="row-sub">Requested by ${esc(p.by)} · ${fmtDateTime(p.t)}</div>
                   </div>
-                  ${badge}
+                  ${p.status === "pending" ? expSpan(p) : STATUS_PILL[p.status] || `<span class="pill pill-neutral">${esc(p.status)}</span>`}
                 </div>
 
-                ${p.warn ? `<div class="warn-box">${esc(p.warn)}</div>` : ""}
-                ${p.will_snapshot && p.status === "pending" ? `<div class="info-box">Safety snapshot will be taken on ${esc(p.parent)} before patching.</div>` : ""}
+                ${p.warn && (p.status === "pending" || p.status === "running") ? `<div class="warn-box">${esc(p.warn)}</div>` : ""}
+                ${p.status === "pending" && p.action === "patch" && p.parent ? (p.will_snapshot
+                  ? `<div class="info-box">A safety snapshot is taken on ${esc(p.parent)} first.</div>`
+                  : `<div class="caution-box">Safety snapshots are off for this container, so this patch cannot be rolled back.</div>`) : ""}
+                ${p.status === "failed" && p.tail ? `<div class="warn-box">${esc(p.tail.trim().split("\n").pop().slice(0, 240))}</div>` : ""}
                 ${p.snapshot ? `
                   <div class="list-row" style="padding:8px 12px; background:var(--card2); border-radius:8px; border:none;">
-                    <span class="row-sub">Rollback if needed: <span class="mono" style="color:var(--ink);">${esc(p.snapshot)}</span></span>
+                    <span class="row-sub">To undo, run this on the Proxmox host: <span class="mono" style="color:var(--ink);">${esc(p.snapshot)}</span></span>
                     <button class="btn sm" onclick="PP.copy(${jsArg(p.snapshot)}, 'Copied rollback command')">Copy</button>
                   </div>
                 ` : ""}
 
                 <div class="btn-row">
-                  <button class="link-btn" onclick="PP.toggleCmd('${esc(p.id)}')">${cmdOpen ? "Hide command ▾" : "View command ▸"}</button>
-                  ${p.tail ? `<button class="link-btn" onclick="PP.toggleOut('${esc(p.id)}')">${outOpen ? "Hide output ▾" : "View output ▸"}</button>` : ""}
+                  <button class="link-btn" aria-expanded="${cmdOpen}" onclick="PP.toggleCmd(${jsArg(p.id)})">${icon(cmdOpen ? "down" : "right", 12)} ${cmdOpen ? "Hide command" : "Show command"}</button>
+                  ${p.tail ? `<button class="link-btn" aria-expanded="${outOpen}" onclick="PP.toggleOut(${jsArg(p.id)})">${icon(outOpen ? "down" : "right", 12)} ${outOpen ? "Hide output" : "Show output"}</button>` : ""}
                 </div>
-                ${cmdOpen ? `<pre class="code-box">$ ${esc(p.cmd)}</pre>` : ""}
-                ${outOpen && p.tail ? `<pre class="code-box">${esc(p.tail)}</pre>` : ""}
+                ${cmdOpen ? `<pre class="code-box" data-key="cmd">$ ${esc(p.cmd)}</pre>` : ""}
+                ${outOpen && p.tail ? `<pre class="code-box" data-key="out">${esc(p.tail)}</pre>` : ""}
 
                 ${p.status === "pending" ? `
-                  <div class="btn-row" style="justify-content:flex-end;">
-                    <button class="btn-danger" onclick="PP.rejectIds(['${esc(p.id)}'])">Reject</button>
-                    <button class="btn-acc" onclick="PP.confirmApprove(['${esc(p.id)}'])">Approve &amp; run</button>
+                  <div class="btn-row" data-key="decide" style="justify-content:flex-end;">
+                    <button class="btn-danger" aria-label="Reject: ${verb} ${esc(p.host)}" onclick="PP.rejectIds([${jsArg(p.id)}])">Reject</button>
+                    <button class="btn-acc" aria-label="Approve and run: ${verb} ${esc(p.host)}" onclick="PP.confirmApprove([${jsArg(p.id)}])">Approve and run</button>
+                  </div>
+                ` : retry ? `
+                  <div class="btn-row" data-key="retry" style="justify-content:flex-end;">
+                    <button class="btn" onclick="PP.${p.action === "reboot" ? "requestReboot" : "requestPatch"}([${jsArg(p.host)}])">Queue again</button>
                   </div>
                 ` : ""}
-              </div>
+              </article>
             `;
           }).join("")}
         </div>
@@ -978,46 +1283,77 @@
       <div class="page-head">
         <div>
           <h1 class="h2">AI Access</h1>
-          <p class="sub">${mcp.running ? `Local MCP server running at <span class="mono">${esc(mcp.url)}</span>` : esc(mcp.error || "Starting local MCP server...")}</p>
+          <p class="sub">Choose which AI apps may use PatchPilot, and what each one may do.</p>
         </div>
-        <div class="btn-row">
-          <button class="btn" onclick="PP.testMcp()">Test server</button>
-          <button class="btn-acc" onclick="PP.openConnectAiModal()">+ Connect AI app</button>
-        </div>
+        ${agents.length ? `<div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>` : ""}
       </div>
 
-      <div class="card">
-        ${agents.length === 0 ? `
-          <div class="empty-state">
-            <div class="empty-title">No AI apps connected</div>
-            <div class="empty-sub">Create a scoped token for Antigravity, Claude Code, or any Streamable HTTP MCP client.</div>
-          </div>
-        ` : agents.map((a) => `
-          <div class="list-row">
-            <div class="row-text">
-              <div class="row-title">
-                <span>${esc(a.name)}</span>
-                ${a.expired ? `<span class="pill pill-bad">Expired</span>` : ""}
-              </div>
-              <div class="row-sub">
-                ${a.hosts === "*" ? "All machines" : esc((a.hosts || []).join(", ") || "none")} · expires ${fmtDate(a.expires)}
+      ${mcp.error ? `
+        <div class="warn-box" data-key="mcp-error">
+          <div class="strong" style="color:inherit;">The MCP server did not start, so AI apps cannot connect.</div>
+          <div class="detail mono">${esc(mcp.error)}</div>
+          <div>Close PatchPilot, make sure no second copy is running, then open it again.</div>
+        </div>
+      ` : `
+        <div class="card" data-key="mcp">
+          <div class="list-row wrap">
+            <div class="row-main">
+              ${dotHtml(mcp.running ? "dot-ok" : "dot-warn")}
+              <div class="row-text">
+                <div class="row-title">${mcp.running ? "MCP server is running" : "MCP server is starting…"}</div>
+                <div class="row-sub"><span class="mono">${esc(mcp.url || "")}</span> · reachable from this PC only</div>
               </div>
             </div>
             <div class="row-right">
-              <div class="seg">
-                ${[["readonly", "Read-only"], ["approve", "Ask me"], ["auto", "Full"]].map(([pol, lbl]) => `
-                  <button class="${a.policy === pol ? "active" : ""}" onclick="PP.changePolicy(${jsArg(a.id)}, '${pol}')">${lbl}</button>
-                `).join("")}
-              </div>
-              <button class="ghost-btn danger sm" onclick="PP.revokeAgent(${jsArg(a.id)}, ${jsArg(a.name)})">Revoke</button>
+              ${mcp.url ? `<button class="btn sm" onclick="PP.copy(${jsArg(mcp.url)}, 'Copied server address')">Copy address</button>` : ""}
+              <button class="btn sm" onclick="PP.testMcp(this)">Test server</button>
             </div>
           </div>
-        `).join("")}
-      </div>
+        </div>
+      `}
 
-      <div class="card card-pad">
-        <div class="row-sub" style="line-height:1.6;">
-          <strong style="color:var(--ink);">Hard safety limits:</strong> Even a Full token can only scan, patch, and reboot. AI tools can never power machines off, delete files, delete snapshots, run arbitrary commands, or read vault credentials.
+      <section class="section" data-key="apps">
+        <h2 class="section-label">Connected apps (${agents.length})</h2>
+        <div class="card">
+          ${agents.length === 0 ? `
+            <div class="empty-state">
+              <div class="empty-title">No AI apps connected</div>
+              <div class="empty-sub">Connect Antigravity, Claude Code or any other MCP client. Each app gets its own token, which you can limit or revoke.</div>
+              <div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>
+            </div>
+          ` : agents.map((a) => {
+            const daysLeft = Math.ceil((a.expires - nowSec()) / 86400);
+            return `
+              <div class="list-row wrap" data-key="${esc(a.id)}">
+                <div class="row-text" style="flex:1 1 200px;">
+                  <div class="row-title">
+                    <span>${esc(a.name)}</span>
+                    ${a.expired ? `<span class="pill pill-bad">Expired</span>` : daysLeft <= 7 ? `<span class="pill pill-warn">Expires in ${plural(daysLeft, "day")}</span>` : ""}
+                  </div>
+                  <div class="row-sub">
+                    ${a.hosts === "*" ? "All machines" : esc((a.hosts || []).join(", ") || "No machines")} · ${a.expired ? "expired" : "expires"} ${fmtDate(a.expires)}
+                  </div>
+                </div>
+                <div class="row-right">
+                  ${a.expired ? `<span class="small muted">Revoke it and connect again</span>` : `
+                    <div class="seg" role="group" aria-label="What ${esc(a.name)} may do">
+                      ${[["readonly", "Read-only"], ["approve", "Ask me"], ["auto", "Full"]].map(([pol, lbl]) => `
+                        <button class="${a.policy === pol ? "active" : ""} ${pol === "auto" ? "risky" : ""}" aria-pressed="${a.policy === pol}" onclick="PP.changePolicy(${jsArg(a.id)}, '${pol}')">${lbl}</button>
+                      `).join("")}
+                    </div>
+                  `}
+                  <button class="ghost-btn danger sm" aria-label="Revoke ${esc(a.name)}" onclick="PP.revokeAgent(${jsArg(a.id)}, ${jsArg(a.name)})">Revoke</button>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </section>
+
+      <div class="card card-pad" data-key="limits">
+        <div class="row-sub" style="line-height:1.65;">
+          <span class="strong">Read-only</span> can scan. <span class="strong">Ask me</span> can also request patches and reboots, which wait for you. <span class="strong">Full</span> patches and reboots without asking.<br />
+          No app can ever power machines off, delete files or snapshots, run its own commands, or read your passwords and keys.
         </div>
       </div>
     `;
@@ -1028,63 +1364,82 @@
     const snaps = ui.state.snapshots || [];
     const ours = snaps.filter((s) => s.ours).length;
     const theirs = snaps.length - ours;
+    const status = ui.state.snap_status || "";
+    const working = (ui.state.busy || []).some((b) => /snapshot/i.test(b));
+    const hasProxmox = (ui.state.hosts || []).some((h) => h.kind === "proxmox");
+    const failed = status.startsWith("Could not");
+    const allSel = ours > 0 && ui.selectedSnaps.size === ours;
 
     return `
       <div class="page-head">
         <div>
-          <h1 class="h2">Safety Snapshots</h1>
-          <p class="sub">${ui.state.snap_status || "Find and prune PatchPilot pp- snapshots on Proxmox. Personal snapshots are never touched."}</p>
+          <h1 class="h2">Safety snapshots</h1>
+          <p class="sub">Find and delete old snapshots that PatchPilot took before patching. Your own snapshots are never touched.</p>
         </div>
-        <div class="btn-row">
-          <button class="btn-acc" onclick="PP.findSnapshots()">Find snapshots</button>
-        </div>
+        ${hasProxmox && (snaps.length || status) ? `<div class="btn-row"><button class="btn" ${working ? "disabled" : ""} onclick="PP.findSnapshots()">${working ? "Working…" : "Refresh list"}</button></div>` : ""}
       </div>
 
-      ${snaps.length ? `
-        <div class="toolbar">
+      ${failed ? `<div class="warn-box" data-key="snap-error">${esc(status)}${explain(status) ? `<div>${esc(explain(status))}</div>` : ""}</div>` : ""}
+
+      ${ours ? `
+        <div class="toolbar" data-key="toolbar">
           <div class="btn-row">
-            <span class="muted" style="font-size:12.5px;">Older than</span>
-            <input type="number" min="0" max="365" value="${ui.snapDays}" class="input" style="width:68px; padding:5px 8px;"
-              onchange="PP.setSnapDays(this.value)" />
-            <span class="muted" style="font-size:12.5px;">days</span>
-            <button class="btn sm" onclick="PP.selectOldSnaps()">Select</button>
+            <label class="small muted" for="snapDays">Older than</label>
+            <input id="snapDays" type="number" min="0" max="365" value="${ui.snapDays}" class="input" style="width:72px;" oninput="PP.setSnapDays(this.value)" />
+            <span class="small muted">days</span>
+            <button class="btn sm" onclick="PP.selectOldSnaps()">Select these</button>
           </div>
-          <div class="btn-row">
-            <span class="muted" style="font-size:12px;">${ours} PatchPilot · ${theirs} protected</span>
-            <button class="btn-danger sm" ${ui.selectedSnaps.size === 0 ? "disabled" : ""} onclick="PP.confirmDeleteSnaps()">
-              Delete (${ui.selectedSnaps.size})
-            </button>
-          </div>
+          <button class="btn-danger sm" ${ui.selectedSnaps.size === 0 || working ? "disabled" : ""} onclick="PP.confirmDeleteSnaps()">Delete selected (${ui.selectedSnaps.size})</button>
         </div>
       ` : ""}
 
-      <div class="card">
+      <div class="card" data-key="list">
         ${snaps.length === 0 ? `
           <div class="empty-state">
-            <div class="empty-title">No snapshots loaded</div>
-            <div class="empty-sub">Click 'Find snapshots' to query your Proxmox hosts.</div>
+            ${!hasProxmox ? `
+              <div class="empty-title">No Proxmox host yet</div>
+              <div class="empty-sub">Safety snapshots are taken on Proxmox before a container is patched. Add your Proxmox host to use them.</div>
+              <div class="btn-row"><button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button></div>
+            ` : working ? `
+              <div class="empty-title">${SPIN} Looking for snapshots…</div>
+              <div class="empty-sub">PatchPilot is asking your Proxmox hosts.</div>
+            ` : status && !failed ? `
+              <div class="empty-title">No snapshots found</div>
+              <div class="empty-sub">There is nothing to clean up.</div>
+            ` : `
+              <div class="empty-title">Snapshots are not loaded yet</div>
+              <div class="empty-sub">PatchPilot looks them up on your Proxmox hosts when you ask.</div>
+              <div class="btn-row"><button class="btn-acc" onclick="PP.findSnapshots()">Find snapshots</button></div>
+            `}
           </div>
-        ` : snaps.map((r) => {
-          const key = `${r.guest}/${r.snap}`;
-          const age = r.t ? `${Math.max(0, Math.floor((Date.now() / 1000 - r.t) / 86400))}d ago` : "";
-          return `
-            <div class="list-row ${r.ours ? "" : "dimmed"}">
-              <div class="row-main">
-                ${r.ours
-                  ? `<input type="checkbox" ${ui.selectedSnaps.has(key) ? "checked" : ""} onchange="PP.toggleSnapSel(${jsArg(key)}, this.checked)" />`
-                  : `<span title="Protected personal snapshot" style="width:16px; text-align:center;">🔒</span>`}
-                <div class="row-text">
-                  <div class="row-title mono">${esc(r.snap)}</div>
-                  <div class="row-sub">${esc(r.guest)} on ${esc(r.parent)}${r.t ? ` · ${fmtDateTime(r.t)}` : ""}</div>
+        ` : `
+          <div class="list-row list-head" data-key="head">
+            <div class="row-main">
+              ${ours ? `<label class="check"><input type="checkbox" aria-label="Select all PatchPilot snapshots" data-some="${ui.selectedSnaps.size > 0 && !allSel ? 1 : 0}" ${allSel ? "checked" : ""} onchange="PP.selectAllSnaps(this.checked)" /></label>` : ""}
+              <span>${ours} by PatchPilot · ${theirs} your own, protected</span>
+            </div>
+          </div>
+          ${snaps.map((r) => {
+            const key = `${r.guest}/${r.snap}`;
+            return `
+              <div class="list-row ${r.ours ? "" : "dimmed"}" data-key="${esc(key)}">
+                <div class="row-main">
+                  ${r.ours
+                    ? `<label class="check"><input type="checkbox" aria-label="Select ${esc(r.snap)} of ${esc(r.guest)}" ${ui.selectedSnaps.has(key) ? "checked" : ""} onchange="PP.toggleSnapSel(${jsArg(key)}, this.checked)" /></label>`
+                    : `<span class="check faint" style="cursor:default;">${icon("lock")}</span>`}
+                  <div class="row-text">
+                    <div class="row-title mono">${esc(r.snap)}</div>
+                    <div class="row-sub">${esc(r.guest)} on ${esc(r.parent)}${r.t ? ` · ${fmtDateTime(r.t)}` : ""}</div>
+                  </div>
+                </div>
+                <div class="row-right">
+                  ${r.t ? `<span class="small muted">${relSpan(r.t)}</span>` : ""}
+                  ${r.ours ? "" : `<span class="pill pill-ok">Protected</span>`}
                 </div>
               </div>
-              <div class="row-right">
-                ${age ? `<span class="muted" style="font-size:12px;">${age}</span>` : ""}
-                <span class="pill ${r.ours ? "pill-neutral" : "pill-ok"}">${r.ours ? "PatchPilot" : "Protected"}</span>
-              </div>
-            </div>
-          `;
-        }).join("")}
+            `;
+          }).join("")}
+        `}
       </div>
     `;
   }
@@ -1095,116 +1450,132 @@
     const mem = st.memory || [];
     const audit = st.audit || [];
     const alerts = st.alerts || [];
+    const unread = alerts.filter((a) => !a.ack).length;
+    const tab = (id, label) => `<button class="${ui.settingsTab === id ? "active" : ""}" aria-pressed="${ui.settingsTab === id}" onclick="PP.setSettingsTab('${id}')">${label}</button>`;
+    const auditShown = ui.showAllAudit ? audit : audit.slice(0, 50);
+    const alertsShown = ui.showAllAudit ? alerts : alerts.slice(0, 20);
 
     return `
       <div>
         <h1 class="h2">Settings</h1>
-        <p class="sub">Vault protection, shared AI memory, and audit trail.</p>
+        <p class="sub">Appearance, vault protection, notes for your AI apps, and what has happened.</p>
       </div>
 
-      <div class="seg" style="align-self:flex-start;">
-        <button class="${ui.settingsTab === "vault" ? "active" : ""}" onclick="PP.setSettingsTab('vault')">Vault &amp; App</button>
-        <button class="${ui.settingsTab === "memory" ? "active" : ""}" onclick="PP.setSettingsTab('memory')">AI Memory (${mem.length})</button>
-        <button class="${ui.settingsTab === "audit" ? "active" : ""}" onclick="PP.setSettingsTab('audit')">Audit &amp; Alerts</button>
+      <div class="seg" style="align-self:flex-start;" role="group" aria-label="Settings section" data-key="tabs">
+        ${tab("vault", "Vault and app")}
+        ${tab("memory", `AI notes (${mem.length})`)}
+        ${tab("audit", `Alerts and audit${unread ? ` (${unread} unread)` : ""}`)}
       </div>
 
       ${ui.settingsTab === "vault" ? `
-        <div class="card">
-          <div class="list-row">
-            <div class="row-text">
-              <div class="row-title">Appearance</div>
-              <div class="row-sub">Match Ronin Dark or Warm Paper Light</div>
+        <div class="card" data-key="vault">
+          <div class="list-row wrap">
+            <div class="row-text"><div class="row-title">Theme</div></div>
+            <div class="seg" role="group" aria-label="Theme">
+              ${[["dark", "Ronin dark"], ["light", "Warm light"]].map(([id, lbl]) => `<button class="${st.theme === id ? "active" : ""}" aria-pressed="${st.theme === id}" onclick="PP.setTheme('${id}')">${lbl}</button>`).join("")}
             </div>
-            <button class="btn sm" onclick="PP.toggleTheme()">Switch to ${st.theme === "dark" ? "Warm Light" : "Ronin Dark"}</button>
+          </div>
+          <div class="list-row wrap">
+            <div class="row-text">
+              <div class="row-title">Lock automatically</div>
+              <div class="row-sub">When you have not used PatchPilot for this long</div>
+            </div>
+            <div class="seg" role="group" aria-label="Lock automatically after">
+              ${[15, 30, 60, 0].map((m) => `<button class="${st.autolock === m ? "active" : ""} ${m === 0 ? "risky" : ""}" aria-pressed="${st.autolock === m}" onclick="PP.setAutolock(${m})">${m === 0 ? "Never" : `${m} min`}</button>`).join("")}
+            </div>
           </div>
           <div class="list-row">
             <div class="row-text">
-              <div class="row-title">Auto-lock vault</div>
-              <div class="row-sub">Lock automatically after idle minutes</div>
-            </div>
-            <div class="btn-row">
-              ${[15, 30, 60, 0].map((m) => `
-                <button class="${st.autolock === m ? "btn-acc" : "btn"} sm" onclick="PP.setAutolock(${m})">${m === 0 ? "Never" : `${m}m`}</button>
-              `).join("")}
-            </div>
-          </div>
-          <div class="list-row">
-            <div class="row-text">
-              <div class="row-title">Encrypted Vault</div>
-              <div class="row-sub mono">${esc(st.vault_path)} · AES-256-GCM · scrypt 128 MiB</div>
+              <div class="row-title">Encrypted vault</div>
+              <div class="row-sub mono">${esc(st.vault_path)}</div>
             </div>
             <button class="btn sm" onclick="PP.lockVault()">Lock now</button>
           </div>
           <div class="list-row">
             <div class="row-text">
-              <div class="row-title">Application Log</div>
+              <div class="row-title">Log file</div>
               <div class="row-sub mono">${esc(st.log_path)}</div>
             </div>
-            <button class="btn sm" onclick="PP.openLogFile()">Open log file</button>
+            <button class="btn sm" onclick="PP.openLogFile()">Open</button>
           </div>
         </div>
+        <div class="card card-pad" data-key="keys">
+          <div class="strong">Keyboard shortcuts</div>
+          <dl class="shortcuts">
+            <dt><kbd>Ctrl K</kbd></dt><dd>Find a machine</dd>
+            <dt><kbd>Ctrl \`</kbd></dt><dd>Show or hide the live log</dd>
+            <dt><kbd>Ctrl L</kbd></dt><dd>Lock the vault</dd>
+            <dt><kbd>Alt ←</kbd></dt><dd>Go back</dd>
+            <dt><kbd>Esc</kbd></dt><dd>Close a menu or dialog</dd>
+          </dl>
+        </div>
+        ${st.version ? `<p class="small faint" style="margin:0;" data-key="version">PatchPilot ${esc(st.version)}</p>` : ""}
       ` : ui.settingsTab === "memory" ? `
-        <div class="form-stack">
-          <div class="btn-row">
-            <input id="newMemoryInput" class="input" style="flex:1;" placeholder="Add a shared note for your AI tools (remember / recall)..."
-              onkeydown="if(event.key==='Enter'){event.preventDefault();PP.addMemory();}" />
-            <button class="btn-acc" onclick="PP.addMemory()">Add note</button>
+        <div class="form-stack" data-key="memory">
+          <div>
+            <label class="field-label" for="newMemoryInput">New note</label>
+            <div style="display:flex; gap:8px;">
+              <input id="newMemoryInput" class="input" placeholder="e.g. Patch the router only after 23:00"
+                onkeydown="if(event.key==='Enter' &amp;&amp; !event.isComposing){event.preventDefault();PP.addMemory();}" />
+              <button class="btn-acc" onclick="PP.addMemory()">Add note</button>
+            </div>
+            <div class="field-hint">Every connected AI app can read these notes and add its own. Do not put passwords here.</div>
           </div>
           <div class="card">
             ${mem.length === 0 ? `
               <div class="empty-state">
-                <div class="empty-title">No shared AI notes</div>
-                <div class="empty-sub">Notes saved here or by AI tools via remember() persist across sessions.</div>
+                <div class="empty-title">No notes yet</div>
+                <div class="empty-sub">Write down anything your AI apps should know, such as when a machine may be patched.</div>
               </div>
             ` : mem.map((m) => `
-              <div class="list-row">
-                <div class="row-text">
-                  <div style="font-size:13px;">${esc(m.text)}</div>
-                </div>
-                <button class="ghost-btn danger sm" onclick="PP.deleteMemory(${m.idx})">Remove</button>
+              <div class="list-row" data-key="m:${m.idx}:${esc(m.text)}">
+                <div class="row-text"><div style="overflow-wrap:anywhere;">${esc(m.text)}</div></div>
+                <button class="ghost-btn danger sm" aria-label="Remove note: ${esc(m.text.slice(0, 60))}" onclick="PP.deleteMemory(${m.idx})">Remove</button>
               </div>
             `).join("")}
           </div>
         </div>
       ` : `
-        <div class="form-stack">
+        <div class="form-stack" data-key="audit" style="gap:26px;">
           <section class="section">
             <div class="section-head">
-              <h3 class="section-label">Alerts (${alerts.length})</h3>
-              ${alerts.some((a) => !a.ack) ? `<button class="link-btn" onclick="PP.ackAlert(null)">Acknowledge all</button>` : ""}
+              <h2 class="section-label">Alerts (${alerts.length})</h2>
+              ${unread ? `<button class="link-btn" onclick="PP.ackAlert(null)">Mark all as read</button>` : ""}
             </div>
             <div class="card">
               ${alerts.length === 0 ? `
-                <div class="empty-state"><div class="empty-sub">No alerts recorded.</div></div>
-              ` : alerts.slice(0, 30).map((a) => `
-                <div class="list-row ${a.ack ? "dimmed" : ""}">
+                <div class="empty-state"><div class="empty-sub">No alerts so far.</div></div>
+              ` : alertsShown.map((a) => `
+                <div class="list-row ${a.ack ? "dimmed" : ""}" data-key="al:${a.idx}">
                   <div class="row-main">
-                    <span class="dot ${a.level === "high" ? "dot-bad" : a.level === "warn" || a.level === "medium" ? "dot-warn" : "dot-muted"}"></span>
+                    ${dotHtml(a.ack ? "dot-muted" : a.level === "high" ? "dot-bad" : a.level === "warn" || a.level === "medium" ? "dot-warn" : "dot-muted")}
                     <div class="row-text">
-                      <div class="row-title">${esc(a.host === "*" ? "Guardrail" : a.host)} <span class="faint" style="font-size:12px; font-weight:400;">${fmtDateTime(a.t)}</span></div>
+                      <div class="row-title">${esc(a.host === "*" ? "Blocked request" : a.host)} <span class="small faint" style="font-weight:400;">${fmtDateTime(a.t)}</span></div>
                       <div class="row-sub">${esc(a.msg)}</div>
                     </div>
                   </div>
-                  ${!a.ack ? `<button class="ghost-btn sm" onclick="PP.ackAlert(${a.idx})">Dismiss</button>` : `<span class="faint" style="font-size:12px;">Read</span>`}
+                  ${!a.ack ? `<button class="ghost-btn sm" onclick="PP.ackAlert(${a.idx})">Mark as read</button>` : ""}
                 </div>
               `).join("")}
             </div>
           </section>
 
           <section class="section">
-            <h3 class="section-label">Vault Audit Trail (${audit.length})</h3>
+            <h2 class="section-label">Audit trail</h2>
             <div class="card">
               ${audit.length === 0 ? `
-                <div class="empty-state"><div class="empty-sub">No audit entries yet.</div></div>
-              ` : audit.slice(0, 80).map((e) => `
-                <div class="list-row">
+                <div class="empty-state"><div class="empty-sub">Nothing recorded yet.</div></div>
+              ` : auditShown.map((e) => `
+                <div class="list-row" style="padding-top:9px; padding-bottom:9px;">
                   <div class="row-main">
-                    <span class="mono faint" style="font-size:12px; width:108px; flex-shrink:0;">${fmtDateTime(e.t)}</span>
-                    <span style="font-size:13px;">${esc(e.e)}</span>
+                    <span class="small faint num nowrap" style="width:112px; flex-shrink:0;">${fmtDateTime(e.t)}</span>
+                    <span style="font-size:13px; overflow-wrap:anywhere;">${esc(e.e)}</span>
                   </div>
                 </div>
               `).join("")}
             </div>
+            ${auditShown.length < audit.length || alertsShown.length < alerts.length
+              ? `<div><button class="btn sm" onclick="PP.showAllAudit()">Show older entries</button></div>` : ""}
           </section>
         </div>
       `}
@@ -1212,114 +1583,154 @@
   }
 
   // ---------- Token Form Component (used in Onboarding + Connect AI Modal) ----------
+  const FULL_WARNING = "Full lets this app patch and reboot your machines without asking you first.";
+
   function tokenFormHtml(prefix) {
+    const hosts = ui.state?.hosts || [];
     return `
-      <div class="form-grid">
+      <div id="${prefix}_form" class="form-stack">
+        <div class="form-grid">
+          <div>
+            <label class="field-label" for="${prefix}_tool">AI app</label>
+            <select id="${prefix}_tool" class="select">
+              <option value="Antigravity">Antigravity</option>
+              <option value="Claude Code">Claude Code</option>
+              <option value="Other / generic">Another MCP client</option>
+            </select>
+          </div>
+          <div>
+            <label class="field-label" for="${prefix}_days">Valid for (days)</label>
+            <input id="${prefix}_days" type="number" min="1" max="365" value="90" class="input" />
+          </div>
+        </div>
         <div>
-          <label class="field-label" for="${prefix}_tool">AI app</label>
-          <select id="${prefix}_tool" class="select">
-            <option value="Antigravity">Antigravity</option>
-            <option value="Claude Code">Claude Code</option>
-            <option value="Other / generic">Other / generic</option>
+          <label class="field-label" for="${prefix}_policy">What it may do</label>
+          <select id="${prefix}_policy" class="select">
+            <option value="approve" selected>Ask me: patches and reboots wait for my approval</option>
+            <option value="readonly">Read-only: scan and look, no requests</option>
+            <option value="auto">Full: patch and reboot without asking</option>
           </select>
+          <div id="${prefix}_full" class="caution-box hidden" role="alert" style="margin-top:8px;">${FULL_WARNING}</div>
         </div>
-        <div>
-          <label class="field-label" for="${prefix}_days">Valid for (days)</label>
-          <input id="${prefix}_days" type="number" min="1" max="365" value="90" class="input" />
-        </div>
-      </div>
-      <div>
-        <label class="field-label" for="${prefix}_scope">Machines it may use (* = all, or comma-separated names)</label>
-        <input id="${prefix}_scope" type="text" value="*" class="input" />
-      </div>
-      <div>
-        <label class="field-label" for="${prefix}_policy">Permission</label>
-        <select id="${prefix}_policy" class="select">
-          <option value="approve" selected>Ask me: every patch or reboot waits for my approval (default)</option>
-          <option value="readonly">Read-only: scan and inspect only, no requests</option>
-          <option value="auto">Full: patch and reboot without asking</option>
-        </select>
-      </div>
-      <div class="btn-row">
-        <button id="${prefix}_create" type="button" class="btn-acc">Create token and config</button>
-        <button id="${prefix}_copy" type="button" class="btn hidden">Copy config</button>
+        ${hosts.length ? `
+          <fieldset class="fieldset">
+            <legend class="field-label">Machines it may use</legend>
+            <label class="checkbox-label"><input type="radio" name="${prefix}_scope" value="all" checked /><span>All machines, including ones you add later</span></label>
+            <label class="checkbox-label"><input type="radio" name="${prefix}_scope" value="some" /><span>Only the ones I choose</span></label>
+            <div id="${prefix}_hosts" class="pick-list hidden">
+              ${hosts.map((h) => `<label class="checkbox-label" ${h.parent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" value="${esc(h.name)}" /><span>${esc(h.name)}</span></label>`).join("")}
+            </div>
+          </fieldset>
+        ` : `<p class="row-sub" style="margin:0;">It may use every machine you add. To limit it, add your machines first and connect the app under AI Access.</p>`}
+        <div id="${prefix}_err" class="field-err hidden" role="alert"></div>
+        <div class="btn-row"><button id="${prefix}_create" type="button" class="btn-acc">Create token</button></div>
       </div>
       <div id="${prefix}_result" class="hidden form-stack">
-        <div id="${prefix}_status" class="row-sub"></div>
-        <pre id="${prefix}_code" class="code-box"></pre>
+        <div id="${prefix}_status"></div>
         <div id="${prefix}_hint" class="row-sub"></div>
+        <pre id="${prefix}_code" class="code-box" tabindex="0"></pre>
+        <div class="caution-box">This is shown only once. Copy it now.</div>
+        <div class="btn-row"><button id="${prefix}_copy" type="button" class="btn-acc">Copy config</button></div>
       </div>
     `;
   }
 
-  function wireTokenForm(prefix) {
-    let lastConfigs = null;
-    const toolEl = document.getElementById(`${prefix}_tool`);
-    const copyBtn = document.getElementById(`${prefix}_copy`);
-    const resWrap = document.getElementById(`${prefix}_result`);
-    const codeEl = document.getElementById(`${prefix}_code`);
-    const hintEl = document.getElementById(`${prefix}_hint`);
-    const statusEl = document.getElementById(`${prefix}_status`);
+  function wireTokenForm(prefix, onChange = () => {}) {
+    const f = (name) => $(`${prefix}_${name}`);
+    let created = false, copied = false, armedFull = false;
+    const some = () => document.querySelector(`input[name="${prefix}_scope"]:checked`)?.value === "some";
+    const fail = (msg) => { f("err").textContent = msg; f("err").classList.toggle("hidden", !msg); };
 
-    function showSelected() {
-      if (!lastConfigs) return;
-      const entry = lastConfigs[toolEl.value] || lastConfigs["Other / generic"];
-      codeEl.textContent = entry.text;
-      hintEl.textContent = entry.hint + " (Shown only once — copy it now.)";
-    }
-
-    toolEl.addEventListener("change", showSelected);
-    copyBtn.addEventListener("click", () => copyText(codeEl.textContent, "Copied MCP config"));
-
-    let armedFull = false;
-    const createBtn = document.getElementById(`${prefix}_create`);
-    document.getElementById(`${prefix}_policy`).addEventListener("change", () => {
+    document.querySelectorAll(`input[name="${prefix}_scope"]`).forEach((r) =>
+      r.addEventListener("change", () => { f("hosts").classList.toggle("hidden", !some()); fail(""); }));
+    f("policy").addEventListener("change", () => {
       armedFull = false;
-      createBtn.textContent = "Create token and config";
+      f("full").classList.toggle("hidden", f("policy").value !== "auto");
+      f("create").textContent = "Create token";
     });
-    createBtn.addEventListener("click", async () => {
-      const policy = document.getElementById(`${prefix}_policy`).value;
+
+    f("create").addEventListener("click", async () => {
+      const policy = f("policy").value;
+      const days = Number(f("days").value);
+      const hosts = some() ? [...f("hosts").querySelectorAll("input:checked")].map((c) => c.value) : "*";
+      fail("");
+      if (!Number.isInteger(days) || days < 1 || days > 365) { fail("Enter how many days the token stays valid, from 1 to 365."); f("days").focus(); return; }
+      if (hosts !== "*" && !hosts.length) { fail("Choose at least one machine, or pick All machines."); return; }
       if (policy === "auto" && !armedFull) {
         armedFull = true;
-        createBtn.textContent = "Confirm: allow Full patch & reboot";
-        toast("Full permission lets this AI app patch and reboot without asking. Click again to confirm.");
+        f("create").textContent = "Yes, create a Full token";
         return;
       }
-      armedFull = false;
-      createBtn.textContent = "Create token and config";
       try {
-        const r = await api("POST", "/api/agents", {
-          tool: toolEl.value,
-          hosts: document.getElementById(`${prefix}_scope`).value,
-          days: Number(document.getElementById(`${prefix}_days`).value || 90),
-          policy,
-        });
-        lastConfigs = r.result.configs;
-        showSelected();
-        resWrap.classList.remove("hidden");
-        copyBtn.classList.remove("hidden");
-        const ok = r.result.self_test?.ok;
-        statusEl.innerHTML = ok
-          ? `<span class="pill pill-ok">Connection self-test passed (${esc(r.result.self_test.detail)})</span>`
-          : `<span class="pill pill-warn">Self-test: ${esc(r.result.self_test?.detail || "check live log")}</span>`;
-        toast("Token created");
+        const r = await withBusy(f("create"), "Creating…", () => api("POST", "/api/agents", { tool: f("tool").value, hosts, days, policy }));
+        created = true;
+        const cfg = r.result.configs[f("tool").value] || r.result.configs["Other / generic"];
+        const test = r.result.self_test || {};
+        f("code").textContent = cfg.text;
+        f("hint").textContent = cfg.hint;
+        f("status").innerHTML = test.ok
+          ? `<div class="info-box">Token created. The connection test passed.</div>`
+          : `<div class="caution-box">Token created, but the connection test failed: ${esc(test.detail || "see the live log")}</div>`;
+        f("form").classList.add("hidden");
+        f("result").classList.remove("hidden");
+        f("copy").focus();
+        onChange();
       } catch (ex) {
-        toast(ex.message);
+        fail(ex.message);
       }
     });
+    f("copy").addEventListener("click", async () => {
+      if (!(await copyText(f("code").textContent, "Config copied"))) return;
+      copied = true;
+      f("copy").textContent = "Copy again";
+      onChange();
+    });
+    return { created: () => created, copied: () => copied };
   }
 
   // ---------- Modals ----------
-  function openModal(title, sub, html) {
-    document.getElementById("modalTitle").textContent = title;
-    document.getElementById("modalSub").textContent = sub || "";
-    document.getElementById("modalBody").innerHTML = html;
-    document.getElementById("modalBackdrop").classList.remove("hidden");
+  function openModal(title, sub, html, guard = null) {
+    const back = $("modalBackdrop");
+    if (back.classList.contains("hidden")) ui.modalReturn = document.activeElement;
+    $("modalTitle").textContent = title;
+    $("modalSub").textContent = sub || "";
+    $("modalBody").innerHTML = html;
+    $("modalBody").scrollTop = 0;
+    $("modalGuard").classList.add("hidden");
+    ui.modalGuard = guard;
+    back.classList.remove("hidden");
+    // Everything behind the dialog is out of reach for mouse, Tab and screen readers.
+    $("appShell").inert = true;
+    $("logDrawer").inert = true;
+    const first = $("modalBody").querySelector("[data-autofocus]") || $("modalBody").querySelector("input, select, textarea, button");
+    (first || $("btnModalClose")).focus();
   }
 
   function closeModal() {
-    document.getElementById("modalBackdrop").classList.add("hidden");
-    document.getElementById("modalBody").innerHTML = "";
+    if ($("modalBackdrop").classList.contains("hidden")) return;
+    $("modalBackdrop").classList.add("hidden");
+    $("modalBody").innerHTML = "";
+    ui.modalGuard = null;
+    $("appShell").inert = false;
+    $("logDrawer").inert = false;
+    const ret = ui.modalReturn;
+    ui.modalReturn = null;
+    if (ret && ret !== document.body && ret.isConnected) ret.focus({ preventScroll: true });
+    else $("main").focus({ preventScroll: true });
+  }
+
+  // Esc, X, Cancel and a click outside all come here, so typed text or an uncopied token is not lost by accident.
+  function requestCloseModal() {
+    const warning = ui.modalGuard ? ui.modalGuard() : "";
+    if (!warning) { closeModal(); return; }
+    $("modalGuardText").textContent = warning;
+    $("modalGuard").classList.remove("hidden");
+    $("modalGuardKeep").focus();
+  }
+
+  const dirtyGuard = (formId) => () => ($(formId)?.dataset.dirty ? "Close without saving? What you typed will be lost." : "");
+  function trackDirty(formId) {
+    $(formId).addEventListener("input", () => { $(formId).dataset.dirty = "1"; });
   }
 
   function openConfirm(title, bodyText, confirmLabel, danger, onConfirm) {
@@ -1328,30 +1739,92 @@
       "",
       `
         <div class="form-stack">
-          <div style="font-size:13px; color:var(--muted); white-space:pre-line; line-height:1.55;">${esc(bodyText)}</div>
+          <div style="color:var(--muted); white-space:pre-line; line-height:1.6; overflow-wrap:anywhere;">${esc(bodyText)}</div>
           <div class="btn-row" style="justify-content:flex-end; padding-top:6px;">
-            <button id="cfCancel" class="btn">Cancel</button>
-            <button id="cfOk" class="${danger ? "btn-danger" : "btn-acc"}">${esc(confirmLabel)}</button>
+            <button id="cfCancel" class="btn" ${danger ? "data-autofocus" : ""}>Cancel</button>
+            <button id="cfOk" class="${danger ? "btn-danger" : "btn-acc"}" ${danger ? "" : "data-autofocus"}>${esc(confirmLabel)}</button>
           </div>
         </div>
       `
     );
-    document.getElementById("cfCancel").addEventListener("click", closeModal);
-    document.getElementById("cfOk").addEventListener("click", async () => {
+    $("cfCancel").addEventListener("click", closeModal);
+    $("cfOk").addEventListener("click", () => {
       closeModal();
-      await onConfirm();
+      attempt(onConfirm);
     });
   }
+
+  // Error text directly under the field it belongs to; it clears as soon as the field is edited.
+  function fieldError(id, msg) {
+    const inp = $(id);
+    if (!inp) return;
+    let e = $(`${id}_err`);
+    if (!e) {
+      e = document.createElement("div");
+      e.id = `${id}_err`;
+      e.className = "field-err";
+      inp.insertAdjacentElement("afterend", e);
+    }
+    e.textContent = msg;
+    e.classList.toggle("hidden", !msg);
+    if (msg) {
+      inp.setAttribute("aria-invalid", "true");
+      inp.setAttribute("aria-describedby", e.id);
+      inp.addEventListener("input", () => fieldError(id, ""), { once: true });
+    } else {
+      inp.removeAttribute("aria-invalid");
+      inp.removeAttribute("aria-describedby");
+    }
+  }
+
+  // Show every problem at once and move to the first one.
+  function showFieldErrors(errors) {
+    errors.forEach(([id, msg]) => fieldError(id, msg));
+    if (errors.length) $(errors[0][0]).focus();
+    return errors.length === 0;
+  }
+
+  // Reads a private key file; rejects files that cannot be one before they reach the vault.
+  function wireKeyFile(inputId, onKey) {
+    const inp = $(inputId);
+    if (!inp) return;
+    inp.addEventListener("change", () => {
+      fieldError(inputId, "");
+      const file = inp.files?.[0];
+      if (!file) { onKey("", ""); return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || "");
+        if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text)) { onKey(text, file.name); return; }
+        inp.value = "";
+        onKey("", "");
+        fieldError(inputId, /^PuTTY-User-Key-File/.test(text)
+          ? "This is a PuTTY key (.ppk). Export it as an OpenSSH key in PuTTYgen, then choose that file."
+          : /^(ssh-|ecdsa-)/.test(text)
+          ? "This is the public key (.pub). Choose the private key file next to it."
+          : "This file is not an SSH private key.");
+      };
+      reader.readAsText(file);
+    });
+  }
+
+  const portError = (id) => {
+    const n = Number($(id)?.value || 22);
+    return Number.isInteger(n) && n >= 1 && n <= 65535 ? [] : [[id, "Use a port from 1 to 65535."]];
+  };
+
+  const resultBox = (ok, message, extra = "") =>
+    `<div class="${ok ? "info-box" : "warn-box"}">${esc(message)}${extra}</div>`;
 
   function openAddMachine() {
     const types = ui.state?.types || [];
     openModal(
       "Add machine",
-      "Step 1 of 2 · Choose the platform",
+      "Step 1 of 2: what kind of machine is it?",
       `
         <div class="type-grid">
           ${types.map((t) => `
-            <button class="type-card" onclick="PP.openAddMachineStep2('${esc(t.id)}')">
+            <button class="type-card" onclick="PP.openAddMachineStep2(${jsArg(t.id)})">
               <span class="type-title">${esc(t.title)}</span>
               <span class="type-desc">${esc(t.desc)}</span>
             </button>
@@ -1368,28 +1841,28 @@
 
     openModal(
       `Add ${t.title}`,
-      t.desc,
+      "Step 2 of 2: how to reach it. The login is stored only in your encrypted vault.",
       `
-        <form id="addHostForm" class="form-stack">
+        <form id="addHostForm" class="form-stack" novalidate>
           <div class="form-grid">
             <div>
               <label class="field-label" for="ah_name">Name</label>
-              <input id="ah_name" class="input" required placeholder="e.g. pve-main" />
+              <input id="ah_name" class="input" placeholder="e.g. pve-main" autocomplete="off" />
             </div>
             <div>
-              <label class="field-label" for="ah_addr">${isPortainer ? "URL" : "Host / IP address"}</label>
-              <input id="ah_addr" class="input" required value="${isPortainer ? "https://" : ""}" placeholder="${isPortainer ? "https://192.168.1.20:9443" : "192.168.1.10"}" />
+              <label class="field-label" for="ah_addr">${isPortainer ? "Portainer address" : "IP address or host name"}</label>
+              <input id="ah_addr" class="input" autocomplete="off" spellcheck="false" placeholder="${isPortainer ? "https://192.168.1.20:9443" : "e.g. 192.168.1.10"}" />
             </div>
           </div>
           ${!isPortainer ? `
             <div class="form-grid">
               <div>
                 <label class="field-label" for="ah_user">SSH user</label>
-                <input id="ah_user" class="input" value="root" />
+                <input id="ah_user" class="input" value="root" autocomplete="off" spellcheck="false" />
               </div>
               <div>
                 <label class="field-label" for="ah_port">SSH port</label>
-                <input id="ah_port" type="number" class="input" value="22" />
+                <input id="ah_port" type="number" min="1" max="65535" class="input" value="22" />
               </div>
             </div>
           ` : ""}
@@ -1399,94 +1872,101 @@
           </div>
           ${!isPortainer ? `
             <div>
-              <label class="field-label" for="ah_keyfile">Or choose an SSH private key file</label>
+              <label class="field-label" for="ah_keyfile">Or an SSH private key file</label>
               <input id="ah_keyfile" type="file" class="input" />
-              <div id="ah_keyname" class="row-sub" style="margin-top:4px;"></div>
             </div>
+            <label id="ah_adopt_row" class="checkbox-label">
+              <input id="ah_adopt" type="checkbox" checked />
+              <span>After the first scan, replace the password with an SSH key that only PatchPilot has (recommended)</span>
+            </label>
             <div>
               <label class="field-label" for="ah_notes">Notes (optional)</label>
-              <input id="ah_notes" class="input" placeholder="e.g. Primary Proxmox hypervisor" />
+              <input id="ah_notes" class="input" placeholder="e.g. Main Proxmox host" />
             </div>
-            <label class="checkbox-label">
-              <input id="ah_adopt" type="checkbox" checked />
-              <span>After the first scan, replace password with a PatchPilot Ed25519 SSH key (recommended)</span>
-            </label>
           ` : `
             <label class="checkbox-label">
               <input id="ah_tls" type="checkbox" />
               <span>Allow a self-signed TLS certificate</span>
             </label>
           `}
-          <div id="ah_msg" class="row-sub"></div>
+          <div id="ah_msg" role="status"></div>
           <div class="btn-row" style="justify-content:space-between; padding-top:4px;">
-            <button type="button" class="ghost-btn" onclick="PP.openAddMachine()">← Back</button>
+            <button type="button" id="ah_back" class="ghost-btn">${icon("left", 13)} Back</button>
             <div class="btn-row">
               <button type="button" id="ah_test" class="btn">Test connection</button>
-              <button type="submit" class="btn-acc">Save &amp; scan</button>
+              <button type="submit" id="ah_save" class="btn-acc">Save and scan</button>
             </div>
           </div>
         </form>
-      `
+      `,
+      dirtyGuard("addHostForm")
     );
-
-    const kf = document.getElementById("ah_keyfile");
-    if (kf) {
-      kf.addEventListener("change", () => {
-        const file = kf.files?.[0];
-        if (!file) { keyPem = ""; return; }
-        const reader = new FileReader();
-        reader.onload = () => {
-          keyPem = String(reader.result || "");
-          document.getElementById("ah_keyname").textContent = `Loaded key: ${file.name}`;
-        };
-        reader.readAsText(file);
-      });
-    }
+    trackDirty("addHostForm");
+    $("ah_back").addEventListener("click", openAddMachine);
+    wireKeyFile("ah_keyfile", (pem) => {
+      keyPem = pem;
+      $("ah_adopt_row").classList.toggle("hidden", Boolean(pem));    // a key is already in use, nothing to replace
+      if (pem) fieldError("ah_pw", "");
+    });
 
     const collectPayload = () => ({
       type_id: t.id,
       kind: t.kind,
-      name: document.getElementById("ah_name").value.trim(),
-      address: document.getElementById("ah_addr").value.trim(),
-      user: document.getElementById("ah_user")?.value.trim() || "root",
-      port: Number(document.getElementById("ah_port")?.value || 22),
-      password: document.getElementById("ah_pw").value || "",
+      name: $("ah_name").value.trim(),
+      address: $("ah_addr").value.trim(),
+      user: $("ah_user")?.value.trim() || "root",
+      port: Number($("ah_port")?.value || 22),
+      password: $("ah_pw").value || "",
       key_pem: keyPem || "",
-      notes: document.getElementById("ah_notes")?.value.trim() || "",
-      adopt_key: Boolean(document.getElementById("ah_adopt")?.checked),
-      tls_insecure: Boolean(document.getElementById("ah_tls")?.checked),
+      notes: $("ah_notes")?.value.trim() || "",
+      adopt_key: !keyPem && Boolean($("ah_adopt")?.checked),
+      tls_insecure: Boolean($("ah_tls")?.checked),
     });
 
-    document.getElementById("ah_test").addEventListener("click", async () => {
-      const msg = document.getElementById("ah_msg");
-      msg.textContent = "Testing connection...";
+    const problems = (p, needName) => {
+      const errors = [];
+      if (needName && !p.name) errors.push(["ah_name", "Give this machine a name."]);
+      else if (needName && hostByName(p.name)) errors.push(["ah_name", `You already have a machine named ${p.name}.`]);
+      if (!p.address) errors.push(["ah_addr", isPortainer ? "Enter the Portainer address." : "Enter its IP address or host name."]);
+      else if (isPortainer && !/^https?:\/\/.+/i.test(p.address)) errors.push(["ah_addr", "Start the address with https:// or http://."]);
+      if (!isPortainer) errors.push(...portError("ah_port"));
+      if (!p.password && !p.key_pem) errors.push(["ah_pw", isPortainer ? "Enter the API key." : "Enter the password, or choose a key file below."]);
+      return errors;
+    };
+
+    $("ah_test").addEventListener("click", async () => {
+      const payload = collectPayload();
+      if (!showFieldErrors(problems(payload, false))) return;
+      let html;
+      $("ah_msg").innerHTML = "";
       try {
-        const res = await api("POST", "/api/hosts/test", collectPayload());
-        const r = res.result;
-        msg.innerHTML = r.ok
-          ? `<span class="pill pill-ok">${esc(r.message)}${r.fingerprint ? ` · ${esc(r.fingerprint.slice(0, 22))}...` : ""}</span>`
-          : `<span class="pill pill-bad">${esc(r.message)}</span>`;
+        const { result: r } = await withBusy($("ah_test"), "Testing…", () => api("POST", "/api/hosts/test", payload));
+        html = r.ok
+          ? resultBox(true, "Connection works.", r.fingerprint ? `<div class="mono small">Identity key: ${esc(r.fingerprint)}</div>` : "")
+          : resultBox(false, explain(r.message) || "The connection failed.", `<div class="detail mono">${esc(r.message)}</div>`);
       } catch (ex) {
-        msg.innerHTML = `<span class="pill pill-bad">${esc(ex.message)}</span>`;
+        html = resultBox(false, ex.message);
       }
+      if ($("ah_msg")) $("ah_msg").innerHTML = html;
     });
 
-    document.getElementById("addHostForm").addEventListener("submit", async (e) => {
+    $("addHostForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const msg = document.getElementById("ah_msg");
+      const payload = collectPayload();
+      if (!showFieldErrors(problems(payload, true))) return;
       try {
-        const r = await api("POST", "/api/hosts", collectPayload());
+        const r = await withBusy($("ah_save"), "Saving…", () => api("POST", "/api/hosts", payload));
         closeModal();
-        toast(`Added ${r.name} — scanning now`);
+        toast(`Added ${r.name}. Scanning it now.`);
         go("machine-detail", r.name);
       } catch (ex) {
-        msg.innerHTML = `<span class="pill pill-bad">${esc(ex.message)}</span>`;
+        if ($("ah_msg")) $("ah_msg").innerHTML = resultBox(false, ex.message);
       }
     });
   }
 
   function openEditMachine(name) {
-    ui.moreMenuOpen = false;
+    closeMoreMenu();
     const h = hostByName(name);
     if (!h) return;
     const isPct = h.auth_type === "pct";
@@ -1495,359 +1975,387 @@
 
     openModal(
       `Edit ${h.name}`,
-      "Leave password / SSH key empty to keep current credentials",
+      isPct ? `Reached through ${h.parent}, so it has no login of its own.` : `Leave the ${isPortainer ? "API key" : "password and key"} empty to keep the current one.`,
       `
-        <form id="editHostForm" class="form-stack">
+        <form id="editHostForm" class="form-stack" novalidate>
           ${!isPct ? `
             <div class="form-grid">
               <div>
-                <label class="field-label" for="eh_addr">${isPortainer ? "URL" : "Address"}</label>
-                <input id="eh_addr" class="input" value="${esc(h.address)}" required />
+                <label class="field-label" for="eh_addr">${isPortainer ? "Portainer address" : "IP address or host name"}</label>
+                <input id="eh_addr" class="input" value="${esc(h.address)}" autocomplete="off" spellcheck="false" />
               </div>
               ${!isPortainer ? `
                 <div>
-                  <label class="field-label" for="eh_port">Port</label>
-                  <input id="eh_port" type="number" class="input" value="${h.port || 22}" />
+                  <label class="field-label" for="eh_port">SSH port</label>
+                  <input id="eh_port" type="number" min="1" max="65535" class="input" value="${esc(h.port || 22)}" />
                 </div>
               ` : ""}
             </div>
             ${!isPortainer ? `
+              <div class="field-hint" style="margin-top:-6px;">Changing the address or port also clears the pinned identity key. The next connection pins the new one.</div>
               <div>
                 <label class="field-label" for="eh_user">SSH user</label>
-                <input id="eh_user" class="input" value="${esc(h.user || "root")}" />
+                <input id="eh_user" class="input" value="${esc(h.user || "root")}" autocomplete="off" spellcheck="false" />
               </div>
             ` : ""}
             <div>
               <label class="field-label" for="eh_pw">New ${isPortainer ? "API key" : "SSH password"} (optional)</label>
-              <input id="eh_pw" type="password" class="input" autocomplete="off" placeholder="Unchanged" />
+              <input id="eh_pw" type="password" class="input" autocomplete="off" />
             </div>
             ${!isPortainer ? `
               <div>
-                <label class="field-label" for="eh_keyfile">Replace with SSH key file (optional)</label>
+                <label class="field-label" for="eh_keyfile">New SSH private key file (optional)</label>
                 <input id="eh_keyfile" type="file" class="input" />
               </div>
             ` : `
               <label class="checkbox-label">
                 <input id="eh_tls" type="checkbox" ${h.tls_insecure ? "checked" : ""} />
-                <span>Allow self-signed TLS certificate</span>
+                <span>Allow a self-signed TLS certificate</span>
               </label>
             `}
           ` : ""}
           <div>
             <label class="field-label" for="eh_notes">Notes</label>
-            <textarea id="eh_notes" class="textarea">${esc(h.notes)}</textarea>
+            <textarea id="eh_notes" class="textarea">${esc(ui.notesDrafts.get(h.name) ?? h.notes)}</textarea>
           </div>
-          <div id="eh_err" class="err-text"></div>
+          <div id="eh_msg" role="status"></div>
           <div class="btn-row" style="justify-content:flex-end;">
             <button type="button" class="btn" onclick="PP.closeModal()">Cancel</button>
-            <button type="submit" class="btn-acc">Save changes</button>
+            <button type="submit" id="eh_save" class="btn-acc">Save changes</button>
           </div>
         </form>
-      `
+      `,
+      dirtyGuard("editHostForm")
     );
+    trackDirty("editHostForm");
+    wireKeyFile("eh_keyfile", (pem) => { keyPem = pem; });
 
-    const kf = document.getElementById("eh_keyfile");
-    if (kf) {
-      kf.addEventListener("change", () => {
-        const file = kf.files?.[0];
-        if (!file) return;
-        const reader = new FileReader();
-        reader.onload = () => { keyPem = String(reader.result || ""); };
-        reader.readAsText(file);
-      });
-    }
-
-    document.getElementById("editHostForm").addEventListener("submit", async (e) => {
+    $("editHostForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      try {
-        const payload = { notes: document.getElementById("eh_notes").value };
-        if (!isPct) {
-          payload.address = document.getElementById("eh_addr").value.trim();
-          if (!isPortainer) {
-            payload.user = document.getElementById("eh_user").value.trim();
-            payload.port = Number(document.getElementById("eh_port").value || 22);
-          } else {
-            payload.tls_insecure = Boolean(document.getElementById("eh_tls")?.checked);
-          }
-          const pw = document.getElementById("eh_pw").value;
-          if (pw) payload.password = pw;
-          if (keyPem) { payload.key_pem = keyPem; payload.clear_password = true; }
+      const payload = { notes: $("eh_notes").value };
+      if (!isPct) {
+        payload.address = $("eh_addr").value.trim();
+        const errors = payload.address ? [] : [["eh_addr", "Enter its address."]];
+        if (isPortainer) payload.tls_insecure = Boolean($("eh_tls")?.checked);
+        else {
+          errors.push(...portError("eh_port"));
+          payload.user = $("eh_user").value.trim() || "root";
+          payload.port = Number($("eh_port").value || 22);
         }
-        await api("PUT", `/api/hosts/${encodeURIComponent(name)}`, payload);
+        if (!showFieldErrors(errors)) return;
+        const pw = $("eh_pw").value;
+        if (pw) payload.password = pw;
+        if (keyPem) { payload.key_pem = keyPem; payload.clear_password = true; }
+      }
+      try {
+        await withBusy($("eh_save"), "Saving…", () => api("PUT", `/api/hosts/${encodeURIComponent(name)}`, payload));
+        ui.notesDrafts.delete(name);
         closeModal();
-        toast(`Updated ${name}`);
+        renderScreen();
+        toast(`Saved ${name}`, "ok", isPct ? null : { label: "Scan now", run: () => window.PP.scanHosts([name]) });
       } catch (ex) {
-        document.getElementById("eh_err").textContent = ex.message;
+        if ($("eh_msg")) $("eh_msg").innerHTML = resultBox(false, ex.message);
       }
     });
   }
 
   function openConnectAiModal() {
-    openModal("Connect an AI app", "Each app gets its own expiring, scoped MCP token", `<div class="form-stack">${tokenFormHtml("modal")}</div>`);
-    wireTokenForm("modal");
+    let form = null;
+    openModal(
+      "Connect an AI app",
+      "Each app gets its own token, which you can limit or revoke at any time.",
+      `<div class="form-stack">${tokenFormHtml("modal")}</div>`,
+      () => (form?.created() && !form.copied() ? "You have not copied the config yet, and it is shown only once." : "")
+    );
+    form = wireTokenForm("modal");
   }
 
   // ---------- Live Activity Log Drawer ----------
+  const logVisible = (l) => ui.logFilter !== "warn" || l.level === "warn" || l.level === "bad";
+  const logLine = (l) =>
+    `<div class="log-line"><span class="log-ts">${esc(l.ts)}</span> <span class="log-host">${esc(l.host.padEnd(10, " "))}</span> <span class="log-${esc(l.level)}">${esc(l.text)}</span></div>`;
+
   function renderLogs() {
-    const body = document.getElementById("logBody");
-    if (!body) return;
+    const body = $("logBody");
     body.style.fontSize = `${ui.logFontSize}px`;
-    const filtered = ui.logs.filter((l) => (ui.logFilter === "warn" ? l.level === "warn" || l.level === "bad" : true));
-    body.innerHTML = filtered.length
-      ? filtered
-          .map(
-            (l) =>
-              `<div class="log-line"><span class="log-ts">${esc(l.ts)}</span> <span class="log-host">${esc(l.host.padEnd(10, " "))}</span> <span class="log-${esc(l.level)}">${esc(l.text)}</span></div>`
-          )
-          .join("")
-      : `<div class="log-dim">patchpilot@local:~$ waiting for activity...</div>`;
+    body.innerHTML = ui.logs.filter(logVisible).map(logLine).join("") ||
+      `<div class="log-dim" data-empty>${ui.logFilter === "warn" ? "No warnings." : "Nothing yet. Scans and patches show up here as they run."}</div>`;
     body.scrollTop = body.scrollHeight;
+  }
+
+  // Add only the new lines, and follow the end only if the reader is already there.
+  function appendLogs(fresh, replace) {
+    if (!ui.logOpen) return;
+    if (replace) { renderLogs(); return; }
+    const lines = fresh.filter(logVisible);
+    if (!lines.length) return;
+    const body = $("logBody");
+    const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+    body.querySelector("[data-empty]")?.remove();
+    body.insertAdjacentHTML("beforeend", lines.map(logLine).join(""));
+    while (body.children.length > 500) body.firstElementChild.remove();
+    if (atEnd) body.scrollTop = body.scrollHeight;
   }
 
   function toggleLogDrawer() {
     ui.logOpen = !ui.logOpen;
-    document.getElementById("logDrawer").classList.toggle("hidden", !ui.logOpen);
-    if (ui.logOpen) renderLogs();
+    $("logDrawer").classList.toggle("hidden", !ui.logOpen);
+    $("appShell").classList.toggle("log-open", ui.logOpen);
+    $("toasts").classList.toggle("above-log", ui.logOpen);
+    $("btnLogToggle").setAttribute("aria-expanded", String(ui.logOpen));
+    if (ui.logOpen) {
+      ui.logUnseenProblem = false;
+      renderLogs();
+      renderChrome();
+    }
   }
+
+  function closeMoreMenu(refocus = false) {
+    if (!ui.moreMenuOpen) return;
+    ui.moreMenuOpen = false;
+    renderScreen();
+    if (refocus) $("moreMenuBtn")?.focus();
+  }
+
+  const sayQueued = (r, what) => {
+    const { queued = [], errors = [] } = r.result || {};
+    if (queued.length) toast(`${what} queued for ${plural(queued.length, "machine")}.`, "ok", { label: "Review", run: () => go("approvals") });
+    if (errors.length) toast(errors.join("\n"), "bad");
+  };
+
+  const toggleIn = (set, key) => { if (set.has(key)) set.delete(key); else set.add(key); renderScreen(); };
 
   // ---------- Public Action Bridge (window.PP) ----------
   window.PP = {
     go,
-    closeModal,
+    back,
+    closeModal: requestCloseModal,
     copy: copyText,
     openAddMachine,
     openAddMachineStep2,
     openEditMachine,
     openConnectAiModal,
 
-    setSearch(val) {
-      ui.machineSearch = val;
-      renderScreen(true);
-      const inp = document.getElementById("machineSearchInput");
-      if (inp) { inp.focus(); inp.setSelectionRange(val.length, val.length); }
-    },
-    setMachineFilter(f) { ui.machineFilter = f; renderScreen(true); },
-    toggleParent(name) {
-      if (ui.expandedParents.has(name)) ui.expandedParents.delete(name);
-      else ui.expandedParents.add(name);
-      renderScreen(true);
-    },
+    setSearch(val) { ui.machineSearch = val; renderScreen(); },
+    setMachineFilter(f) { ui.machineFilter = f; renderScreen(); },
+    clearFilters() { ui.machineFilter = "all"; ui.machineSearch = ""; renderScreen(); $("machineSearchInput")?.focus(); },
+    showAttention() { ui.machineFilter = "attention"; ui.machineSearch = ""; go("machines"); },
+    openAudit() { ui.settingsTab = "audit"; go("settings"); },
+    toggleParent(name) { toggleIn(ui.expandedParents, name); },
+    toggleVulns(pkg) { toggleIn(ui.expandedVulns, pkg); },
     toggleHostSel(name, on) {
       if (on) ui.selectedHosts.add(name);
       else ui.selectedHosts.delete(name);
+      renderScreen();
+    },
+    selectListed(on) {
+      ui.visibleNames.forEach((n) => (on ? ui.selectedHosts.add(n) : ui.selectedHosts.delete(n)));
       renderScreen(true);
     },
-    clearHostSelection() { ui.selectedHosts.clear(); renderScreen(true); },
-    setDetailTab(t) { ui.detailTab = t; renderScreen(true); },
-    toggleMoreMenu() { ui.moreMenuOpen = !ui.moreMenuOpen; renderScreen(true); },
+    clearHostSelection() {
+      ui.selectedHosts.clear();
+      renderScreen();
+      $("main").focus({ preventScroll: true });
+    },
+    setDetailTab(t) { ui.detailTab = t; renderScreen(); },
+    toggleMoreMenu() {
+      if (ui.moreMenuOpen) { closeMoreMenu(true); return; }
+      ui.moreMenuOpen = true;
+      renderScreen();
+      $("moreMenu")?.querySelector("button")?.focus();
+    },
 
-    async scanAll() {
-      const names = (ui.state?.hosts || []).map((h) => h.name);
-      if (!names.length) return;
-      await this.scanHosts(names);
-    },
-    async scanHosts(names) {
-      try {
+    scanAll() { return this.scanHosts((ui.state?.hosts || []).map((h) => h.name)); },
+    scanHosts(names) {
+      if (!names.length) return undefined;
+      return attempt(async () => {
         await api("POST", "/api/hosts/scan", { names });
-        toast(`Scanning ${names.length} machine${names.length === 1 ? "" : "s"}...`);
-      } catch (e) { toast(e.message); }
+        toast(names.length === 1 ? `Scanning ${names[0]}…` : `Scanning ${names.length} machines…`);
+      });
     },
-    async requestPatch(names) {
-      try {
-        const r = await api("POST", "/api/approvals/request-patch", { names });
-        if (r.result.errors?.length) toast(r.result.errors.join("; "));
-        else toast(`Queued patch for ${r.result.queued.length} machine(s) → Approvals`);
-      } catch (e) { toast(e.message); }
+    requestPatch(names) {
+      return attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names }), "Patch"));
     },
-    async requestReboot(names) {
-      ui.moreMenuOpen = false;
-      try {
-        const r = await api("POST", "/api/approvals/request-reboot", { names });
-        if (r.result.errors?.length) toast(r.result.errors.join("; "));
-        else toast(`Queued reboot for ${r.result.queued.length} machine(s) → Approvals`);
-      } catch (e) { toast(e.message); }
+    requestReboot(names) {
+      closeMoreMenu();
+      return attempt(async () => sayQueued(await api("POST", "/api/approvals/request-reboot", { names }), "Reboot"));
     },
     patchNow(names) {
-      ui.moreMenuOpen = false;
-      openConfirm(
-        "Patch immediately?",
-        `Patch ${names.join(", ")} right now without waiting in the Approvals queue?`,
-        "Patch now",
-        false,
-        async () => {
-          try {
-            await api("POST", "/api/hosts/patch-now", { names });
-            toast(`Patching ${names.join(", ")}...`);
-          } catch (e) { toast(e.message); }
-        }
-      );
+      closeMoreMenu();
+      const guests = names.map(hostByName).filter((h) => h?.parent);
+      const snap = guests.length ? (guests.every((h) => h.snapshot) ? "\nA safety snapshot is taken first." : "\nSafety snapshots are off, so this cannot be rolled back.") : "";
+      openConfirm("Patch now?", `Install all updates on ${names.join(", ")} right away, without the approval step.${snap}`, "Patch now", false, async () => {
+        await api("POST", "/api/hosts/patch-now", { names });
+        toast(`Patching ${names.join(", ")}…`);
+      });
     },
-    async discoverLxc(names) {
-      ui.moreMenuOpen = false;
-      try {
+    discoverLxc(names) {
+      closeMoreMenu();
+      return attempt(async () => {
         await api("POST", "/api/hosts/discover", { names });
-        toast("Discovering LXC containers...");
-      } catch (e) { toast(e.message); }
+        toast("Looking for containers…");
+      });
     },
-    async patchAllGuests(parentName) {
-      ui.moreMenuOpen = false;
-      try {
+    patchAllGuests(parentName) {
+      closeMoreMenu();
+      return attempt(async () => {
         const r = await api("POST", "/api/hosts/patch-all-guests", { name: parentName });
         const entries = Object.entries(r.result || {});
-        toast(entries.length ? entries.map(([g, x]) => `${g}: ${x}`).join("; ") : "No guests found. Run Discover LXCs first.");
-      } catch (e) { toast(e.message); }
+        const errors = entries.filter(([, x]) => x.startsWith("error"));
+        const skipped = entries.filter(([, x]) => x.startsWith("skipped")).length;
+        const queued = entries.length - errors.length - skipped;
+        if (queued) toast(`Patch queued for ${plural(queued, "container")}${skipped ? `, ${skipped} without known updates skipped` : ""}.`, "ok", { label: "Review", run: () => go("approvals") });
+        else if (!errors.length) toast(entries.length ? "No container has known updates. Scan them first." : "No containers yet. Use Find containers first.");
+        if (errors.length) toast(errors.map(([g, x]) => `${g}: ${x}`).join("\n"), "bad");
+      });
     },
-    async toggleHostSnapshot(name, enabled) {
+    toggleHostSnapshot(name, enabled) {
       const apply = async () => {
-        try {
-          await api("POST", "/api/hosts/snapshot-policy", { names: [name], enabled });
-          toast(`${name}: safety snapshots ${enabled ? "enabled" : "off"}`);
-        } catch (e) { toast(e.message); }
+        await api("POST", "/api/hosts/snapshot-policy", { names: [name], enabled });
+        toast(`Safety snapshots ${enabled ? "on" : "off"} for ${name}`);
       };
-      if (!enabled) {
-        openConfirm("Disable safety snapshots?", `Patch ${name} without taking a Proxmox safety snapshot first?\nOnly disable this if you have your own backups.`, "Turn off", true, apply);
-      } else {
-        await apply();
-      }
+      if (enabled) return attempt(apply);
+      openConfirm("Turn off safety snapshots?", `${name} will be patched without a Proxmox snapshot, so a bad update cannot be rolled back.\nOnly do this if you have your own backups.`, "Turn off", true, apply);
+      return undefined;
     },
-    async adoptKey(names) {
-      try {
+    adoptKey(names) {
+      return attempt(async () => {
         await api("POST", "/api/hosts/adopt-key", { names });
-        toast("Installing PatchPilot Ed25519 SSH key...");
-      } catch (e) { toast(e.message); }
+        toast("Installing the SSH key…");
+      });
     },
-    async saveHostNotes(name) {
-      const notes = document.getElementById("hostNotesInput")?.value ?? "";
-      try {
+    draftNotes(name, text) {
+      if (text === (hostByName(name)?.notes ?? "")) ui.notesDrafts.delete(name);
+      else ui.notesDrafts.set(name, text);
+      renderScreen();
+    },
+    saveHostNotes(name) {
+      const notes = $("hostNotesInput")?.value ?? "";
+      return attempt(async () => {
         await api("PUT", `/api/hosts/${encodeURIComponent(name)}`, { notes });
+        ui.notesDrafts.delete(name);
+        renderScreen();
         toast("Notes saved");
-      } catch (e) { toast(e.message); }
+      });
     },
     confirmRemove(names) {
-      ui.moreMenuOpen = false;
+      closeMoreMenu();
+      // Containers are only reachable through their host, so they cannot stay behind without it.
+      const kids = (ui.state?.hosts || []).filter((h) => h.parent && names.includes(h.parent) && !names.includes(h.name)).map((h) => h.name);
+      const all = [...names, ...kids];
       openConfirm(
-        "Remove machine(s)?",
-        `Remove ${names.join(", ")} and their stored vault credentials?`,
+        all.length === 1 ? `Remove ${names[0]}?` : `Remove ${all.length} machines?`,
+        `PatchPilot forgets ${names.join(", ")} and the stored login.${kids.length ? `\n\nThese containers are managed through it and are removed too: ${kids.join(", ")}.` : ""}\n\nNothing changes on the machines themselves.`,
         "Remove",
         true,
         async () => {
-          try {
-            await api("POST", "/api/hosts/remove", { names });
-            names.forEach((n) => ui.selectedHosts.delete(n));
-            toast(`Removed ${names.join(", ")}`);
-            if (ui.view === "machine-detail" && names.includes(ui.selectedHost)) go("machines");
-          } catch (e) { toast(e.message); }
+          await api("POST", "/api/hosts/remove", { names: all });
+          all.forEach((n) => ui.notesDrafts.delete(n));
+          toast(all.length === 1 ? `Removed ${all[0]}` : `Removed ${all.length} machines`);
+          if (ui.view === "machine-detail" && all.includes(ui.selectedHost)) go("machines", null, true);
         }
       );
     },
-    async bulkAction(kind) {
+    bulkAction(kind) {
       const names = [...ui.selectedHosts];
-      if (!names.length) return;
-      if (kind === "scan") await this.scanHosts(names);
-      else if (kind === "patch") await this.requestPatch(names);
-      else if (kind === "reboot") await this.requestReboot(names);
-      else if (kind === "snap-on") {
-        await api("POST", "/api/hosts/snapshot-policy", { names, enabled: true });
-        toast("Safety snapshots enabled");
-      } else if (kind === "snap-off") {
-        openConfirm("Disable safety snapshots?", `Turn off pre-patch snapshots for selected containers?`, "Turn off", true, async () => {
-          await api("POST", "/api/hosts/snapshot-policy", { names, enabled: false });
-          toast("Safety snapshots disabled");
-        });
-      } else if (kind === "remove") {
-        this.confirmRemove(names);
-      }
+      if (!names.length) return undefined;
+      if (kind === "scan") return this.scanHosts(names);
+      if (kind === "patch") return this.requestPatch(names);
+      if (kind === "reboot") return this.requestReboot(names);
+      if (kind === "remove") return this.confirmRemove(names);
+      const guests = names.filter((n) => hostByName(n)?.parent);
+      const apply = (enabled) => async () => {
+        await api("POST", "/api/hosts/snapshot-policy", { names: guests, enabled });
+        toast(`Safety snapshots ${enabled ? "on" : "off"} for ${plural(guests.length, "container")}`);
+      };
+      if (kind === "snap-on") return attempt(apply(true));
+      openConfirm("Turn off safety snapshots?", `These containers will be patched without a snapshot: ${guests.join(", ")}.`, "Turn off", true, apply(false));
+      return undefined;
     },
 
     // Approvals
-    toggleApprovalHistory() { ui.showApprovalHistory = !ui.showApprovalHistory; renderScreen(true); },
-    toggleCmd(id) {
-      if (ui.expandedCmds.has(id)) ui.expandedCmds.delete(id); else ui.expandedCmds.add(id);
-      renderScreen(true);
-    },
-    toggleOut(id) {
-      if (ui.expandedOutputs.has(id)) ui.expandedOutputs.delete(id); else ui.expandedOutputs.add(id);
-      renderScreen(true);
-    },
+    toggleApprovalHistory() { ui.showApprovalHistory = !ui.showApprovalHistory; renderScreen(); },
+    toggleCmd(id) { toggleIn(ui.expandedCmds, id); },
+    toggleOut(id) { toggleIn(ui.expandedOutputs, id); },
     confirmApprove(ids) {
-      const list = (ui.state?.pending || []).filter((p) => ids.includes(p.id) && p.status === "pending");
-      if (!list.length) return;
-      const lines = list.map((p) => `${p.host}: ${p.action}${p.will_snapshot ? " (safety snapshot first)" : ""}`);
+      const list = openRequests().filter((p) => ids.includes(p.id));
+      if (!list.length) { toast("That request is no longer waiting.", "bad"); return; }
       const hasReboot = list.some((p) => p.action === "reboot");
-      const warnLines = list.filter((p) => p.warn).map((p) => p.warn);
-      let msg = `Run ${list.length} request(s) now?\n\n${lines.join("\n")}`;
-      if (hasReboot) msg += "\n\nReboots interrupt everything running on those machines.";
-      if (warnLines.length) msg += `\n${warnLines.join("\n")}`;
-      openConfirm("Approve & run?", msg, "Approve & run", hasReboot, async () => {
-        try {
-          await api("POST", "/api/approvals/approve", { ids });
-          toast(`Running ${list.length} approved request(s)...`);
-        } catch (e) { toast(e.message); }
-      });
+      const lines = list.map((p) => `• ${p.action === "reboot" ? "Reboot" : "Patch"} ${p.host}${p.will_snapshot ? " (safety snapshot first)" : ""}`);
+      const warnings = list.filter((p) => p.warn).map((p) => `${p.host}: ${p.warn}`);
+      if (hasReboot && !warnings.length) warnings.push("Rebooting interrupts everything running on that machine.");
+      openConfirm(
+        list.length === 1 ? "Run this now?" : `Run these ${list.length} requests now?`,
+        lines.join("\n") + (warnings.length ? `\n\n${warnings.join("\n")}` : ""),
+        "Approve and run",
+        hasReboot,
+        async () => {
+          const run = list.map((p) => p.id);
+          run.forEach((id) => ui.approvedHere.add(id));
+          await api("POST", "/api/approvals/approve", { ids: run });
+          toast(run.length === 1 ? `Started on ${list[0].host}` : `Started ${run.length} requests`);
+        }
+      );
     },
-    async rejectIds(ids) {
-      try {
+    rejectIds(ids) {
+      return attempt(async () => {
         await api("POST", "/api/approvals/reject", { ids });
         toast("Request rejected");
-      } catch (e) { toast(e.message); }
+      });
     },
-    async clearFinishedApprovals() {
-      try {
+    clearFinishedApprovals() {
+      return attempt(async () => {
         await api("POST", "/api/approvals/clear-finished");
-        toast("Cleared finished approvals");
-      } catch (e) { toast(e.message); }
+        toast("Finished requests cleared");
+      });
     },
 
     // AI Access
-    async changePolicy(key, policy) {
+    changePolicy(key, policy) {
+      const agent = (ui.state?.agents || []).find((a) => a.id === key);
+      if (!agent || agent.policy === policy) return undefined;
       const run = async () => {
-        try {
-          await api("PUT", `/api/agents/${encodeURIComponent(key)}/policy`, { policy });
-          toast(`Permission updated to ${policy === "auto" ? "Full" : policy === "approve" ? "Ask me" : "Read-only"}`);
-        } catch (e) { toast(e.message); }
+        await api("PUT", `/api/agents/${encodeURIComponent(key)}/policy`, { policy });
+        toast(`${agent.name} is now set to ${{ auto: "Full", approve: "Ask me", readonly: "Read-only" }[policy]}`);
       };
-      if (policy === "auto") {
-        openConfirm("Grant Full permission?", "Full permission lets this AI app patch and reboot your machines without asking you first. Continue?", "Grant Full", true, run);
-      } else {
-        await run();
-      }
+      if (policy !== "auto") return attempt(run);
+      openConfirm(`Give ${agent.name} full permission?`, FULL_WARNING, "Give full permission", true, run);
+      return undefined;
     },
     revokeAgent(key, name) {
-      openConfirm("Revoke AI app token?", `Revoke access for '${name}' immediately?`, "Revoke", true, async () => {
-        try {
-          await api("DELETE", `/api/agents/${encodeURIComponent(key)}`);
-          toast(`Revoked ${name}`);
-        } catch (e) { toast(e.message); }
+      openConfirm(`Revoke ${name}?`, "Its token stops working immediately. To use the app again, connect it again.", "Revoke", true, async () => {
+        await api("DELETE", `/api/agents/${encodeURIComponent(key)}`);
+        toast(`Revoked ${name}`);
       });
     },
-    async testMcp() {
-      try {
-        const r = await api("POST", "/api/mcp/self-test");
-        toast(r.result.ok ? `MCP server OK (${r.result.detail})` : `MCP test failed: ${r.result.detail}`);
-      } catch (e) { toast(e.message); }
+    testMcp(btn) {
+      return attempt(async () => {
+        const { result: r } = await withBusy(btn, "Testing…", () => api("POST", "/api/mcp/self-test"));
+        if (r.ok) toast("The MCP server answers correctly");
+        else toast(`The MCP server test failed: ${r.detail}`, "bad");
+      });
     },
 
     // Snapshots
-    async findSnapshots() {
-      try {
-        await api("POST", "/api/snapshots/find");
-        toast("Querying Proxmox snapshots...");
-      } catch (e) { toast(e.message); }
-    },
-    setSnapDays(v) { ui.snapDays = Math.max(0, Number(v || 0)); },
+    findSnapshots() { return attempt(() => api("POST", "/api/snapshots/find")); },
+    setSnapDays(v) { ui.snapDays = Math.min(365, Math.max(0, Math.floor(Number(v) || 0))); },
     toggleSnapSel(key, on) {
       if (on) ui.selectedSnaps.add(key); else ui.selectedSnaps.delete(key);
+      renderScreen();
+    },
+    selectAllSnaps(on) {
+      ui.selectedSnaps = new Set(on ? (ui.state?.snapshots || []).filter((r) => r.ours).map((r) => `${r.guest}/${r.snap}`) : []);
       renderScreen(true);
     },
     selectOldSnaps() {
-      const cutoff = Date.now() / 1000 - ui.snapDays * 86400;
+      const cutoff = nowSec() - ui.snapDays * 86400;
       ui.selectedSnaps = new Set(
-        (ui.state?.snapshots || [])
-          .filter((r) => r.ours && r.t && r.t <= cutoff)
-          .map((r) => `${r.guest}/${r.snap}`)
+        (ui.state?.snapshots || []).filter((r) => r.ours && r.t && r.t <= cutoff).map((r) => `${r.guest}/${r.snap}`)
       );
-      toast(`Selected ${ui.selectedSnaps.size} PatchPilot snapshot(s) older than ${ui.snapDays} day(s)`);
-      renderScreen(true);
+      renderScreen();
+      toast(ui.selectedSnaps.size
+        ? `Selected ${plural(ui.selectedSnaps.size, "snapshot")} older than ${plural(ui.snapDays, "day")}`
+        : `No PatchPilot snapshot is older than ${plural(ui.snapDays, "day")}`);
     },
     confirmDeleteSnaps() {
       const items = [...ui.selectedSnaps].map((k) => {
@@ -1857,108 +2365,155 @@
       if (!items.length) return;
       const preview = items.slice(0, 12).map(([g, s]) => `${g}: ${s}`).join("\n") + (items.length > 12 ? `\n... and ${items.length - 12} more` : "");
       openConfirm(
-        `Delete ${items.length} safety snapshot(s)?`,
-        `${preview}\n\nThis cannot be undone. Snapshots you created yourself are never touched.`,
-        "Delete snapshots",
+        `Delete ${plural(items.length, "safety snapshot")}?`,
+        `${preview}\n\nThis cannot be undone. Snapshots you made yourself are never touched.`,
+        `Delete ${plural(items.length, "snapshot")}`,
         true,
         async () => {
-          try {
-            await api("POST", "/api/snapshots/delete", { items });
-            ui.selectedSnaps.clear();
-            toast(`Deleting ${items.length} snapshot(s)...`);
-          } catch (e) { toast(e.message); }
+          await api("POST", "/api/snapshots/delete", { items });
+          ui.selectedSnaps.clear();
+          renderScreen();
+          toast(`Deleting ${plural(items.length, "snapshot")}…`);
         }
       );
     },
 
-    // Settings, Memory, Alerts
-    setSettingsTab(t) { ui.settingsTab = t; renderScreen(true); },
-    async toggleTheme() {
-      const next = ui.state?.theme === "dark" ? "light" : "dark";
-      await api("POST", "/api/settings", { theme: next });
+    // Settings, Notes, Alerts
+    setSettingsTab(t) { ui.settingsTab = t; renderScreen(); },
+    showAllAudit() { ui.showAllAudit = true; renderScreen(); },
+    setTheme(theme) { return attempt(() => api("POST", "/api/settings", { theme })); },
+    toggleTheme() { return this.setTheme(ui.state?.theme === "dark" ? "light" : "dark"); },
+    setAutolock(mins) {
+      const run = async () => {
+        await api("POST", "/api/settings", { autolock: mins });
+        toast(mins === 0 ? "PatchPilot no longer locks by itself" : `Locks after ${mins} minutes without activity`);
+      };
+      if (mins !== 0) return attempt(run);
+      openConfirm("Never lock automatically?", "The vault stays open until you lock it or close PatchPilot. Anyone at this PC could use it, and AI apps keep their access.", "Never lock", true, run);
+      return undefined;
     },
-    async setAutolock(mins) {
-      await api("POST", "/api/settings", { autolock: mins });
-      toast(mins === 0 ? "Auto-lock disabled" : `Auto-lock set to ${mins} minutes`);
+    lockVault() {
+      const run = async () => {
+        ui.lockedByUser = true;
+        await api("POST", "/api/vault/lock");
+      };
+      const active = (ui.state?.hosts || []).filter((h) => ["Patching", "Rebooting"].includes(hostJob(h))).map((h) => h.name);
+      if (!active.length) return attempt(run);
+      openConfirm("Lock while a patch is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of the work. That can leave updates half installed.`, "Lock anyway", true, run);
+      return undefined;
     },
-    async lockVault() {
-      await api("POST", "/api/vault/lock");
-      toast("Vault locked");
+    openLogFile() {
+      return attempt(async () => {
+        const r = await api("POST", "/api/system/open-log");
+        if (r.opened === false) toast("There is no log file yet.", "bad");
+      });
     },
-    async openLogFile() {
-      await api("POST", "/api/system/open-log");
-    },
-    async ackAlert(idx) {
-      await api("POST", "/api/alerts/ack", idx === null ? {} : { idx });
-    },
-    async addMemory() {
-      const inp = document.getElementById("newMemoryInput");
+    ackAlert(idx) { return attempt(() => api("POST", "/api/alerts/ack", idx === null ? {} : { idx })); },
+    addMemory() {
+      const inp = $("newMemoryInput");
       const text = inp?.value.trim() || "";
-      if (!text) return;
-      try {
+      if (!text) { inp?.focus(); return undefined; }
+      return attempt(async () => {
         await api("POST", "/api/memory", { text });
         inp.value = "";
-        toast("Memory note saved");
-      } catch (e) { toast(e.message); }
+        inp.focus();
+        toast("Note added");
+      });
     },
-    async deleteMemory(idx) {
-      try {
+    deleteMemory(idx) {
+      const text = (ui.state?.memory || [])[idx]?.text;
+      return attempt(async () => {
         await api("DELETE", `/api/memory/${idx}`);
-        toast("Memory note removed");
-      } catch (e) { toast(e.message); }
+        toast("Note removed", "ok", text ? { label: "Undo", run: () => attempt(() => api("POST", "/api/memory", { text })) } : null);
+      });
     },
   };
 
   // ---------- Wire Static Shell Events ----------
   document.querySelectorAll("[data-nav]").forEach((btn) => {
-    btn.addEventListener("click", () => go(btn.dataset.nav));
+    btn.addEventListener("click", () => go(btn.dataset.nav, null, true));
   });
-  document.getElementById("mcpPillBtn").addEventListener("click", () => go("ai"));
-  document.getElementById("btnQuickLock").addEventListener("click", () => window.PP.lockVault());
-  document.getElementById("btnThemeToggle").addEventListener("click", () => window.PP.toggleTheme());
-  document.getElementById("btnLogToggle").addEventListener("click", toggleLogDrawer);
-  document.getElementById("btnLogClose").addEventListener("click", toggleLogDrawer);
-  document.getElementById("btnLogSmaller").addEventListener("click", () => { ui.logFontSize = Math.max(10, ui.logFontSize - 1); renderLogs(); });
-  document.getElementById("btnLogLarger").addEventListener("click", () => { ui.logFontSize = Math.min(18, ui.logFontSize + 1); renderLogs(); });
-  document.getElementById("btnLogCopy").addEventListener("click", () => {
-    copyText(ui.logs.map((l) => `${l.ts} ${l.host} ${l.text}`).join("\n"), "Copied live log");
+  $("skipLink").addEventListener("click", (e) => { e.preventDefault(); $("main").focus(); });
+  $("mcpPillBtn").addEventListener("click", () => go("ai", null, true));
+  $("btnQuickLock").addEventListener("click", () => window.PP.lockVault());
+  $("btnThemeToggle").addEventListener("click", () => window.PP.toggleTheme());
+  $("btnLogToggle").addEventListener("click", toggleLogDrawer);
+  $("btnLogClose").addEventListener("click", () => { toggleLogDrawer(); $("btnLogToggle").focus(); });
+  $("btnLogSmaller").addEventListener("click", () => { ui.logFontSize = Math.max(10, ui.logFontSize - 1); $("logBody").style.fontSize = `${ui.logFontSize}px`; });
+  $("btnLogLarger").addEventListener("click", () => { ui.logFontSize = Math.min(18, ui.logFontSize + 1); $("logBody").style.fontSize = `${ui.logFontSize}px`; });
+  $("btnLogCopy").addEventListener("click", () => {
+    const lines = ui.logs.filter(logVisible);
+    copyText(lines.map((l) => `${l.ts} ${l.host} ${l.text}`).join("\n"), `Copied ${plural(lines.length, "log line")}`);
   });
-  document.getElementById("btnLogClear").addEventListener("click", async () => {
+  $("btnLogClear").addEventListener("click", () => attempt(async () => {
     await api("POST", "/api/logs/clear");
     ui.logs = [];
     renderLogs();
-  });
+  }));
   document.querySelectorAll(".log-filter").forEach((btn) => {
     btn.addEventListener("click", () => {
       ui.logFilter = btn.dataset.lf;
-      document.querySelectorAll(".log-filter").forEach((b) => b.classList.toggle("active", b.dataset.lf === ui.logFilter));
+      document.querySelectorAll(".log-filter").forEach((b) => {
+        b.classList.toggle("active", b.dataset.lf === ui.logFilter);
+        b.setAttribute("aria-pressed", String(b.dataset.lf === ui.logFilter));
+      });
       renderLogs();
     });
   });
 
-  document.getElementById("btnModalClose").addEventListener("click", closeModal);
-  document.getElementById("modalBackdrop").addEventListener("click", (e) => {
-    if (e.target.id === "modalBackdrop") closeModal();
+  $("btnModalClose").addEventListener("click", requestCloseModal);
+  $("modalGuardKeep").addEventListener("click", () => { $("modalGuard").classList.add("hidden"); $("modalBody").querySelector("input, button")?.focus(); });
+  $("modalGuardClose").addEventListener("click", closeModal);
+  // Only a press that starts and ends on the backdrop closes it: dragging a text selection out of a field must not.
+  let pressedBackdrop = false;
+  $("modalBackdrop").addEventListener("pointerdown", (e) => { pressedBackdrop = e.target.id === "modalBackdrop"; });
+  $("modalBackdrop").addEventListener("click", (e) => {
+    if (e.target.id === "modalBackdrop" && pressedBackdrop) requestCloseModal();
   });
-  document.addEventListener("click", () => {
-    if (ui.moreMenuOpen) { ui.moreMenuOpen = false; renderScreen(true); }
-  });
+  document.addEventListener("click", () => closeMoreMenu());
 
   // Keyboard shortcuts & idle tracking
+  const modalOpen = () => !$("modalBackdrop").classList.contains("hidden");
+
+  function menuKeys(e) {
+    const items = [...($("moreMenu")?.querySelectorAll("button") || [])];
+    const i = items.indexOf(document.activeElement);
+    const to = { ArrowDown: (i + 1) % items.length, ArrowUp: (i - 1 + items.length) % items.length, Home: 0, End: items.length - 1 }[e.key];
+    if (to !== undefined) { e.preventDefault(); items[to]?.focus(); }
+    else if (e.key === "Tab") closeMoreMenu(true);
+  }
+
   document.addEventListener("pointerdown", pingActivity, { passive: true });
+  document.addEventListener("wheel", pingActivity, { passive: true });
+  document.addEventListener("mouseup", (e) => {
+    if (e.button === 3 && ui.state && !ui.state.locked && !modalOpen()) { e.preventDefault(); back(); }
+  });
   document.addEventListener("keydown", (e) => {
     pingActivity();
-    if (e.key === "Escape") { closeModal(); return; }
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "l" && ui.state && !ui.state.locked) {
+    if (e.key === "Escape") {
+      if (modalOpen()) requestCloseModal();
+      else closeMoreMenu(true);
+      return;
+    }
+    if (ui.moreMenuOpen) menuKeys(e);
+    if (!ui.state || ui.state.locked || !ui.state.onboarded) return;
+    const ctrl = e.ctrlKey || e.metaKey;
+    if (ctrl && e.key.toLowerCase() === "l") {
       e.preventDefault();
       window.PP.lockVault();
-    } else if ((e.ctrlKey || e.metaKey) && e.key === "`" && ui.state && !ui.state.locked) {
+      return;
+    }
+    if (modalOpen()) return;
+    if (ctrl && e.key === "`") {
       e.preventDefault();
       toggleLogDrawer();
-    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && ui.state && !ui.state.locked) {
+    } else if (ctrl && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      go("machines");
-      setTimeout(() => document.getElementById("machineSearchInput")?.focus(), 40);
+      if (ui.view !== "machines") go("machines", null, true);
+      $("machineSearchInput")?.focus();
+    } else if (e.altKey && e.key === "ArrowLeft") {
+      e.preventDefault();
+      back();
     }
   });
 

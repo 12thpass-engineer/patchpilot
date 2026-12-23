@@ -1,4 +1,4 @@
-# PatchPilot (v0.7)
+# PatchPilot (v0.8)
 
 Windows-first patching & vulnerability control center: AI agents (Antigravity, Claude Code, Codex) talk to a local MCP server while SSH keys and passwords stay inside an encrypted vault and never reach the AI.
 

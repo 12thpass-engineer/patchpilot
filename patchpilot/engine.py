@@ -233,9 +233,31 @@ def refuse(v, tool, action, reason=""):
 
 
 def approve(v, aid, max_age=900):
-    p = v.data["pending"].get(aid)
-    if not p or p["status"] != "pending": raise VaultError("no such pending action")
-    if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
+    with v.lock:                                 # claim it first, so a second click or a second tool can never run it twice
+        p = v.data["pending"].get(aid)
+        if not p or p["status"] != "pending": raise VaultError("no such pending action")
+        if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
+        p["status"] = "running"; v.save()
+    try:
+        return _run_approved(v, aid, p)
+    except Exception as e:
+        p.update(status="failed", tail=f"{type(e).__name__}: {e}"[:500])
+        if not v.locked: v.save()
+        raise
+
+
+def fail_interrupted(v):
+    """After unlocking: anything still marked 'running' was cut off by a lock, crash or exit. Never leave it looking alive."""
+    n = 0
+    for p in v.data["pending"].values():
+        if p["status"] == "running":
+            n += 1
+            p.update(status="failed", tail="Interrupted: PatchPilot was locked or closed while this was running. Scan the machine to see its real state.")
+    if n: v.save()
+    return n
+
+
+def _run_approved(v, aid, p):
     h = v.host(p["host"]); ex = h.get("extra", {})
     v.emit(p["host"], f"{p.get('action', 'patch')} approved ({aid}) - starting", "warn")
     if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True) and p.get("action") != "reboot":  # snapshot the guest from its Proxmox host first; abort if it fails

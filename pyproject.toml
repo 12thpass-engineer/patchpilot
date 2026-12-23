@@ -1,6 +1,6 @@
 [project]
 name = "patchpilot"
-version = "0.7.0"
+version = "0.8.0"
 requires-python = ">=3.10"
 dependencies = ["mcp>=1.2,<2", "cryptography", "paramiko", "pywebview>=5.0"]
 [project.scripts]

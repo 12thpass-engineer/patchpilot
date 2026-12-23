@@ -8,50 +8,52 @@
   <link rel="stylesheet" href="/assets/style.css" />
 </head>
 <body>
+  <a id="skipLink" class="skip-link" href="#main">Skip to content</a>
+
   <!-- Auth / Lock / First-Time Onboarding Layer -->
-  <div id="authLayer" class="auth-layer hidden"></div>
+  <main id="authLayer" class="auth-layer hidden"></main>
 
   <!-- Main Minimalist Application Shell -->
   <div id="appShell" class="app-shell hidden">
-    <aside class="sidebar" aria-label="Primary navigation">
+    <aside class="sidebar" aria-label="Sidebar">
       <div class="sidebar-top">
         <div class="brand-block">
           <div class="brand-row">
             <span class="brand-name">PatchPilot</span>
             <button id="btnQuickLock" class="icon-btn" title="Lock vault (Ctrl+L)" aria-label="Lock vault">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </button>
           </div>
-          <button id="mcpPillBtn" class="mcp-status-link" title="View AI Access & MCP status">
-            <span id="mcpDot" class="dot dot-warn"></span>
+          <button id="mcpPillBtn" class="mcp-status-link" title="Open AI Access">
+            <span id="mcpDot" class="dot dot-warn" aria-hidden="true"></span>
             <span id="mcpText">MCP starting...</span>
           </button>
         </div>
 
-        <nav class="nav-group">
+        <nav class="nav-group" aria-label="Main">
           <button class="nav-item active" data-nav="home">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
               Home
             </span>
           </button>
           <button class="nav-item" data-nav="machines">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/></svg>
               Machines
             </span>
             <span id="badgeMachines" class="nav-count">0</span>
           </button>
           <button class="nav-item" data-nav="approvals">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
               Approvals
             </span>
             <span id="badgeApprovals" class="nav-badge warn hidden">0</span>
           </button>
           <button class="nav-item" data-nav="ai">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
               AI Access
             </span>
           </button>
@@ -59,16 +61,16 @@
 
         <div class="nav-divider"></div>
 
-        <nav class="nav-group">
+        <nav class="nav-group" aria-label="Maintenance">
           <button class="nav-item" data-nav="snapshots">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
               Snapshots
             </span>
           </button>
           <button class="nav-item" data-nav="settings">
             <span class="nav-label">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
               Settings
             </span>
           </button>
@@ -76,21 +78,25 @@
       </div>
 
       <div class="sidebar-footer">
-        <div id="busyBanner" class="busy-pill hidden">
-          <span class="dot dot-acc pulse"></span>
-          <span id="busyText" class="truncate">Working...</span>
+        <div id="busyBanner" class="busy-pill hidden" role="status">
+          <span class="spin" aria-hidden="true"></span>
+          <span id="busyText" class="truncate">Working…</span>
         </div>
         <div class="footer-actions">
-          <button id="btnLogToggle" class="ghost-btn" title="Toggle live activity log (Ctrl+`)">
-            <span id="logStatusDot" class="dot dot-ok"></span>
-            <span>Live log</span>
+          <button id="btnLogToggle" class="ghost-btn" title="Show or hide the live log (Ctrl+`)" aria-expanded="false" aria-controls="logDrawer">
+            <span id="logStatusDot" class="dot dot-ok" aria-hidden="true"></span>
+            <span id="logToggleText">Live log</span>
           </button>
-          <button id="btnThemeToggle" class="ghost-btn" title="Switch Ronin Dark / Warm Light">Light</button>
+          <button id="btnThemeToggle" class="ghost-btn" title="Switch theme" aria-label="Switch to light theme">Light</button>
         </div>
       </div>
     </aside>
 
-    <main class="main-canvas">
+    <main id="main" class="main-canvas" tabindex="-1">
+      <div id="connBanner" class="conn-banner hidden" role="alert">
+        <strong>PatchPilot has stopped responding.</strong>
+        <span>What you see here may be out of date. If this message stays, close PatchPilot and open it again.</span>
+      </div>
       <div id="viewRoot" class="view-container"></div>
     </main>
   </div>
@@ -99,40 +105,48 @@
   <section id="logDrawer" class="log-drawer hidden" aria-label="Live activity log">
     <div class="log-header">
       <div class="log-header-left">
-        <span class="dot dot-ok"></span>
-        <span class="log-title">Live Activity Log</span>
-        <div class="log-filters">
-          <button class="log-filter active" data-lf="all">All</button>
-          <button class="log-filter" data-lf="warn">Warnings</button>
+        <span class="log-title">Live log</span>
+        <div class="log-filters" role="group" aria-label="Filter log">
+          <button class="log-filter active" data-lf="all" aria-pressed="true">All</button>
+          <button class="log-filter" data-lf="warn" aria-pressed="false">Warnings</button>
         </div>
       </div>
       <div class="log-header-right">
-        <button id="btnLogSmaller" class="ghost-btn sm" title="Smaller text">A-</button>
-        <button id="btnLogLarger" class="ghost-btn sm" title="Larger text">A+</button>
+        <button id="btnLogSmaller" class="ghost-btn sm" title="Smaller text" aria-label="Smaller log text">A-</button>
+        <button id="btnLogLarger" class="ghost-btn sm" title="Larger text" aria-label="Larger log text">A+</button>
         <button id="btnLogCopy" class="ghost-btn sm">Copy</button>
         <button id="btnLogClear" class="ghost-btn sm">Clear</button>
         <button id="btnLogClose" class="btn sm">Close</button>
       </div>
     </div>
-    <div id="logBody" class="log-body"></div>
+    <div id="logBody" class="log-body" role="log" aria-live="off" tabindex="0" aria-label="Log lines"></div>
   </section>
 
   <!-- Modal Layer -->
-  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
+  <div id="modalBackdrop" class="modal-backdrop hidden">
+    <div id="modalCard" class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalSub">
       <div class="modal-head">
         <div>
-          <h3 id="modalTitle" class="modal-title"></h3>
+          <h2 id="modalTitle" class="modal-title"></h2>
           <p id="modalSub" class="modal-sub"></p>
         </div>
-        <button id="btnModalClose" class="icon-btn" aria-label="Close">✕</button>
+        <button id="btnModalClose" class="icon-btn" aria-label="Close">
+          <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
       </div>
       <div id="modalBody" class="modal-body"></div>
+      <div id="modalGuard" class="modal-guard hidden" role="alert">
+        <span id="modalGuardText"></span>
+        <div class="btn-row">
+          <button id="modalGuardKeep" class="btn sm">Keep open</button>
+          <button id="modalGuardClose" class="btn-danger sm">Close anyway</button>
+        </div>
+      </div>
     </div>
   </div>
 
-  <!-- Toast -->
-  <div id="toast" class="toast hidden" role="status"></div>
+  <!-- Toasts: short confirmations fade out, errors stay until dismissed -->
+  <div id="toasts" class="toasts" role="region" aria-label="Notifications" aria-live="polite"></div>
 
   <script src="/assets/app.js"></script>
 </body>

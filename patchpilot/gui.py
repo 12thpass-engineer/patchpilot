@@ -107,6 +107,28 @@ def _http_req(url, method="GET", headers=None, body=None, timeout=10):
         return e.code, e.headers.get("Content-Type", ""), e.read().decode("utf-8", errors="replace")
 
 
+# Opens every page and dialog; returns "ok" or the names of those that failed to draw.
+PAGE_CHECK = """(function () {
+  var bad = [];
+  function check(name, open, sel) {
+    try { open(); if (!document.querySelector(sel)) bad.push(name); } catch (e) { bad.push(name + " (" + e.message + ")"); }
+  }
+  ["home", "machines", "approvals", "ai", "snapshots", "settings"].forEach(function (v) {
+    check(v, function () { PP.go(v); }, "#viewRoot h1");
+  });
+  ["memory", "audit", "vault"].forEach(function (t) {
+    check("settings/" + t, function () { PP.go("settings"); PP.setSettingsTab(t); }, "#viewRoot [data-key=" + t + "]");
+  });
+  check("machine", function () { PP.go("machine-detail", "demo"); }, "#viewRoot #moreMenuBtn");
+  check("machine/safety", function () { PP.setDetailTab("safety"); }, "#hostNotesInput");
+  check("add machine", function () { PP.openAddMachineStep2("debian"); }, "#addHostForm");
+  check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
+  check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");
+  PP.closeModal();
+  return bad.length ? bad.join(", ") : "ok";
+})()"""
+
+
 def smoke():
     """CI end-to-end check on the real local UI server, real MCP server, and real pywebview WebView2 window."""
     out = os.environ.get("PATCHPILOT_SMOKE_OUT", "smoke.txt")
@@ -180,8 +202,9 @@ def smoke():
                             "Boolean(document.title === 'PatchPilot' && window.PP && document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))"
                         )
                         if ready:
-                            wv_res["ok"] = True
-                            wv_res["detail"] = "rendered"
+                            blank = w.evaluate_js(PAGE_CHECK)
+                            wv_res["ok"] = blank == "ok"
+                            wv_res["detail"] = f"page check: {blank}"
                             break
                     except Exception as ex:
                         wv_res["detail"] = repr(ex)

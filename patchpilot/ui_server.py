@@ -9,7 +9,7 @@ Security guarantees:
 import asyncio, concurrent.futures, json, logging, mimetypes, os, secrets, socket, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import engine, mcp_server, ssh, theme
+from . import __version__, engine, mcp_server, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
@@ -95,6 +95,8 @@ class AppController:
         self.snap_status = ""
         self.busy = {}
         self._busy_id = 0
+        self.scanning = set()                    # machine names being scanned right now
+        self.scan_errors = {}                    # machine name -> {"t", "msg"} of a failed scan, until the next good one
         self.last_active = time.time()
         self._stop = threading.Event()
         self._auto_started = False
@@ -206,6 +208,7 @@ class AppController:
 
     def unlock_vault(self, pw: str):
         self.v.unlock(pw)
+        engine.fail_interrupted(self.v)
         self.touch()
         self.start_mcp()
         self.add_log("*", "info", "vault unlocked")
@@ -217,6 +220,7 @@ class AppController:
             with self._lock:
                 self.snaprows = []
                 self.snap_status = ""
+                self.scan_errors = {}
             log.info("vault locked")
             self.add_log("*", "warn", "vault locked; MCP requests now return HTTP 503")
 
@@ -263,8 +267,11 @@ class AppController:
             busy_list = list(self.busy.values())
             snaps = list(self.snaprows)
             snap_status = self.snap_status
+            scanning = set(self.scanning)
+            scan_errors = dict(self.scan_errors)
 
         base = {
+            "version": __version__,
             "locked": self.v.locked,
             "vault_exists": os.path.exists(self.vault_path),
             "onboarded": bool(self.settings.get("onboarded", False)),
@@ -287,6 +294,9 @@ class AppController:
             for n in self._ordered_host_names():
                 h = self.v.data["hosts"][n]
                 ex = h.get("extra", {})
+                err = scan_errors.get(n)
+                if err and (h.get("last_scan") or {}).get("t", 0) >= err["t"]:
+                    err = None                   # a later scan (for example one started by an AI tool) worked
                 hosts_out.append({
                     "name": n,
                     "address": h["address"],
@@ -303,6 +313,8 @@ class AppController:
                     "snapshot": bool(ex.get("snapshot", True)) if ex.get("parent") else False,
                     "tls_insecure": bool(ex.get("tls_insecure", False)),
                     "last_scan": h.get("last_scan"),
+                    "job": "Scanning" if n in scanning else "",
+                    "scan_error": err,
                 })
 
             pending_out = []
@@ -438,6 +450,9 @@ class AppController:
                     del self.v.data["hosts"][n]
                     removed.append(n)
         if removed:
+            with self._lock:
+                for n in removed:
+                    self.scan_errors.pop(n, None)
             self.v.log(f"removed host(s): {', '.join(removed)}")
         return removed
 
@@ -446,11 +461,15 @@ class AppController:
         valid = [n for n in names if n in self.v.data["hosts"]]
         if not valid:
             return
+        with self._lock:
+            self.scanning.update(valid)
 
         def task():
             def one(n):
                 try:
                     engine.scan_host(self.v, n)
+                    with self._lock:
+                        self.scan_errors.pop(n, None)
                     if adopt_key:
                         try:
                             engine.adopt_key(self.v, n)
@@ -459,7 +478,12 @@ class AppController:
                             self.v.emit(n, f"kept password (SSH key adopt skipped: {e})", "warn")
                 except Exception as e:
                     log.warning("scan %s failed: %s", n, e)
+                    with self._lock:
+                        self.scan_errors[n] = {"t": int(time.time()), "msg": f"{type(e).__name__}: {e}"[:300]}
                     self.v.emit(n, f"scan failed: {e}", "bad")
+                finally:
+                    with self._lock:
+                        self.scanning.discard(n)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 list(ex.map(one, valid))
@@ -536,6 +560,11 @@ class AppController:
         self.v.save()
         return {"queued": queued, "errors": errors}
 
+    def _rescan_patched(self, p):
+        """A finished patch makes the last scan out of date, so refresh it instead of still listing the old updates."""
+        if p and p.get("status") == "done" and p.get("action", "patch") == "patch" and not self.v.locked:
+            self.scan_hosts([p["host"]])
+
     def patch_now(self, names: list):
         self.require_unlocked()
         valid = [n for n in names if n in self.v.data["hosts"]]
@@ -546,7 +575,7 @@ class AppController:
             for n in valid:
                 try:
                     aid = engine.request_patch(self.v, n, "you")
-                    engine.approve(self.v, aid)
+                    self._rescan_patched(engine.approve(self.v, aid))
                 except Exception as e:
                     self.v.emit(n, f"patch failed: {e}", "bad")
 
@@ -561,7 +590,7 @@ class AppController:
         def task():
             for k in valid:
                 try:
-                    engine.approve(self.v, k)
+                    self._rescan_patched(engine.approve(self.v, k))
                 except Exception as e:
                     host = self.v.data["pending"].get(k, {}).get("host", k)
                     self.v.emit(host, f"approval {k} failed: {e}", "bad")
@@ -573,7 +602,8 @@ class AppController:
         removed = 0
         with self.v.lock:
             for k in ids:
-                if self.v.data["pending"].pop(k, None) is not None:
+                if self.v.data["pending"].get(k, {}).get("status") == "pending":   # a running patch cannot be rejected
+                    del self.v.data["pending"][k]
                     removed += 1
         if removed:
             self.v.log(f"{removed} pending action(s) rejected")
@@ -585,7 +615,7 @@ class AppController:
         with self.v.lock:
             done_keys = [
                 k for k, p in self.v.data["pending"].items()
-                if p["status"] != "pending" or (now - p["t"] > APPROVAL_TTL)
+                if p["status"] not in ("pending", "running") or (p["status"] == "pending" and now - p["t"] > APPROVAL_TTL)
             ]
             for k in done_keys:
                 del self.v.data["pending"][k]
@@ -632,8 +662,18 @@ class AppController:
         self.require_unlocked()
         tool = (data.get("tool") or "Antigravity").strip()
         name = tool.lower().replace(" / generic", "").replace(" ", "-")
-        raw_hosts = (data.get("hosts") or "*").strip()
-        hosts = "*" if raw_hosts in ("", "*") else [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        raw_hosts = data.get("hosts", "*")
+        if isinstance(raw_hosts, list):
+            hosts = [str(h) for h in raw_hosts]
+        else:
+            raw_hosts = (raw_hosts or "*").strip()
+            hosts = "*" if raw_hosts == "*" else [h.strip() for h in raw_hosts.split(",") if h.strip()]
+        if hosts != "*":
+            unknown = [h for h in hosts if h not in self.v.data["hosts"]]
+            if unknown:
+                raise VaultError(f"No machine named {', '.join(unknown)}")
+            if not hosts:                        # an empty choice must never turn into "all machines"
+                raise VaultError("Choose at least one machine")
         days = max(1, min(365, int(data.get("days") or 90)))
         policy = data.get("policy") or "approve"
         tok = self.v.create_agent(name, hosts, days, policy)
@@ -961,9 +1001,10 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 await send_json(send, 200, {"ok": True})
                 return
             if method == "POST" and path == "/api/system/open-log":
-                if hasattr(os, "startfile") and os.path.exists(ctrl.log_path):
+                opened = hasattr(os, "startfile") and os.path.exists(ctrl.log_path)
+                if opened:
                     os.startfile(ctrl.log_path)
-                await send_json(send, 200, {"ok": True})
+                await send_json(send, 200, {"ok": True, "opened": opened})
                 return
 
             await send_json(send, 404, {"ok": False, "error": f"Unknown endpoint: {method} {path}"})

@@ -38,10 +38,8 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         pol = policy()
         if pol == "auto":
             def run():
-                try: engine.approve(v, qid)
-                except Exception as e:
-                    log.warning("auto-run %s failed: %s", qid, e)
-                    with v.lock: v.data["pending"].get(qid, {}).update(status="failed", tail=str(e)[:300])
+                try: engine.approve(v, qid)          # approve() records the failure on the request itself
+                except Exception as e: log.warning("auto-run %s failed: %s", qid, e)
             threading.Thread(target=run, daemon=True).start()
             v.log(f"{kind} {name} {qid}: started automatically (token '{(current.get() or {}).get('name')}' has full permission)")
             return f"{kind} {qid} on {name} started now (this token may act without approval). Check action_status('{qid}')."
@@ -112,7 +110,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
 
     @mcp.tool()
     def action_status(id: str) -> dict:
-        """Status of a queued or running patch/reboot (pending, done, failed) with the tail of its output."""
+        """Status of a queued or running patch/reboot (pending, running, done, failed, expired) with the tail of its output."""
         p = v.data["pending"].get(id)
         if not p or (current.get()["hosts"] != "*" and p["host"] not in current.get()["hosts"]):
             raise VaultError("unknown id")
