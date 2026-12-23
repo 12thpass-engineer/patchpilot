@@ -199,30 +199,86 @@ class Vault:
         self.emit(host, f"ALERT [{level}] {msg}", "bad" if level == "high" else "warn")
 
     # ---- per-agent API tokens (only a hash is stored; shown once at creation)
-    POLICIES = ("readonly", "approve", "auto")   # auto = may patch and reboot without asking the owner
+    # Each action is "off", "ask" (waits for the owner) or "auto" (runs at once). A policy is a named preset of these.
+    LEVELS = ("off", "ask", "auto")
+    PRESETS = {"readonly": {"patch": "off", "reboot": "off", "command": "off"},
+               "approve": {"patch": "ask", "reboot": "ask", "command": "off"},
+               "auto": {"patch": "auto", "reboot": "auto", "command": "off"}}
+    POLICIES = tuple(PRESETS)
+    # admin = commands may use root/sudo; approve = may decide waiting requests; network = works from other devices
+    FLAGS = ("admin", "approve", "network")
 
-    def create_agent(self, name, hosts="*", days=30, policy="approve"):
-        if policy not in self.POLICIES:
+    @classmethod
+    def perms_of(cls, a):
+        """Full permission set of an app. Tokens from before v0.9 only have a policy: they never gain the newer powers by themselves."""
+        p = dict(cls.PRESETS["readonly"], **{f: False for f in cls.FLAGS})
+        p.update(cls.PRESETS.get(a.get("policy", "approve"), {}))
+        p.update(a.get("perms") or {})
+        return p
+
+    @classmethod
+    def clean_perms(cls, given, base=None):
+        """Validate a (partial) permission set on top of `base`. Anything unknown is an error, never a guess."""
+        p = dict(base or cls.perms_of({"policy": "readonly"}))
+        for k, x in (given or {}).items():
+            if (k in cls.PRESETS["auto"] and x in cls.LEVELS) or (k in cls.FLAGS and isinstance(x, bool)):
+                p[k] = x
+            else:
+                raise VaultError(f"invalid permission: {k}={x!r}")
+        if p["command"] == "off":
+            p["admin"] = False
+        return p
+
+    @classmethod
+    def policy_name(cls, p):
+        if not (p["admin"] or p["approve"]):
+            for name, preset in cls.PRESETS.items():
+                if all(p[k] == x for k, x in preset.items()): return name
+        return "custom"
+
+    @staticmethod
+    def perms_text(p):
+        return ", ".join([f"{k} {p[k]}" for k in ("patch", "reboot", "command")] + [f for f in Vault.FLAGS if p[f]])
+
+    def create_agent(self, name, hosts="*", days=30, policy="approve", perms=None):
+        if perms is None and policy not in self.POLICIES:
             raise VaultError("policy must be readonly, approve or auto")
+        p = self.perms_of({"policy": policy}) if perms is None else self.clean_perms(perms)
         tok = "pp_" + secrets.token_urlsafe(32)
         with self.lock:
-            self.data["agents"][hashlib.sha256(tok.encode()).hexdigest()] = {
-                "name": name, "hosts": hosts, "expires": int(time.time() + days * 86400), "policy": policy}
-        self.log(f"agent token created: {name} ({policy})")
+            self.data["agents"][self.token_key(tok)] = {
+                "name": name, "hosts": hosts, "expires": int(time.time() + days * 86400), "policy": self.policy_name(p), "perms": p}
+        self.log(f"agent token created: {name} ({self.perms_text(p)})")
         return tok
 
     def set_policy(self, key, policy):
         """key = the stored token hash (as listed in the app)."""
         if policy not in self.POLICIES:
             raise VaultError("policy must be readonly, approve or auto")
+        self.set_perms(key, dict(self.PRESETS[policy], admin=False, approve=False))
+
+    def set_perms(self, key, given):
         with self.lock:
-            a = self.data["agents"][key]; a["policy"] = policy
-        self.log(f"agent {a['name']} permission set to {policy}")
+            a = self.data["agents"].get(key)
+            if a is None: raise VaultError("Unknown AI app token")
+            p = self.clean_perms(given, self.perms_of(a))
+            a["perms"], a["policy"] = p, self.policy_name(p)
+        self.log(f"agent {a['name']} permissions set: {self.perms_text(p)}")
+        return p
+
+    @staticmethod
+    def token_key(tok):
+        return hashlib.sha256(tok.encode()).hexdigest()
+
+    def agent_by_key(self, key):
+        """The app as it is now, or None if it was revoked, has expired or the vault is locked."""
+        with self.lock:
+            a = self.data["agents"].get(key) if self.data and key else None
+            if a: a.setdefault("policy", "approve")
+            return a if a and a["expires"] > time.time() else None
 
     def agent_for(self, tok):
-        a = self.data["agents"].get(hashlib.sha256(tok.encode()).hexdigest())
-        if a: a.setdefault("policy", "approve")
-        return a if a and a["expires"] > time.time() else None
+        return self.agent_by_key(self.token_key(tok))
 
     def revoke_agent(self, name):
         with self.lock:

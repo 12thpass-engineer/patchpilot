@@ -46,7 +46,7 @@ def _launch_browser_fallback(url):
 
 
 def close_warning(names):
-    return (f"A patch or reboot is still running on {', '.join(names)}. Closing PatchPilot now cuts the connection in the "
+    return (f"A patch, reboot or command is still running on {', '.join(names)}. Closing PatchPilot now cuts the connection in the "
             "middle of the work, which can leave updates half installed.\n\nClose anyway?")
 
 
@@ -188,6 +188,7 @@ PAGE_CHECK = """(function () {
   check("add machine", function () { PP.openAddMachineStep2("debian"); }, "#addHostForm");
   check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
   check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");
+  check("permissions", function () { PP.closeModal(); PP.go("ai"); document.querySelector("[aria-label='Permissions of demo-app']").click(); }, "#permBox [data-perm=command]");
   PP.closeModal();
   return bad.length ? bad.join(", ") : "ok";
 })()"""
@@ -247,6 +248,7 @@ def smoke():
         ctrl = ui_server.AppController(vault_path=os.path.join(tmp, "v.pp"), appdir=tmp, smoke=True, enable_timers=False)
         ctrl.create_vault("smoke-test-passphrase")
         ctrl.v.add_host("demo", "10.0.0.1", "debian", "root", password="SMOKE-SECRET-VALUE")
+        ctrl.v.create_agent("demo-app")
         mcp_ready = mcp_server.wait_ready(ctrl.srv, timeout=10)
 
         ui_srv = ui_server.serve_ui_in_thread(ctrl)

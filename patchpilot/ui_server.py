@@ -101,6 +101,8 @@ class AppController:
         self._work_seen = 0                      # last time the auto-lock check saw a patch running
         self._lock_waiting = False
         self.on_quit = None                      # set by the desktop window: closes it without asking again
+        self._net_lock = threading.Lock()        # one network on/off switch at a time
+        self._addresses = (0, [])                # (when looked up, this PC's local network addresses)
         self.last_active = time.time()
         self._stop = threading.Event()
         self._auto_started = False
@@ -167,11 +169,39 @@ class AppController:
     def start_mcp(self):
         self._attach_log_listener()
         if self.srv is None:
-            self.srv = mcp_server.serve_in_thread(self.v)
+            self.srv = mcp_server.serve_in_thread(self.v, lan=bool(self.settings.get("lan", False)))
             threading.Thread(target=lambda: mcp_server.wait_ready(self.srv), daemon=True).start()
         if not self._auto_started and not self.smoke:
             self._auto_started = True
             threading.Thread(target=self._auto_scan_loop, daemon=True).start()
+
+    def set_network(self, on: bool):
+        """Open the MCP server to the local network, or close it to this PC only. Restarts just that server, on the same port."""
+        with self._net_lock:
+            self.settings["lan"] = bool(on)
+            self.save_settings()
+            if self.srv is None or getattr(self.srv, "lan", False) == bool(on) and not self.srv.error:
+                return
+            port = getattr(self.srv, "port", mcp_server.DEFAULT_PORT)
+            mcp_server.stop(self.srv)
+            self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(on))
+            mcp_server.wait_ready(self.srv)
+            self._addresses = (0, [])
+        if self.srv.error:
+            raise VaultError(f"The MCP server did not restart: {self.srv.error}")
+        self.add_log("*", "warn" if on else "info",
+                     "MCP server is open to the local network" if on else "MCP server is reachable from this PC only")
+
+    def lan_urls(self):
+        """Addresses other devices can use, or [] while the server is closed to the network."""
+        srv = self.srv
+        if srv is None or not getattr(srv, "lan", False):
+            return []
+        when, ips = self._addresses
+        if time.time() - when > 30:
+            ips = mcp_server.lan_addresses()
+            self._addresses = (time.time(), ips)
+        return [f"http://{ip}:{srv.port}/mcp" for ip in ips]
 
     def _watchdog_loop(self):
         while not self._stop.wait(15):
@@ -182,14 +212,14 @@ class AppController:
                 log.exception("auto-lock check failed")
 
     def running_requests(self):
-        """Names of the machines on which an approved patch or reboot (from the app or an AI tool) is running right now."""
+        """Names of the machines on which an approved patch, reboot or command (from the app or an AI tool) is running right now."""
         with self.v.lock:
             if self.v.locked:
                 return []
             return sorted({p["host"] for p in self.v.data["pending"].values() if p["status"] == "running"})
 
     def _patch_running(self):
-        """True while an approved patch or reboot, or the rescan right after a patch, is running."""
+        """True while an approved patch, reboot or command, or the rescan right after a patch, is running."""
         with self._lock:
             if self.rescanning:
                 return True
@@ -210,7 +240,7 @@ class AppController:
         if working:
             if not self._lock_waiting:
                 self._lock_waiting = True
-                self.add_log("*", "warn", "auto-lock is waiting for the running patch to finish")
+                self.add_log("*", "warn", "auto-lock is waiting for running work to finish")
             return False
         return now - self._work_seen >= 10       # one more check, so the rescan after a patch has time to start
 
@@ -289,12 +319,14 @@ class AppController:
         return "password"
 
     def get_state(self, since_log_seq=0):
-        mcp_info = {"running": False, "url": "", "error": None}
+        mcp_info = {"running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": []}
         if self.srv is not None:
             mcp_info = {
                 "running": bool(self.srv.running),
                 "url": getattr(self.srv, "url", ""),
                 "error": self.srv.error,
+                "lan": bool(self.settings.get("lan", False)),
+                "lan_urls": self.lan_urls(),
             }
 
         with self._lock:
@@ -349,6 +381,7 @@ class AppController:
                     "snapshot": bool(ex.get("snapshot", True)) if ex.get("parent") else False,
                     "tls_insecure": bool(ex.get("tls_insecure", False)),
                     "last_scan": h.get("last_scan"),
+                    "access": h.get("access"),
                     "job": "Scanning" if n in scanning else "",
                     "scan_error": err,
                 })
@@ -373,7 +406,11 @@ class AppController:
                     "expires_in": rem,
                     "snapshot": p.get("snapshot", ""),
                     "tail": p.get("tail", ""),
-                    "will_snapshot": bool(ex.get("parent") and ex.get("snapshot", True) and p.get("action") != "reboot"),
+                    "will_snapshot": bool(ex.get("parent") and ex.get("snapshot", True) and p.get("action", "patch") == "patch"),
+                    "reason": p.get("reason", ""),
+                    "run_as": p.get("run_as", ""),
+                    "admin": bool(p.get("admin")),
+                    "rc": p.get("rc"),
                     "parent": ex.get("parent"),
                 })
 
@@ -384,7 +421,8 @@ class AppController:
                 agents_out.append({
                     "id": key,
                     "name": a["name"],
-                    "policy": a.get("policy", "approve"),
+                    "policy": self.v.policy_name(self.v.perms_of(a)),
+                    "perms": self.v.perms_of(a),
                     "hosts": a["hosts"],
                     "expires": a["expires"],
                     "expired": a["expires"] <= now,
@@ -670,10 +708,29 @@ class AppController:
         def task():
             try:
                 rows = engine.list_snapshots(self.v, parents)
-                mine = sum(1 for r in rows if r["ours"])
+                status = f"{len(rows)} found on the containers you added"
+                # the rest: VMs, and containers PatchPilot does not manage. Shown for the overview, never deletable here.
+                view = engine.snapshot_overview(self.v, parents)
+                known = {(self.v.host(n)["extra"]["parent"], int(self.v.host(n)["extra"]["vmid"])) for p in parents for n in engine.guests_of(self.v, p)}
+                listed = {(r["vmid"], r["snap"], r["guest"]) for r in rows}
+                for g in view["guests_with_snapshots"]:
+                    if g["type"] == "container" and ((g["host"], g["vmid"]) in known
+                                                     or any(vm == g["vmid"] and sn == g["snapshots"][0]["name"] and gn.startswith(g["name"] or "?")
+                                                            for vm, sn, gn in listed)):      # same guest, seen through another host of its cluster
+                        continue
+                    label = f"{g['name'] or 'unnamed'} ({'VM' if g['type'] == 'vm' else 'CT'} {g['vmid']})"
+                    rows += [{"parent": g["host"], "guest": label, "vmid": g["vmid"], "snap": s["name"], "ours": False, "t": s["t"], "info": ""}
+                             for s in g["snapshots"]]
+                if view["not_checked"]:
+                    for n, why in view["not_checked"].items():
+                        self.v.emit(n, f"could not look up all snapshots: {why}", "warn")
+                else:
+                    t = view["summary"]
+                    status = (f"{t['with_snapshots']} of {t['vms_and_containers']} VMs and containers have snapshots, "
+                              f"on {t['nodes_with_snapshots']} of {t['nodes']} node{'' if t['nodes'] == 1 else 's'}")
                 with self._lock:
                     self.snaprows = rows
-                    self.snap_status = f"{len(rows)} found: {mine} by PatchPilot, {len(rows) - mine} yours (protected)"
+                    self.snap_status = status
             except Exception as e:
                 with self._lock:
                     self.snap_status = f"Could not list snapshots: {e}"
@@ -715,9 +772,13 @@ class AppController:
                 raise VaultError("Choose at least one machine")
         days = max(1, min(365, int(data.get("days") or 90)))
         policy = data.get("policy") or "approve"
-        tok = self.v.create_agent(name, hosts, days, policy)
-        url = getattr(self.srv, "url", f"http://127.0.0.1:{mcp_server.DEFAULT_PORT}/mcp")
-        cfgs = client_configs(url, tok)
+        perms = None
+        if data.get("perms") is not None:
+            perms = self.v.clean_perms(data["perms"])
+        tok = self.v.create_agent(name, hosts, days, policy, perms)
+        url = getattr(self.srv, "url", "") or f"http://127.0.0.1:{mcp_server.DEFAULT_PORT}/mcp"
+        lan = self.lan_urls() if perms and perms["network"] else []
+        cfgs = client_configs(lan[0] if lan else url, tok)
         test_ok, test_msg = (False, "MCP server not ready")
         if self.srv is not None and self.srv.running:
             test_ok, test_msg = mcp_server.self_test(url, tok)
@@ -728,6 +789,18 @@ class AppController:
         if key not in self.v.data["agents"]:
             raise VaultError("Unknown AI app token")
         self.v.set_policy(key, policy)
+
+    def set_agent_perms(self, key: str, perms: dict):
+        self.require_unlocked()
+        return self.v.set_perms(key, perms)
+
+    def check_access(self, name: str):
+        self.require_unlocked()
+        a = engine.check_access(self.v, name)
+        self.v.save()
+        if a is None:
+            raise VaultError(f"{name} did not say which rights this login has")
+        return a
 
     def revoke_agent(self, key: str):
         self.require_unlocked()
@@ -954,6 +1027,10 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 removed = ctrl.remove_hosts(body.get("names") or [])
                 await send_json(send, 200, {"ok": True, "removed": removed, "state": ctrl.get_state()})
                 return
+            if method == "POST" and path == "/api/hosts/check-access":
+                res = await asyncio.to_thread(ctrl.check_access, str(body.get("name") or ""))
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
             if path.startswith("/api/hosts/"):
                 hname = urllib.parse.unquote(path[len("/api/hosts/"):])
                 if method == "PUT":
@@ -1009,11 +1086,21 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                     ctrl.set_agent_policy(key, str(body.get("policy") or "approve"))
                     await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                     return
+                if method == "PUT" and rest.endswith("/perms"):
+                    key = urllib.parse.unquote(rest[:-len("/perms")])
+                    ctrl.set_agent_perms(key, body.get("perms") or {})
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
                 if method == "DELETE":
                     key = urllib.parse.unquote(rest)
                     ctrl.revoke_agent(key)
                     await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                     return
+            if method == "POST" and path == "/api/mcp/network":
+                ctrl.require_unlocked()
+                await asyncio.to_thread(ctrl.set_network, body.get("enabled") is True)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
             if method == "POST" and path == "/api/mcp/self-test":
                 res = await asyncio.to_thread(ctrl.mcp_self_test)
                 await send_json(send, 200, {"ok": True, "result": res})

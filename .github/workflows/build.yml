@@ -5,7 +5,17 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: read
 jobs:
+  # The shell lines PatchPilot sends to machines (rights check, sudo, no admin rights, snapshot lookup), run for real. Works alongside the build.
+  linux-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: python -m pip install -q "mcp>=1.23,<2" cryptography paramiko pytest
+      - run: python -m pytest -q -rs tests/test_v09.py -k real_shell
   build:
     runs-on: windows-latest
     steps:
@@ -41,5 +51,7 @@ jobs:
         shell: pwsh
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
+          $linux = gh run view ${{ github.run_id }} -R ${{ github.repository }} --json jobs --jq '.jobs[] | select(.name == "linux-checks") | .conclusion'
+          if ($linux -ne "success") { Write-Host "not published: linux-checks is '$linux'"; exit 1 }
           gh release delete latest --yes --cleanup-tag 2>$null
           gh release create latest dist/PatchPilot.exe --title "PatchPilot (latest build)" --notes "Built by CI from ${{ github.sha }}"

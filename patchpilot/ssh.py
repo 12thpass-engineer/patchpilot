@@ -66,10 +66,55 @@ def run(host: dict, command: str, timeout=120):
         c = _client(host, fresh=attempt == 1)
         try:
             _, o, e = c.exec_command(command, timeout=timeout)
-            out, err, rc = o.read().decode(errors="replace"), e.read().decode(errors="replace"), o.channel.recv_exit_status()
-            return rc, out, err
         except (paramiko.SSHException, EOFError, OSError):
-            if attempt == 1: raise          # a stale pooled connection gets one clean retry
+            if attempt == 1: raise
+            continue                        # a stale pooled connection gets one clean retry: nothing has started yet
+        # From here on the command may be running, so a lost connection is an error and never a reason to run it again.
+        return _collect(o, e)
+
+
+def _collect(o, e):
+    out, err = o.read().decode(errors="replace"), e.read().decode(errors="replace")
+    return o.channel.recv_exit_status(), out, err
+
+
+def run_limited(host: dict, command: str, timeout=120, limit=200_000):
+    """One command for an AI app: started at most once, one deadline for the whole run, and only the end of long output is kept."""
+    for attempt in (0, 1):
+        try:
+            ch = _client(host, fresh=attempt == 1).get_transport().open_session(timeout=15); break
+        except (paramiko.SSHException, EOFError, OSError):
+            if attempt == 1: raise
+    buf, cut, end, exited = {"o": b"", "e": b""}, False, time.time() + timeout, None
+
+    def text():
+        t = buf["o"].decode(errors="replace"), buf["e"].decode(errors="replace")
+        return ("[earlier output left out]\n" + t[0] if cut else t[0]), t[1]
+    try:
+        ch.exec_command(command)
+        ch.shutdown_write()                 # no keyboard: a command that waits for input gets end-of-file instead of hanging
+        while True:
+            got = False
+            for k, ready, recv in (("o", ch.recv_ready, ch.recv), ("e", ch.recv_stderr_ready, ch.recv_stderr)):
+                if ready():
+                    got = True; buf[k] += recv(65536)
+                    if len(buf[k]) > limit: buf[k] = buf[k][-limit:]; cut = True
+            if ch.exit_status_ready():
+                exited = exited or time.time()
+                # background jobs can keep the output open after the command itself has finished
+                if not got and (ch.eof_received or time.time() - exited > 1): break
+            elif ch.closed and not got:
+                raise EOFError("the connection was lost while the command was running; it may or may not have finished")
+            if time.time() > end:
+                raise TimeoutError(f"no result after {timeout} seconds; it may still be running on the machine. Output so far: " + "".join(text())[-2000:])
+            if not got: time.sleep(0.03)
+        rc = ch.recv_exit_status()
+        if rc == -1:                        # paramiko's "never told": not a result, and never to be shown as one
+            raise EOFError("the command ended without an exit code: the connection was lost or the command was killed, "
+                           "so it may not have finished. Output so far: " + "".join(text())[-2000:])
+        return (rc, *text())
+    finally:
+        ch.close()
 
 
 def probe(host: dict, timeout=12):

@@ -37,14 +37,55 @@ def adopt_key(v, name):
     return "ok"
 
 
-def run_on(v, h, cmd, timeout=120):
+# ---- what the login PatchPilot uses on a machine may do there: "root", "sudo" (without a password) or "user" (no admin rights)
+ACCESS_CMD = ('echo "uid=$(id -u) user=$(id -un)"; '
+              '[ "$(id -u)" = 0 ] || { sudo -n true >/dev/null 2>&1 && echo sudo=yes || echo sudo=no; }')
+
+
+def parse_access(text):
+    m = re.search(r"uid=(\d+) user=(\S+)", text)
+    if not m: return None
+    return {"level": "root" if m[1] == "0" else "sudo" if "sudo=yes" in text else "user", "user": m[2]}
+
+
+def access_level(h):
+    return (h.get("access") or {}).get("level")
+
+
+def check_access(v, name):
+    """Ask the machine itself which rights the stored login has. Returns None if it could not tell."""
+    h = v.host(name)
+    if h["kind"] == "portainer": return None
+    rc, out, err = run_on(v, h, ACCESS_CMD, 30, admin=None)
+    a = parse_access(out)
+    with v.lock: h["access"] = dict(a, t=int(time.time())) if a else None
+    return h["access"]
+
+
+def as_admin(h, cmd):
+    """Run with admin rights: root already has them, a sudo login goes through sudo, any other login runs it as it is."""
+    return f"sudo -n sh -c {shlex.quote(cmd)}" if access_level(h) == "sudo" else cmd
+
+
+def as_plain(h, cmd):
+    """Run WITHOUT admin rights, whatever the login could do: root becomes 'nobody', and sudo is switched off for the command."""
+    q = shlex.quote(cmd)
+    if access_level(h) == "root":
+        return f"cd / && setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs env HOME=/ sh -c {q}"
+    return cmd if access_level(h) == "user" else f"setpriv --no-new-privs sh -c {q}"
+
+
+def run_on(v, h, cmd, timeout=120, admin=True, run=None):
     """Run a command on a host. LXC guests added via their Proxmox host run through `pct exec` on the parent:
-    no separate login or credentials for the container are needed."""
+    no separate login or credentials for the container are needed. admin: True = with admin rights, False = without, None = as it is."""
+    run = run or ssh.run
     ex = h.get("extra", {})
+    if admin is not None:
+        cmd = as_admin(h, cmd) if admin else as_plain(h, cmd)
     if ex.get("via") == "pct":
-        vm = int(ex["vmid"])
-        return ssh.run(v.host(ex["parent"]), f"pct exec {vm} -- sh -c {shlex.quote(cmd)}", timeout)
-    return ssh.run(h, cmd, timeout)
+        p = v.host(ex["parent"])
+        return run(p, as_admin(p, f"pct exec {int(ex['vmid'])} -- sh -c {shlex.quote(cmd)}"), timeout)
+    return run(h, cmd, timeout)
 
 
 def parse_pct_list(text):
@@ -62,7 +103,7 @@ def discover_lxc(v, parent_name):
     p = v.host(parent_name)
     if p["kind"] != "proxmox":
         raise VaultError(f"{parent_name} is not a Proxmox host")
-    rc, out, err = ssh.run(p, "pct list")
+    rc, out, err = ssh.run(p, as_admin(p, "pct list"))
     if rc != 0:
         raise VaultError("pct list failed: " + (err or out)[-200:])
     have = {(h.get("extra", {}).get("parent"), h.get("extra", {}).get("vmid")) for h in v.data["hosts"].values()}
@@ -72,7 +113,7 @@ def discover_lxc(v, parent_name):
             result.append({"vmid": vmid, "name": name, "status": status, "result": "already added"}); continue
         kind, note = "debian", ""
         if status == "running":
-            rc, osr, _ = ssh.run(p, f"pct exec {vmid} -- cat /etc/os-release")
+            rc, osr, _ = ssh.run(p, as_admin(p, f"pct exec {vmid} -- cat /etc/os-release"))
             kv = dict(l.split("=", 1) for l in osr.splitlines() if "=" in l)
             osid = kv.get("ID", "").strip('"')
             if osid not in ("debian", "ubuntu"):
@@ -91,10 +132,12 @@ def guests_of(v, parent_name):
     return [n for n, h in v.data["hosts"].items() if h.get("extra", {}).get("via") == "pct" and h["extra"].get("parent") == parent_name]
 
 
-def request_patch_all(v, parent_name, by=""):
+def request_patch_all(v, parent_name, by="", allowed=lambda name: True):
     """Queue (not run) a patch for every guest of this Proxmox host that has pending updates. Returns {guest: id|error}."""
     out = {}
     for n in guests_of(v, parent_name):
+        if not allowed(n):
+            out[n] = "skipped: this app may not use this machine"; continue
         s = v.host(n)["last_scan"]
         if not s or not s["updates"]:
             out[n] = "skipped: no pending updates (scan first)"; continue
@@ -135,6 +178,7 @@ def scan_host(v, name):
     h = v.host(name)
     prev = (h["last_scan"] or {}).get("updates", []) if h["last_scan"] else None
     v.emit(name, f"scanning {h['address']} ({h['kind']}) ...")
+    check_access(v, name)
     info = _scan(v, h, name)
     info["security_updates"] = sum(u.get("security", False) for u in info["updates"])
     with v.lock:
@@ -223,13 +267,50 @@ def request_reboot(v, name, by=""):
     return aid
 
 
+MAX_CMD, MAX_OUT, KEEP_FINISHED = 8000, 20000, 100
+
+
+def run_as(h, admin):
+    """Who a command runs as, in words for the owner."""
+    lvl, user = access_level(h), (h.get("access") or {}).get("user") or h["user"]
+    if lvl == "root": return "root" if admin else "nobody (no admin rights)"
+    return f"{user} with sudo" if admin else f"{user} (no admin rights)"
+
+
+def request_command(v, name, cmd, by="", reason="", admin=False, timeout=120):
+    """Queue a shell command. Whether it waits for the owner is decided by the caller from the app's permissions."""
+    h = v.host(name)
+    if h["kind"] == "portainer":
+        raise VaultError("Portainer is inventory-only; add its Docker host over SSH to run commands")
+    cmd = (cmd or "").strip()
+    if not cmd: raise VaultError("the command is empty")
+    if len(cmd) > MAX_CMD or "\0" in cmd: raise VaultError(f"the command is too long (limit {MAX_CMD} characters) or contains a NUL character")
+    if not access_level(h) and not check_access(v, name):
+        raise VaultError(f"PatchPilot could not find out which rights its login has on {name}, so it does not run commands there")
+    if admin and access_level(h) == "user":
+        raise VaultError(f"the login '{h['access']['user']}' on {name} has no admin rights: it is not root and cannot use sudo without a password")
+    aid = uuid.uuid4().hex[:8]
+    with v.lock:
+        v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "action": "command", "by": by,
+                                  "reason": (reason or "").strip()[:500], "admin": bool(admin), "run_as": run_as(h, admin),
+                                  "timeout": max(1, min(1800, int(timeout)))}
+    v.log(f"command requested {name} {aid} by {by or 'you'} as {run_as(h, admin)}: {cmd[:300]}")
+    return aid
+
+
+def prune_finished(v):
+    """Keep the newest finished requests only, so outputs do not make the vault grow forever."""
+    with v.lock:
+        done = sorted((p["t"], k) for k, p in v.data["pending"].items() if p["status"] not in ("pending", "running"))
+        for _, k in done[:-KEEP_FINISHED]: del v.data["pending"][k]
+
+
 def refuse(v, tool, action, reason=""):
-    """An AI tool asked for something PatchPilot never does (power off, delete files, run commands...). Log it visibly."""
-    v.alert("*", "warn", f"{tool} asked PatchPilot to: {action[:160]}. Refused: PatchPilot only scans, patches and (with your approval) reboots.")
+    """An AI app asked for something the owner has not allowed, or that PatchPilot does not do. Log it visibly."""
+    v.alert("*", "warn", f"{tool} wanted to {action[:160]}. Refused: {reason or 'this app is not allowed to do that'}.")
     v.log(f"refused request from {tool}: {action[:120]}"); v.save()
-    return ("REFUSED. PatchPilot is limited to vulnerability scanning, patching and reboot-with-owner-approval. "
-            "It cannot power machines off, delete files or run arbitrary commands. Tell the user this request was declined "
-            "and that they can do it themselves outside PatchPilot.")
+    return ("REFUSED. This app is not allowed to do that, or PatchPilot does not do it. Tell the user it was declined. "
+            "The owner decides what each app may do in PatchPilot under AI Access > Permissions. Do not try to get around it another way.")
 
 
 def approve(v, aid, max_age=900):
@@ -239,7 +320,8 @@ def approve(v, aid, max_age=900):
         if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
         p["status"] = "running"; v.save()
     try:
-        return _run_approved(v, aid, p)
+        _run_approved(v, aid, p); prune_finished(v)
+        return p
     except Exception as e:
         p.update(status="failed", tail=f"{type(e).__name__}: {e}"[:500])
         if not v.locked: v.save()
@@ -260,11 +342,12 @@ def fail_interrupted(v):
 def _run_approved(v, aid, p):
     h = v.host(p["host"]); ex = h.get("extra", {})
     v.emit(p["host"], f"{p.get('action', 'patch')} approved ({aid}) - starting", "warn")
-    if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True) and p.get("action") != "reboot":  # snapshot the guest from its Proxmox host first; abort if it fails
+    if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True) and p.get("action", "patch") == "patch":  # snapshot the guest from its Proxmox host first; abort if it fails
         vm = str(int(ex["vmid"])); tool = "qm" if ex.get("guest_type") == "vm" else "pct"
         snap = f"pp-{time.strftime('%Y%m%d-%H%M%S')}"
         v.emit(p["host"], f"$ {tool} snapshot {vm} {snap}", "dim")
-        rc, out, err = ssh.run(v.host(ex["parent"]), f"{tool} snapshot {vm} {snap}", timeout=600)
+        parent = v.host(ex["parent"])
+        rc, out, err = ssh.run(parent, as_admin(parent, f"{tool} snapshot {vm} {snap}"), timeout=600)
         if rc != 0:
             p.update(status="failed", rc=rc, tail="snapshot failed, patch NOT run (if this storage cannot snapshot, turn snapshots off for this machine): " + (out + err)[-500:])
             v.log(f"patch aborted {aid}: snapshot failed"); v.save(); return p
@@ -275,6 +358,13 @@ def _run_approved(v, aid, p):
         except Exception as e: rc, out, err = 0, f"connection closed while rebooting ({type(e).__name__})", ""
         p.update(status="done", rc=rc, tail="reboot command sent: " + (out + err)[-300:])
         v.log(f"reboot approved {aid}"); v.save(); return p
+    if p.get("action") == "command":
+        v.emit(p["host"], f"$ {p['cmd'][:300]}   (as {p['run_as']})", "dim")
+        rc, out, err = run_on(v, h, p["cmd"], p["timeout"], admin=p["admin"], run=ssh.run_limited)
+        tail = out.rstrip() + (f"\n[errors]\n{err.rstrip()}" if err.strip() else "")
+        p.update(status="done" if rc == 0 else "failed", rc=rc, tail=tail.strip()[-MAX_OUT:])
+        v.emit(p["host"], f"command finished, exit code {rc}", "info" if rc == 0 else "warn")
+        v.log(f"command finished {aid} rc={rc}"); return p
     v.emit(p["host"], "$ " + p["cmd"][:120], "dim")
     rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
     v.emit(p["host"], f"patch finished rc={rc}", "info" if rc == 0 else "bad")
@@ -316,7 +406,7 @@ def list_snapshots(v, parents):
         p = v.host(pn)
         for g in guests_of(v, pn):
             vmid = int(v.host(g)["extra"]["vmid"])
-            rc, out, err = ssh.run(p, f"pct listsnapshot {vmid}")
+            rc, out, err = ssh.run(p, as_admin(p, f"pct listsnapshot {vmid}"))
             if rc != 0:
                 v.emit(g, f"could not list snapshots: {(err or out).strip()[-120:]}", "bad"); continue
             for name, info in parse_snapshots(out):
@@ -324,6 +414,68 @@ def list_snapshots(v, parents):
                 rows.append({"parent": pn, "guest": g, "vmid": vmid, "snap": name, "ours": t is not None, "t": t, "info": info})
     v.emit("*", f"found {len(rows)} snapshot(s), {sum(r['ours'] for r in rows)} made by PatchPilot")
     return rows
+
+
+# Proxmox keeps each guest's snapshots in its config file, for every node of the cluster: one quick read instead of one slow
+# command per guest. Only these keys are read; config files can also contain cloud-init passwords.
+PVE_SNAP_CMD = (r"""for d in /etc/pve/nodes/*/; do [ -d "$d" ] && echo "NODE $d"; done; """
+                r"""for f in /etc/pve/nodes/*/lxc/*.conf /etc/pve/nodes/*/qemu-server/*.conf; do [ -e "$f" ] || continue; """
+                r"""[ -r "$f" ] || { echo DENIED; continue; }; echo "FILE $f"; """
+                r"""grep -E '^(\[|hostname:|name:|snaptime:)' "$f"; done; echo END""")
+
+
+def parse_pve_snapshots(text):
+    """-> every VM and container with its snapshots: [{node, type, vmid, name, snapshots: [{name, t, by_patchpilot}]}]"""
+    guests, g, snap, main = [], None, None, True
+    for l in text.splitlines():
+        if m := re.match(r"^FILE \S*/nodes/([^/]+)/(lxc|qemu-server)/(\d+)\.conf$", l):
+            g = {"node": m[1], "type": "container" if m[2] == "lxc" else "vm", "vmid": int(m[3]), "name": "", "snapshots": []}
+            guests.append(g); snap, main = None, True
+        elif g is None:
+            continue
+        elif m := re.match(r"^\[(.+)\]\s*$", l):
+            main, snap = False, None
+            if m[1].upper() != "PENDING" and ":" not in m[1]:      # [PENDING] and [special:...] are not snapshots
+                snap = {"name": m[1], "t": None, "by_patchpilot": bool(SNAP_RE.match(m[1]))}
+                g["snapshots"].append(snap)
+        elif main and (m := re.match(r"^(?:hostname|name):\s*(\S+)", l)):
+            g["name"] = m[1]
+        elif snap and (m := re.match(r"^snaptime:\s*(\d+)", l)):
+            snap["t"] = int(m[1])
+    return guests
+
+
+def snapshot_overview(v, parents):
+    """Which VMs and containers have snapshots, on every node reachable from these Proxmox hosts (read-only)."""
+    guests, errors, seen, names = [], {}, set(), {}
+    for pn in parents:
+        try:
+            p = v.host(pn)
+            rc, out, err = ssh.run(p, as_admin(p, PVE_SNAP_CMD), 60)
+            if "DENIED" in out.splitlines():
+                raise VaultError("its login may not read the Proxmox configuration (needs root or sudo without a password)")
+            if "END" not in out.splitlines(): raise VaultError("could not read the Proxmox configuration: " + (err or out).strip()[-160:])
+            found = parse_pve_snapshots(out)
+            ident = json.dumps(found, sort_keys=True)
+            if found and ident in seen: continue                   # two hosts of one cluster show exactly the same guests
+            seen.add(ident)
+            guests += [dict(g, host=pn) for g in found]
+            names[pn] = re.findall(r"(?m)^NODE \S*/nodes/([^/\s]+)/", out)
+        except Exception as e:
+            errors[pn] = str(e) if isinstance(e, VaultError) else f"{type(e).__name__}: {e}"
+    nodes = {}
+    def node(pn, name):
+        return nodes.setdefault((pn, name), {"host": pn, "node": name, "guests": 0, "with_snapshots": 0, "snapshots": 0})
+    for pn, found in names.items():
+        for name in found: node(pn, name)                          # nodes without any guest count too
+    for g in guests:
+        n = node(g["host"], g["node"])
+        n["guests"] += 1; n["with_snapshots"] += bool(g["snapshots"]); n["snapshots"] += len(g["snapshots"])
+    snaps = [s for g in guests for s in g["snapshots"]]
+    return {"summary": {"nodes": len(nodes), "nodes_with_snapshots": sum(bool(n["snapshots"]) for n in nodes.values()),
+                        "vms_and_containers": len(guests), "with_snapshots": sum(bool(g["snapshots"]) for g in guests),
+                        "snapshots": len(snaps), "made_by_patchpilot": sum(s["by_patchpilot"] for s in snaps)},
+            "nodes": list(nodes.values()), "guests_with_snapshots": [g for g in guests if g["snapshots"]], "not_checked": errors}
 
 
 def delete_snapshots(v, items):
@@ -337,7 +489,8 @@ def delete_snapshots(v, items):
         if ex.get("via") != "pct":
             res[key] = "refused: not a container managed through Proxmox"; continue
         v.emit(g, f"$ pct delsnapshot {ex['vmid']} {snap}", "dim")
-        rc, out, err = ssh.run(v.host(ex["parent"]), f"pct delsnapshot {int(ex['vmid'])} {snap}", timeout=600)
+        p = v.host(ex["parent"])
+        rc, out, err = ssh.run(p, as_admin(p, f"pct delsnapshot {int(ex['vmid'])} {snap}"), timeout=600)
         res[key] = "deleted" if rc == 0 else f"failed: {(err or out).strip()[-120:]}"
         v.emit(g, f"snapshot {snap}: {res[key]}", "info" if rc == 0 else "bad")
     v.log(f"snapshots deleted: {sum(r == 'deleted' for r in res.values())} of {len(res)}")

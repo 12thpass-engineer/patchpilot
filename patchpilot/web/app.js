@@ -93,6 +93,7 @@
     } finally {
       btn.disabled = false;
       btn.innerHTML = html;
+      if ($("viewRoot").contains(btn)) renderScreen(true);     // the action may have changed what this control says
     }
   }
 
@@ -247,11 +248,14 @@
   const requestFor = (name, action) =>
     (ui.state?.pending || []).find((p) => p.host === name && p.action === action && (p.status === "pending" || p.status === "running"));
 
+  const WORKING = { patch: "Patching", reboot: "Rebooting", command: "Running a command" };
   function hostJob(h) {
     if (h.job) return h.job;
     const p = (ui.state?.pending || []).find((x) => x.host === h.name && x.status === "running");
-    return p ? (p.action === "reboot" ? "Rebooting" : "Patching") : "";
+    return p ? WORKING[p.action] || "Working" : "";
   }
+  const requestTitle = (p) => ({ patch: "Patch", reboot: "Reboot", command: "Run a command on" }[p.action] || p.action) + ` ${p.host}`;
+  const requestPhrase = (p) => requestTitle(p).replace(/^./, (c) => c.toLowerCase());
 
   const needsAttention = (h) => {
     const c = hostCounts(h);
@@ -404,7 +408,7 @@
       if (fresh.length && ui.view !== "approvals") {
         const p = fresh[0];
         toast(
-          fresh.length === 1 ? `${p.by} asks to ${p.action} ${p.host}.` : `${fresh.length} new requests are waiting for your approval.`,
+          fresh.length === 1 ? `${p.by} asks to ${requestPhrase(p)}.` : `${fresh.length} new requests are waiting for your approval.`,
           "ok",
           { label: "Review", run: () => go("approvals") }
         );
@@ -778,8 +782,8 @@
                 <div class="row-main">
                   ${dotHtml(p.action === "reboot" ? "dot-bad" : "dot-warn")}
                   <button class="row-open" onclick="PP.go('approvals')">
-                    <span class="row-title">${esc(p.by)} ${p.by === "you" ? "asked" : "asks"} to ${esc(p.action)} ${esc(p.host)}</span>
-                    <span class="row-sub">${p.warn ? esc(p.warn) : p.will_snapshot ? `Safety snapshot on ${esc(p.parent)} first` : "Waiting for your approval"}</span>
+                    <span class="row-title">${esc(p.by)} ${p.by === "you" ? "asked" : "asks"} to ${esc(requestPhrase(p))}</span>
+                    <span class="row-sub">${p.action === "command" ? `<span class="mono">${esc(p.cmd.length > 90 ? `${p.cmd.slice(0, 90)}…` : p.cmd)}</span>` : p.warn ? esc(p.warn) : p.will_snapshot ? `Safety snapshot on ${esc(p.parent)} first` : "Waiting for your approval"}</span>
                   </button>
                 </div>
                 <div class="row-right">${expSpan(p)}<span class="btn sm" aria-hidden="true">Review</span></div>
@@ -1040,6 +1044,8 @@
         </div>
       ` : ""}
 
+      ${h.access?.level === "user" && !job ? `<div class="caution-box" data-key="no-rights">${accessText(h)}</div>` : ""}
+
       <div class="seg" style="align-self:flex-start;" role="group" aria-label="Machine details" data-key="tabs">
         <button class="${ui.detailTab === "updates" ? "active" : ""}" aria-pressed="${ui.detailTab === "updates"}" onclick="PP.setDetailTab('updates')">Updates${s ? ` (${updates.length})` : ""}</button>
         <button class="${ui.detailTab === "safety" ? "active" : ""}" aria-pressed="${ui.detailTab === "safety"}" onclick="PP.setDetailTab('safety')">Safety and login</button>
@@ -1163,6 +1169,12 @@
                 ? `Pinned identity key: <span class="mono">${esc(h.fingerprint)}</span>`
                 : "The machine's identity key is pinned the first time PatchPilot connects."}
             </div>
+            ${h.kind === "portainer" ? "" : `
+              <div class="section-head" data-key="rights">
+                <div class="row-sub">${accessText(h)}</div>
+                <button class="btn sm" onclick="PP.checkAccess(${jsArg(h.name)}, this)">Check rights</button>
+              </div>
+            `}
             ${h.auth_type === "pct" ? "" : `
               <div class="btn-row">
                 ${h.auth_type === "password" ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
@@ -1184,6 +1196,15 @@
         </div>
       `}
     `;
+  }
+
+  function accessText(h) {
+    const a = h.access, who = `<span class="strong">${esc(a?.user || h.user)}</span>`;
+    return {
+      root: `Logs in as ${who}: full admin rights.`,
+      sudo: `Logs in as ${who}, which can use sudo without a password.`,
+      user: `Logs in as ${who} without admin rights. Updates, reboots and admin commands need root, or a user that can use sudo without a password.`,
+    }[a?.level] || "Admin rights not checked yet. The next scan checks them.";
   }
 
   // ---------- 3. APPROVALS ----------
@@ -1219,25 +1240,32 @@
       ${items.length === 0 ? `
         <div class="card" data-key="empty"><div class="empty-state">
           <div class="empty-title">Nothing to approve</div>
-          <div class="empty-sub">When an AI app asks to patch or reboot a machine, the request shows up here.</div>
+          <div class="empty-sub">When an AI app asks to patch or reboot a machine or to run a command, the request shows up here.</div>
         </div></div>
       ` : `
         <div class="form-stack" data-key="items">
           ${items.map((p) => {
-            const cmdOpen = ui.expandedCmds.has(p.id);
+            const isCmd = p.action === "command";
+            const cmdOpen = isCmd || ui.expandedCmds.has(p.id);        // a command is always shown: it is what gets approved
             const outOpen = ui.expandedOutputs.has(p.id);
-            const retry = (p.status === "failed" || p.status === "expired") && hostByName(p.host) && !requestFor(p.host, p.action);
-            const verb = p.action === "reboot" ? "Reboot" : "Patch";
+            const retry = !isCmd && (p.status === "failed" || p.status === "expired") && hostByName(p.host) && !requestFor(p.host, p.action);
+            const title = esc(requestTitle(p));
             return `
-              <article class="approval-card" data-key="${esc(p.id)}" aria-label="${verb} ${esc(p.host)}">
+              <article class="approval-card" data-key="${esc(p.id)}" aria-label="${title}">
                 <div class="section-head">
                   <div class="row-text">
-                    <h2 class="row-title" style="margin:0;">${verb} ${esc(p.host)}</h2>
+                    <h2 class="row-title" style="margin:0;">${title}</h2>
                     <div class="row-sub">Requested by ${esc(p.by)} · ${fmtDateTime(p.t)}</div>
                   </div>
                   ${p.status === "pending" ? expSpan(p) : STATUS_PILL[p.status] || `<span class="pill pill-neutral">${esc(p.status)}</span>`}
                 </div>
 
+                ${isCmd ? `
+                  <div class="row-sub" data-key="as">
+                    Runs as <span class="strong">${esc(p.run_as)}</span>${p.admin ? ` <span class="pill pill-warn">Admin rights</span>` : ""}
+                    ${p.reason ? `<br />Reason given by ${esc(p.by)}: ${esc(p.reason)}` : ""}
+                  </div>
+                ` : ""}
                 ${p.warn && (p.status === "pending" || p.status === "running") ? `<div class="warn-box">${esc(p.warn)}</div>` : ""}
                 ${p.status === "pending" && p.action === "patch" && p.parent ? (p.will_snapshot
                   ? `<div class="info-box">A safety snapshot is taken on ${esc(p.parent)} first.</div>`
@@ -1251,7 +1279,7 @@
                 ` : ""}
 
                 <div class="btn-row">
-                  <button class="link-btn" aria-expanded="${cmdOpen}" onclick="PP.toggleCmd(${jsArg(p.id)})">${icon(cmdOpen ? "down" : "right", 12)} ${cmdOpen ? "Hide command" : "Show command"}</button>
+                  ${isCmd ? "" : `<button class="link-btn" aria-expanded="${cmdOpen}" onclick="PP.toggleCmd(${jsArg(p.id)})">${icon(cmdOpen ? "down" : "right", 12)} ${cmdOpen ? "Hide command" : "Show command"}</button>`}
                   ${p.tail ? `<button class="link-btn" aria-expanded="${outOpen}" onclick="PP.toggleOut(${jsArg(p.id)})">${icon(outOpen ? "down" : "right", 12)} ${outOpen ? "Hide output" : "Show output"}</button>` : ""}
                 </div>
                 ${cmdOpen ? `<pre class="code-box" data-key="cmd">$ ${esc(p.cmd)}</pre>` : ""}
@@ -1259,8 +1287,8 @@
 
                 ${p.status === "pending" ? `
                   <div class="btn-row" data-key="decide" style="justify-content:flex-end;">
-                    <button class="btn-danger" aria-label="Reject: ${verb} ${esc(p.host)}" onclick="PP.rejectIds([${jsArg(p.id)}])">Reject</button>
-                    <button class="btn-acc" aria-label="Approve and run: ${verb} ${esc(p.host)}" onclick="PP.confirmApprove([${jsArg(p.id)}])">Approve and run</button>
+                    <button class="btn-danger" aria-label="Reject: ${title}" onclick="PP.rejectIds([${jsArg(p.id)}])">Reject</button>
+                    <button class="btn-acc" aria-label="Approve and run: ${title}" onclick="PP.confirmApprove([${jsArg(p.id)}])">Approve and run</button>
                   </div>
                 ` : retry ? `
                   <div class="btn-row" data-key="retry" style="justify-content:flex-end;">
@@ -1276,14 +1304,38 @@
   }
 
   // ---------- 4. AI ACCESS ----------
+  const PRESETS = {
+    readonly: { patch: "off", reboot: "off", command: "off", admin: false, approve: false },
+    approve: { patch: "ask", reboot: "ask", command: "off", admin: false, approve: false },
+    auto: { patch: "auto", reboot: "auto", command: "off", admin: false, approve: false },
+  };
+  const presetOf = (p) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => p[f] === x)) || "custom";
+  const LEVEL_WORD = { off: "off", ask: "ask me", auto: "automatic" };
+  const permSummary = (p) => [["Updates", p.patch], ["Reboots", p.reboot], ["Commands", p.command]]
+    .map(([what, lvl]) => `${what}: <span class="${lvl === "auto" ? "warn-text" : lvl === "ask" ? "strong" : ""}">${LEVEL_WORD[lvl]}</span>`).join(" · ");
+
+  // Everything a permission set opens up beyond "ask me first", in plain words. Empty = nothing to warn about.
+  function permRisks(p) {
+    const out = [];
+    if (p.command === "auto" && p.admin) out.push("It gets full control of these machines without asking: it can change or delete anything, stop services and power them off. On a Proxmox host that includes every VM and container.");
+    else if (p.command === "auto") out.push("Commands run without asking you first.");
+    else if (p.command === "ask" && p.admin) out.push("Commands with admin rights can change or delete anything. Read each one before you approve it.");
+    if (p.patch === "auto" || p.reboot === "auto") out.push(`${p.patch === "auto" ? (p.reboot === "auto" ? "Updates and reboots" : "Updates") : "Reboots"} run without asking you first.`);
+    if (p.approve) out.push("It can approve waiting requests, its own included, so \"Ask me\" can be answered by the app instead of you.");
+    if (p.network && p.command !== "off") out.push("From other devices the connection is not encrypted. Someone who can read your network traffic could copy the token and use it.");
+    return out;
+  }
+
   function viewAi() {
     const agents = ui.state.agents || [];
     const mcp = ui.state.mcp || {};
+    const urls = mcp.lan_urls || [];
+    const netApps = agents.filter((a) => a.perms.network && !a.expired).length;
     return `
       <div class="page-head">
         <div>
           <h1 class="h2">AI Access</h1>
-          <p class="sub">Choose which AI apps may use PatchPilot, and what each one may do.</p>
+          <p class="sub">Choose which AI apps may use PatchPilot, from where, and what each one may do.</p>
         </div>
         ${agents.length ? `<div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>` : ""}
       </div>
@@ -1294,23 +1346,43 @@
           <div class="detail mono">${esc(mcp.error)}</div>
           <div>Close PatchPilot, make sure no second copy is running, then open it again.</div>
         </div>
-      ` : `
-        <div class="card" data-key="mcp">
-          <div class="list-row wrap">
-            <div class="row-main">
-              ${dotHtml(mcp.running ? "dot-ok" : "dot-warn")}
-              <div class="row-text">
-                <div class="row-title">${mcp.running ? "MCP server is running" : "MCP server is starting…"}</div>
-                <div class="row-sub"><span class="mono">${esc(mcp.url || "")}</span> · reachable from this PC only</div>
-              </div>
-            </div>
-            <div class="row-right">
-              ${mcp.url ? `<button class="btn sm" onclick="PP.copy(${jsArg(mcp.url)}, 'Copied server address')">Copy address</button>` : ""}
-              <button class="btn sm" onclick="PP.testMcp(this)">Test server</button>
+      ` : ""}
+      <div class="card" data-key="mcp">
+        <div class="list-row wrap">
+          <div class="row-main">
+            ${dotHtml(mcp.error ? "dot-bad" : mcp.running ? "dot-ok" : "dot-warn")}
+            <div class="row-text">
+              <div class="row-title">${mcp.error ? "MCP server failed" : mcp.running ? "MCP server is running" : "MCP server is starting…"}</div>
+              <div class="row-sub">On this PC: <span class="mono">${esc(mcp.url || "")}</span></div>
             </div>
           </div>
+          <div class="row-right">
+            ${mcp.url ? `<button class="btn sm" onclick="PP.copy(${jsArg(mcp.url)}, 'Copied server address')">Copy address</button>` : ""}
+            <button class="btn sm" onclick="PP.testMcp(this)">Test server</button>
+          </div>
         </div>
-      `}
+        <div class="list-row wrap" data-key="net">
+          <div class="row-text" style="flex:1 1 260px;">
+            <div class="row-title" id="netLabel">Use from other devices</div>
+            <div class="row-sub">${mcp.lan
+              ? urls.length ? `On your network: <span class="mono">${esc(urls[0])}</span>${urls.length > 1 ? `<br />Also: <span class="mono">${esc(urls.slice(1).join(", "))}</span>` : ""}` : "This PC has no local network address right now."
+              : "Off. Only AI apps on this PC can connect."}</div>
+          </div>
+          <div class="row-right">
+            ${urls.length ? `<button class="btn sm" onclick="PP.copy(${jsArg(urls[0])}, 'Copied network address')">Copy address</button>` : ""}
+            <button class="switch" role="switch" aria-checked="${Boolean(mcp.lan)}" aria-labelledby="netLabel" onclick="PP.setNetwork(${!mcp.lan}, this)"><span class="track" aria-hidden="true"></span>${mcp.lan ? "On" : "Off"}</button>
+          </div>
+        </div>
+        ${mcp.lan ? `
+          <div class="list-row" data-key="net-help">
+            <ul class="plain-list row-sub">
+              <li>${netApps ? `${plural(netApps, "app")} may connect from other devices.` : `No app may connect from other devices yet. Turn it on for an app under Permissions.`}</li>
+              <li>If Windows asks about the firewall, allow private networks. If a device still cannot connect, that is the first thing to check.</li>
+              <li>PatchPilot must be open and unlocked.${ui.state.autolock ? ` It locks after ${ui.state.autolock} minutes without use here, and use from another device does not count.` : ""}</li>
+            </ul>
+          </div>
+        ` : ""}
+      </div>
 
       <section class="section" data-key="apps">
         <h2 class="section-label">Connected apps (${agents.length})</h2>
@@ -1325,23 +1397,19 @@
             const daysLeft = Math.ceil((a.expires - nowSec()) / 86400);
             return `
               <div class="list-row wrap" data-key="${esc(a.id)}">
-                <div class="row-text" style="flex:1 1 200px;">
+                <div class="row-text" style="flex:1 1 280px;">
                   <div class="row-title">
                     <span>${esc(a.name)}</span>
                     ${a.expired ? `<span class="pill pill-bad">Expired</span>` : daysLeft <= 7 ? `<span class="pill pill-warn">Expires in ${plural(daysLeft, "day")}</span>` : ""}
+                    ${a.perms.admin ? `<span class="pill pill-warn">Admin rights</span>` : ""}
+                    ${a.perms.approve ? `<span class="pill pill-warn">Can approve</span>` : ""}
+                    ${a.perms.network ? `<span class="pill pill-neutral">Other devices</span>` : ""}
                   </div>
-                  <div class="row-sub">
-                    ${a.hosts === "*" ? "All machines" : esc((a.hosts || []).join(", ") || "No machines")} · ${a.expired ? "expired" : "expires"} ${fmtDate(a.expires)}
-                  </div>
+                  <div class="row-sub">${permSummary(a.perms)}</div>
+                  <div class="row-sub">${a.hosts === "*" ? "All machines" : esc((a.hosts || []).join(", ") || "No machines")} · ${a.expired ? "expired" : "expires"} ${fmtDate(a.expires)}</div>
                 </div>
                 <div class="row-right">
-                  ${a.expired ? `<span class="small muted">Revoke it and connect again</span>` : `
-                    <div class="seg" role="group" aria-label="What ${esc(a.name)} may do">
-                      ${[["readonly", "Read-only"], ["approve", "Ask me"], ["auto", "Full"]].map(([pol, lbl]) => `
-                        <button class="${a.policy === pol ? "active" : ""} ${pol === "auto" ? "risky" : ""}" aria-pressed="${a.policy === pol}" onclick="PP.changePolicy(${jsArg(a.id)}, '${pol}')">${lbl}</button>
-                      `).join("")}
-                    </div>
-                  `}
+                  ${a.expired ? `<span class="small muted">Revoke it and connect again</span>` : `<button class="btn sm" aria-label="Permissions of ${esc(a.name)}" onclick="PP.openPermissions(${jsArg(a.id)})">Permissions</button>`}
                   <button class="ghost-btn danger sm" aria-label="Revoke ${esc(a.name)}" onclick="PP.revokeAgent(${jsArg(a.id)}, ${jsArg(a.name)})">Revoke</button>
                 </div>
               </div>
@@ -1352,13 +1420,64 @@
 
       <div class="card card-pad" data-key="limits">
         <div class="row-sub" style="line-height:1.65;">
-          <span class="strong">Read-only</span> can scan. <span class="strong">Ask me</span> can also request patches and reboots, which wait for you. <span class="strong">Full</span> patches and reboots without asking.<br />
-          No app can ever power machines off, delete files or snapshots, run its own commands, or read your passwords and keys.
+          Every app can look: list machines, scan them and see snapshots. Everything else is off, asks you, or runs by itself, as you set it.<br />
+          PatchPilot never gives an app your stored passwords and keys, and no app can change its own permissions.
         </div>
       </div>
     `;
   }
 
+  // ---------- Permission editor (used by Permissions and Connect AI app) ----------
+  // Draws into #id and keeps the choice in memory until it is saved. network: false leaves that row out (asked elsewhere).
+  function permEditor(id, initial, { network = true, onChange = () => {} } = {}) {
+    const p = { ...initial };
+    const box = $(id);
+    const level = (key, title, text) => `
+      <div class="perm-row">
+        <div class="row-text"><div class="strong" id="${id}_${key}">${title}</div><div class="row-sub">${text}</div></div>
+        <div class="seg" role="group" aria-labelledby="${id}_${key}">
+          ${[["off", "Off"], ["ask", "Ask me"], ["auto", "Automatic"]].map(([lvl, lbl]) => `<button type="button" data-perm="${key}" data-level="${lvl}" class="${p[key] === lvl ? "active" : ""} ${lvl === "auto" ? "risky" : ""}" aria-pressed="${p[key] === lvl}">${lbl}</button>`).join("")}
+        </div>
+      </div>`;
+    const flag = (key, title, text, disabled = false) => `
+      <div class="perm-row">
+        <div class="row-text"><div class="strong" id="${id}_${key}">${title}</div><div class="row-sub">${text}</div></div>
+        <button type="button" class="switch" role="switch" data-flag="${key}" aria-checked="${p[key]}" aria-labelledby="${id}_${key}" ${disabled ? "disabled" : ""}><span class="track" aria-hidden="true"></span>${p[key] ? "On" : "Off"}</button>
+      </div>`;
+    function draw() {
+      const risks = permRisks(p);
+      const tpl = document.createElement("template");
+      tpl.innerHTML = `
+        <div class="perm-row">
+          <div class="row-text"><div class="strong" id="${id}_preset">Quick choice</div></div>
+          <div class="seg" role="group" aria-labelledby="${id}_preset">
+            ${[["readonly", "Look only"], ["approve", "Ask me"], ["auto", "Automatic updates"]].map(([k, lbl]) => `<button type="button" data-preset="${k}" class="${presetOf(p) === k ? "active" : ""}" aria-pressed="${presetOf(p) === k}">${lbl}</button>`).join("")}
+          </div>
+        </div>
+        ${level("patch", "Install updates", "Patch machines and find new containers.")}
+        ${level("reboot", "Reboot machines", "Restart only, never power off.")}
+        ${level("command", "Run commands", "Any shell command, for everything PatchPilot has no button for.")}
+        ${flag("admin", "Admin rights for commands", p.command === "off" ? "Turn on Run commands first." : "Commands may use root or sudo. When off, they run without admin rights, even where PatchPilot logs in as root.", p.command === "off")}
+        ${flag("approve", "Approve requests", "The app may approve or reject waiting requests for you, for example when you tell it to from another device.")}
+        ${network ? flag("network", "Use from other devices", ui.state?.mcp?.lan ? "The token also works from your local network." : "The token also works from your local network, once that is turned on under AI Access.") : ""}
+        <div class="${risks.length ? "caution-box" : "hidden"}" data-key="risks" role="status">${risks.map((r) => `<div>${esc(r)}</div>`).join("")}</div>
+      `;
+      patchChildren(box, tpl.content);
+    }
+    box.classList.add("perm-editor");
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b || b.disabled) return;
+      if (b.dataset.preset) Object.assign(p, PRESETS[b.dataset.preset]);
+      else if (b.dataset.perm) p[b.dataset.perm] = b.dataset.level;
+      else if (b.dataset.flag) p[b.dataset.flag] = !p[b.dataset.flag];
+      if (p.command === "off") p.admin = false;
+      draw();
+      onChange(p);
+    });
+    draw();
+    return p;
+  }
   // ---------- 5. SNAPSHOTS ----------
   function viewSnapshots() {
     const snaps = ui.state.snapshots || [];
@@ -1374,7 +1493,7 @@
       <div class="page-head">
         <div>
           <h1 class="h2">Safety snapshots</h1>
-          <p class="sub">Find and delete old snapshots that PatchPilot took before patching. Your own snapshots are never touched.</p>
+          <p class="sub">See which VMs and containers have snapshots, and delete old ones that PatchPilot took before patching. Your own are never touched.</p>
         </div>
         ${hasProxmox && (snaps.length || status) ? `<div class="btn-row"><button class="btn" ${working ? "disabled" : ""} onclick="PP.findSnapshots()">${working ? "Working…" : "Refresh list"}</button></div>` : ""}
       </div>
@@ -1416,7 +1535,7 @@
           <div class="list-row list-head" data-key="head">
             <div class="row-main">
               ${ours ? `<label class="check"><input type="checkbox" aria-label="Select all PatchPilot snapshots" data-some="${ui.selectedSnaps.size > 0 && !allSel ? 1 : 0}" ${allSel ? "checked" : ""} onchange="PP.selectAllSnaps(this.checked)" /></label>` : ""}
-              <span>${ours} by PatchPilot · ${theirs} your own, protected</span>
+              <span>${ours} by PatchPilot · ${theirs} protected${status && !failed && !/^Deleted/.test(status) ? ` · ${esc(status)}` : ""}</span>
             </div>
           </div>
           ${snaps.map((r) => {
@@ -1478,7 +1597,7 @@
           <div class="list-row wrap">
             <div class="row-text">
               <div class="row-title">Lock automatically</div>
-              <div class="row-sub">When you have not used PatchPilot for this long. A running patch is finished first.</div>
+              <div class="row-sub">When you have not used PatchPilot for this long. Running work is finished first.</div>
             </div>
             <div class="seg" role="group" aria-label="Lock automatically after">
               ${[15, 30, 60, 0].map((m) => `<button class="${st.autolock === m ? "active" : ""} ${m === 0 ? "risky" : ""}" aria-pressed="${st.autolock === m}" onclick="PP.setAutolock(${m})">${m === 0 ? "Never" : `${m} min`}</button>`).join("")}
@@ -1583,7 +1702,6 @@
   }
 
   // ---------- Token Form Component (used in Onboarding + Connect AI Modal) ----------
-  const FULL_WARNING = "Full lets this app patch and reboot your machines without asking you first.";
 
   function tokenFormHtml(prefix) {
     const hosts = ui.state?.hosts || [];
@@ -1604,13 +1722,23 @@
           </div>
         </div>
         <div>
+          <label class="field-label" for="${prefix}_where">Where it runs</label>
+          <select id="${prefix}_where" class="select">
+            <option value="here" selected>On this PC</option>
+            <option value="network">On another device in my network</option>
+          </select>
+          <div id="${prefix}_netoff" class="caution-box hidden" role="status" style="margin-top:8px;">Access from other devices is still off. Turn it on at the top of AI Access before you use this app.</div>
+        </div>
+        <div>
           <label class="field-label" for="${prefix}_policy">What it may do</label>
           <select id="${prefix}_policy" class="select">
-            <option value="approve" selected>Ask me: patches and reboots wait for my approval</option>
-            <option value="readonly">Read-only: scan and look, no requests</option>
-            <option value="auto">Full: patch and reboot without asking</option>
+            <option value="approve" selected>Ask me: updates and reboots wait for my approval</option>
+            <option value="readonly">Look only: scan and see, no changes</option>
+            <option value="auto">Automatic updates: patch and reboot without asking</option>
+            <option value="custom">Choose each permission, including commands…</option>
           </select>
-          <div id="${prefix}_full" class="caution-box hidden" role="alert" style="margin-top:8px;">${FULL_WARNING}</div>
+          <div id="${prefix}_perms" class="hidden" style="margin-top:8px;"></div>
+          <div id="${prefix}_full" class="caution-box hidden" role="alert" style="margin-top:8px;">Updates and reboots run without asking you first.</div>
         </div>
         ${hosts.length ? `
           <fieldset class="fieldset">
@@ -1643,26 +1771,36 @@
 
     document.querySelectorAll(`input[name="${prefix}_scope"]`).forEach((r) =>
       r.addEventListener("change", () => { f("hosts").classList.toggle("hidden", !some()); fail(""); }));
+    const disarm = () => { armedFull = false; f("create").textContent = "Create token"; };
+    let custom = null;
     f("policy").addEventListener("change", () => {
-      armedFull = false;
-      f("full").classList.toggle("hidden", f("policy").value !== "auto");
-      f("create").textContent = "Create token";
+      const pick = f("policy").value;
+      if (pick === "custom" && !custom) custom = permEditor(`${prefix}_perms`, { ...PRESETS.approve, network: false }, { network: false, onChange: disarm });
+      f("perms").classList.toggle("hidden", pick !== "custom");
+      f("full").classList.toggle("hidden", pick !== "auto");
+      disarm();
     });
+    f("where").addEventListener("change", () => {
+      f("netoff").classList.toggle("hidden", f("where").value !== "network" || Boolean(ui.state?.mcp?.lan));
+      disarm();
+    });
+    const chosen = () => ({ ...(f("policy").value === "custom" ? custom : PRESETS[f("policy").value]), network: f("where").value === "network" });
 
     f("create").addEventListener("click", async () => {
-      const policy = f("policy").value;
+      const perms = chosen();
       const days = Number(f("days").value);
       const hosts = some() ? [...f("hosts").querySelectorAll("input:checked")].map((c) => c.value) : "*";
       fail("");
       if (!Number.isInteger(days) || days < 1 || days > 365) { fail("Enter how many days the token stays valid, from 1 to 365."); f("days").focus(); return; }
       if (hosts !== "*" && !hosts.length) { fail("Choose at least one machine, or pick All machines."); return; }
-      if (policy === "auto" && !armedFull) {
+      if (permRisks(perms).length && !armedFull) {
         armedFull = true;
-        f("create").textContent = "Yes, create a Full token";
+        f("create").textContent = "Yes, allow this and create the token";
+        if (f("policy").value !== "custom") fail(permRisks(perms).join(" "));
         return;
       }
       try {
-        const r = await withBusy(f("create"), "Creating…", () => api("POST", "/api/agents", { tool: f("tool").value, hosts, days, policy }));
+        const r = await withBusy(f("create"), "Creating…", () => api("POST", "/api/agents", { tool: f("tool").value, hosts, days, perms }));
         created = true;
         const cfg = r.result.configs[f("tool").value] || r.result.configs["Other / generic"];
         const test = r.result.self_test || {};
@@ -2281,14 +2419,14 @@
       const list = openRequests().filter((p) => ids.includes(p.id));
       if (!list.length) { toast("That request is no longer waiting.", "bad"); return; }
       const hasReboot = list.some((p) => p.action === "reboot");
-      const lines = list.map((p) => `• ${p.action === "reboot" ? "Reboot" : "Patch"} ${p.host}${p.will_snapshot ? " (safety snapshot first)" : ""}`);
+      const lines = list.map((p) => `• ${requestTitle(p)}${p.action === "command" ? ` as ${p.run_as}:\n   ${p.cmd}` : p.will_snapshot ? " (safety snapshot first)" : ""}`);
       const warnings = list.filter((p) => p.warn).map((p) => `${p.host}: ${p.warn}`);
       if (hasReboot && !warnings.length) warnings.push("Rebooting interrupts everything running on that machine.");
       openConfirm(
         list.length === 1 ? "Run this now?" : `Run these ${list.length} requests now?`,
         lines.join("\n") + (warnings.length ? `\n\n${warnings.join("\n")}` : ""),
         "Approve and run",
-        hasReboot,
+        hasReboot || list.some((p) => p.admin),
         async () => {
           const run = list.map((p) => p.id);
           run.forEach((id) => ui.approvedHere.add(id));
@@ -2311,18 +2449,64 @@
     },
 
     // AI Access
-    changePolicy(key, policy) {
+    openPermissions(key) {
       const agent = (ui.state?.agents || []).find((a) => a.id === key);
-      if (!agent || agent.policy === policy) return undefined;
+      if (!agent) return;
+      let armed = false, changed = false;
+      openModal(
+        `Permissions of ${agent.name}`,
+        `${agent.hosts === "*" ? "Applies to all machines" : `Applies to ${agent.hosts.join(", ")}`}. Changes work at once, also for a connected app.`,
+        `
+          <div class="form-stack">
+            <div id="permBox"></div>
+            <div id="permMsg" role="status"></div>
+            <div class="btn-row" style="justify-content:flex-end;">
+              <button id="permCancel" class="btn">Cancel</button>
+              <button id="permSave" class="btn-acc">Save permissions</button>
+            </div>
+          </div>
+        `,
+        () => (changed ? "Close without saving? The permissions stay as they were." : "")
+      );
+      const old = permRisks(agent.perms);
+      const p = permEditor("permBox", agent.perms, { onChange: () => { changed = true; armed = false; $("permSave").textContent = "Save permissions"; } });
+      $("permCancel").addEventListener("click", requestCloseModal);
+      $("permSave").addEventListener("click", async () => {
+        if (permRisks(p).some((r) => !old.includes(r)) && !armed) {
+          armed = true;
+          $("permSave").textContent = "Yes, allow this";
+          return;
+        }
+        try {
+          await withBusy($("permSave"), "Saving…", () => api("PUT", `/api/agents/${encodeURIComponent(key)}/perms`, { perms: p }));
+          closeModal();
+          toast(`Permissions of ${agent.name} saved`);
+        } catch (ex) {
+          if ($("permMsg")) $("permMsg").innerHTML = resultBox(false, ex.message);
+        }
+      });
+    },
+    setNetwork(on, btn) {
       const run = async () => {
-        await api("PUT", `/api/agents/${encodeURIComponent(key)}/policy`, { policy });
-        toast(`${agent.name} is now set to ${{ auto: "Full", approve: "Ask me", readonly: "Read-only" }[policy]}`);
+        await withBusy(btn, on ? "Turning on…" : "Turning off…", () => api("POST", "/api/mcp/network", { enabled: on }));
+        toast(on ? "Other devices can now reach the MCP server" : "Only this PC can reach the MCP server now");
       };
-      if (policy !== "auto") return attempt(run);
-      openConfirm(`Give ${agent.name} full permission?`, FULL_WARNING, "Give full permission", true, run);
+      if (!on) return attempt(run);
+      openConfirm(
+        "Open PatchPilot to your network?",
+        "Devices on your local network can then reach the MCP server. Only apps whose token you allow for other devices get in; connections from the internet are turned away.\n\nWindows may ask about the firewall: allow private networks.\n\nThe connection is not encrypted, so do this only on a network you trust.",
+        "Turn on",
+        false,
+        run
+      );
       return undefined;
     },
-    revokeAgent(key, name) {
+    checkAccess(name, btn) {
+      return attempt(async () => {
+        await withBusy(btn, "Checking…", () => api("POST", "/api/hosts/check-access", { name }));
+        toast(`Checked the login on ${name}`);
+      });
+    },    revokeAgent(key, name) {
       openConfirm(`Revoke ${name}?`, "Its token stops working immediately. To use the app again, connect it again.", "Revoke", true, async () => {
         await api("DELETE", `/api/agents/${encodeURIComponent(key)}`);
         toast(`Revoked ${name}`);
@@ -2397,15 +2581,15 @@
         ui.lockedByUser = true;
         await api("POST", "/api/vault/lock");
       };
-      const active = (ui.state?.hosts || []).filter((h) => ["Patching", "Rebooting"].includes(hostJob(h))).map((h) => h.name);
+      const active = (ui.state?.hosts || []).filter((h) => Object.values(WORKING).includes(hostJob(h))).map((h) => h.name);
       if (!active.length) return attempt(run);
-      openConfirm("Lock while a patch is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of the work. That can leave updates half installed.`, "Lock anyway", true, run);
+      openConfirm("Lock while work is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of a patch, reboot or command. That can leave updates half installed.`, "Lock anyway", true, run);
       return undefined;
     },
     // The desktop window calls this when it is closed during a patch. Any answer but "shown" makes Windows ask instead,
     // for example because another dialog with typed text is open.
     confirmClose(names) {
-      const title = "Close while a patch is running?";
+      const title = "Close while work is running?";
       if (modalOpen()) return $("modalTitle").textContent === title ? "shown" : "busy";
       openConfirm(
         title,
