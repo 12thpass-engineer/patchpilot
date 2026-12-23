@@ -1,7 +1,7 @@
 """MCP server. Runs INSIDE the GUI process (one owner of the vault) over local HTTP (Streamable HTTP).
 AI tools get host metadata and scan results only - never secrets. Each agent has its own expiring token
 scoped to a list of hosts. Patching is request-only; a human approves in the GUI/CLI."""
-import contextvars, json, logging, socket, threading, urllib.request
+import contextvars, json, logging, socket, threading, time, urllib.request
 from mcp.server.fastmcp import FastMCP
 from . import engine
 from .vault import VaultError
@@ -15,7 +15,9 @@ GUARD = (
     "PatchPilot manages patching and vulnerability scanning of the owner's machines. It can: list machines, scan for updates and "
     "known vulnerabilities, queue patch requests, and queue reboot requests. Patches and reboots only run after the OWNER approves "
     "them in the PatchPilot app. It CANNOT and will not: power machines off, delete or edit files, run arbitrary commands, or read "
-    "credentials. If the user asks for any of that, say it is outside PatchPilot's limits (call report_refused so the owner sees it)."
+    "credentials. If the user asks for any of that, say it is outside PatchPilot's limits (call report_refused so the owner sees it). "
+    "What happens to a patch or reboot request depends on this token's permission, which the owner sets in the app: "
+    "'approve' = waits for the owner, 'auto' = runs straight away (still only patching and rebooting), 'readonly' = requests are refused."
 )
 
 
@@ -26,6 +28,30 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         a = current.get()
         if a is None or (a["hosts"] != "*" and name not in a["hosts"]):
             raise VaultError(f"host '{name}' not permitted for this agent")
+
+    def policy():
+        a = current.get()
+        return (a or {}).get("policy", "approve")
+
+    def submit(kind, name, qid):
+        """Apply this token's permission to a queued patch/reboot: wait for the owner, or run it now."""
+        pol = policy()
+        if pol == "auto":
+            def run():
+                try: engine.approve(v, qid)
+                except Exception as e:
+                    log.warning("auto-run %s failed: %s", qid, e)
+                    with v.lock: v.data["pending"].get(qid, {}).update(status="failed", tail=str(e)[:300])
+            threading.Thread(target=run, daemon=True).start()
+            v.log(f"{kind} {name} {qid}: started automatically (token '{(current.get() or {}).get('name')}' has full permission)")
+            return f"{kind} {qid} on {name} started now (this token may act without approval). Check action_status('{qid}')."
+        return f"queued {qid}; waiting for owner approval in the PatchPilot app"
+
+    def need_write():
+        if policy() == "readonly":
+            a = current.get()
+            engine.refuse(v, a["name"] if a else "an AI tool", "queue a change with a read-only token")
+            raise VaultError("this token is read-only: the owner has not allowed it to request patches or reboots")
 
     def visible():
         a = current.get()
@@ -45,17 +71,20 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     def discover_guests(name: str) -> list:
         """Find the LXC containers on a Proxmox host and add them as machines reached THROUGH the host
         (no separate credentials). Only Debian/Ubuntu containers are added."""
-        allowed(name); return engine.discover_lxc(v, name)
+        allowed(name); need_write(); return engine.discover_lxc(v, name)
 
     @mcp.tool()
     def request_patch_all_guests(name: str) -> dict:
-        """Queue (not run) patches for every guest of a Proxmox host that has pending updates. Owner approves each."""
-        allowed(name); return {g: r for g, r in engine.request_patch_all(v, name).items()}
+        """Queue patches for every guest of a Proxmox host that has pending updates. Waits for the owner unless this token has full permission."""
+        allowed(name); need_write(); by = (current.get() or {}).get("name", "")
+        res = engine.request_patch_all(v, name, by)
+        return {g: (submit("patch", g, r) if len(str(r)) == 8 else r) for g, r in res.items()}
 
     @mcp.tool()
     def request_reboot(name: str) -> str:
-        """Queue a reboot (restart, never power off). It only runs after the owner approves it in the PatchPilot app."""
-        allowed(name); return f"queued {engine.request_reboot(v, name)}; waiting for owner approval"
+        """Queue a reboot (restart, never power off). Runs after the owner approves it, or at once if this token has full permission."""
+        allowed(name); need_write()
+        return submit("reboot", name, engine.request_reboot(v, name, (current.get() or {}).get("name", "")))
 
     @mcp.tool()
     def report_refused(action: str) -> str:
@@ -77,8 +106,17 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
 
     @mcp.tool()
     def request_patch(name: str) -> str:
-        """Queue a patch run. Does NOT execute: the owner approves it in the PatchPilot app."""
-        allowed(name); return f"queued {engine.request_patch(v, name)}; waiting for owner approval"
+        """Queue a patch run. Waits for the owner's approval in the PatchPilot app, or runs at once if this token has full permission."""
+        allowed(name); need_write()
+        return submit("patch", name, engine.request_patch(v, name, (current.get() or {}).get("name", "")))
+
+    @mcp.tool()
+    def action_status(id: str) -> dict:
+        """Status of a queued or running patch/reboot (pending, done, failed) with the tail of its output."""
+        p = v.data["pending"].get(id)
+        if not p or (current.get()["hosts"] != "*" and p["host"] not in current.get()["hosts"]):
+            raise VaultError("unknown id")
+        return {k: p.get(k) for k in ("host", "action", "status", "tail", "snapshot")}
 
     @mcp.tool()
     def remember(note: str) -> str:

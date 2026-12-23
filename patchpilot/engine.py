@@ -91,14 +91,14 @@ def guests_of(v, parent_name):
     return [n for n, h in v.data["hosts"].items() if h.get("extra", {}).get("via") == "pct" and h["extra"].get("parent") == parent_name]
 
 
-def request_patch_all(v, parent_name):
+def request_patch_all(v, parent_name, by=""):
     """Queue (not run) a patch for every guest of this Proxmox host that has pending updates. Returns {guest: id|error}."""
     out = {}
     for n in guests_of(v, parent_name):
         s = v.host(n)["last_scan"]
         if not s or not s["updates"]:
             out[n] = "skipped: no pending updates (scan first)"; continue
-        try: out[n] = request_patch(v, n)
+        try: out[n] = request_patch(v, n, by)
         except VaultError as e: out[n] = f"error: {e}"
     return out
 
@@ -122,7 +122,8 @@ def scan_portainer(h):
 def scan_host(v, name):
     h = v.host(name)
     prev = (h["last_scan"] or {}).get("updates", []) if h["last_scan"] else None
-    info = _scan(v, h)
+    v.emit(name, f"scanning {h['address']} ({h['kind']}) ...")
+    info = _scan(v, h, name)
     info["security_updates"] = sum(u.get("security", False) for u in info["updates"])
     with v.lock:
         h["last_scan"] = {"t": int(time.time()), **info}
@@ -142,19 +143,21 @@ def scan_host(v, name):
     h["_pv"] = info.get("vulns", {})
     if info.get("reboot_required"):
         v.alert(name, "medium", "reboot required to finish patching")
+    v.emit(name, f"scan finished: {len(info['updates'])} update(s), {info['security_updates']} security", "bad" if info["security_updates"] else "info")
     v.log(f"scan {name}"); v.save()
     return h["last_scan"]
 
 
-def _scan(v, h):
+def _scan(v, h, name=""):
     if h["kind"] == "portainer":
         return scan_portainer(h)
-    return _scan_ssh(v, h)
+    return _scan_ssh(v, h, name)
 
 
-def _scan_ssh(v, h):
+def _scan_ssh(v, h, name=""):
     outs = []
     for cmd in scan.SCAN[h["kind"]]:
+        v.emit(name, "$ " + cmd[:90].replace("\n", " "), "dim")
         rc, o, e = run_on(v, h, cmd)
         outs.append(o)
     k = h["kind"]
@@ -179,7 +182,7 @@ def _scan_ssh(v, h):
     return info
 
 
-def request_patch(v, name):
+def request_patch(v, name, by=""):
     """AI may only *request*. A human must approve out-of-band."""
     h = v.host(name)
     if h["kind"] == "portainer":
@@ -189,12 +192,12 @@ def request_patch(v, name):
         raise VaultError("no compose projects found; scan the host first")
     aid = uuid.uuid4().hex[:8]
     with v.lock:
-        v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending"}
+        v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "by": by}
     v.log(f"patch requested {name} {aid}")
     return aid
 
 
-def request_reboot(v, name):
+def request_reboot(v, name, by=""):
     """Reboot is allowed, but never without the owner's approval in the app."""
     h = v.host(name)
     if h["kind"] in ("portainer", "docker"):
@@ -203,7 +206,7 @@ def request_reboot(v, name):
     warn = "This will take down ALL containers and VMs on this Proxmox host." if h["kind"] == "proxmox" else ""
     with v.lock:
         v.data["pending"][aid] = {"host": name, "cmd": scan.REBOOT, "t": int(time.time()), "status": "pending",
-                                  "action": "reboot", "warn": warn}
+                                  "action": "reboot", "warn": warn, "by": by}
     v.log(f"reboot requested {name} {aid}")
     return aid
 
@@ -222,9 +225,11 @@ def approve(v, aid, max_age=900):
     if not p or p["status"] != "pending": raise VaultError("no such pending action")
     if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
     h = v.host(p["host"]); ex = h.get("extra", {})
+    v.emit(p["host"], f"{p.get('action', 'patch')} approved ({aid}) - starting", "warn")
     if ex.get("parent") and ex.get("vmid") and ex.get("snapshot", True) and p.get("action") != "reboot":  # snapshot the guest from its Proxmox host first; abort if it fails
         vm = str(int(ex["vmid"])); tool = "qm" if ex.get("guest_type") == "vm" else "pct"
         snap = f"pp-{time.strftime('%Y%m%d-%H%M%S')}"
+        v.emit(p["host"], f"$ {tool} snapshot {vm} {snap}", "dim")
         rc, out, err = ssh.run(v.host(ex["parent"]), f"{tool} snapshot {vm} {snap}", timeout=600)
         if rc != 0:
             p.update(status="failed", rc=rc, tail="snapshot failed, patch NOT run (if this storage cannot snapshot, turn snapshots off for this machine): " + (out + err)[-500:])
@@ -235,7 +240,9 @@ def approve(v, aid, max_age=900):
         except Exception as e: rc, out, err = 0, f"connection closed while rebooting ({type(e).__name__})", ""
         p.update(status="done", rc=rc, tail="reboot command sent: " + (out + err)[-300:])
         v.log(f"reboot approved {aid}"); v.save(); return p
+    v.emit(p["host"], "$ " + p["cmd"][:120], "dim")
     rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
+    v.emit(p["host"], f"patch finished rc={rc}", "info" if rc == 0 else "bad")
     p.update(status="done" if rc == 0 else "failed", rc=rc, tail=(out + err)[-1500:])
     v.log(f"patch approved {aid} rc={rc}"); v.save()
     return p

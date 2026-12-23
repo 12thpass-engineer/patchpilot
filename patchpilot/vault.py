@@ -39,6 +39,12 @@ class Vault:
     def __init__(self, path):
         self.path, self.data, self._key, self._kdf = os.fspath(path), None, None, None
         self.lock = threading.RLock()
+        self.listeners = []                          # callables(host, level, text): live log feed for the UI (never persisted)
+
+    def emit(self, host, text, level="info"):
+        for cb in list(self.listeners):
+            try: cb(host, level, text)
+            except Exception: pass
 
     @property
     def locked(self):
@@ -135,23 +141,38 @@ class Vault:
             self.data["audit"].append({"t": int(time.time()), "e": event})
             self.data["audit"] = self.data["audit"][-1000:]
             self.save()
+        self.emit("*", event)
 
     def alert(self, host, level, msg):
         with self.lock:
             self.data["alerts"].append({"t": int(time.time()), "host": host, "level": level, "msg": msg, "ack": False})
             self.data["alerts"] = self.data["alerts"][-500:]
+        self.emit(host, f"ALERT [{level}] {msg}", "bad" if level == "high" else "warn")
 
     # ---- per-agent API tokens (only a hash is stored; shown once at creation)
-    def create_agent(self, name, hosts="*", days=30):
+    POLICIES = ("readonly", "approve", "auto")   # auto = may patch and reboot without asking the owner
+
+    def create_agent(self, name, hosts="*", days=30, policy="approve"):
+        if policy not in self.POLICIES:
+            raise VaultError("policy must be readonly, approve or auto")
         tok = "pp_" + secrets.token_urlsafe(32)
         with self.lock:
             self.data["agents"][hashlib.sha256(tok.encode()).hexdigest()] = {
-                "name": name, "hosts": hosts, "expires": int(time.time() + days * 86400)}
-        self.log(f"agent token created: {name}")
+                "name": name, "hosts": hosts, "expires": int(time.time() + days * 86400), "policy": policy}
+        self.log(f"agent token created: {name} ({policy})")
         return tok
+
+    def set_policy(self, key, policy):
+        """key = the stored token hash (as listed in the app)."""
+        if policy not in self.POLICIES:
+            raise VaultError("policy must be readonly, approve or auto")
+        with self.lock:
+            a = self.data["agents"][key]; a["policy"] = policy
+        self.log(f"agent {a['name']} permission set to {policy}")
 
     def agent_for(self, tok):
         a = self.data["agents"].get(hashlib.sha256(tok.encode()).hexdigest())
+        if a: a.setdefault("policy", "approve")
         return a if a and a["expires"] > time.time() else None
 
     def revoke_agent(self, name):
