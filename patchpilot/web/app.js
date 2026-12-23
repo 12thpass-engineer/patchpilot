@@ -1478,7 +1478,7 @@
           <div class="list-row wrap">
             <div class="row-text">
               <div class="row-title">Lock automatically</div>
-              <div class="row-sub">When you have not used PatchPilot for this long</div>
+              <div class="row-sub">When you have not used PatchPilot for this long. A running patch is finished first.</div>
             </div>
             <div class="seg" role="group" aria-label="Lock automatically after">
               ${[15, 30, 60, 0].map((m) => `<button class="${st.autolock === m ? "active" : ""} ${m === 0 ? "risky" : ""}" aria-pressed="${st.autolock === m}" onclick="PP.setAutolock(${m})">${m === 0 ? "Never" : `${m} min`}</button>`).join("")}

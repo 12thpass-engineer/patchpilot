@@ -97,6 +97,9 @@ class AppController:
         self._busy_id = 0
         self.scanning = set()                    # machine names being scanned right now
         self.scan_errors = {}                    # machine name -> {"t", "msg"} of a failed scan, until the next good one
+        self.rescanning = set()                  # machines being rescanned because their patch just finished
+        self._work_seen = 0                      # last time the auto-lock check saw a patch running
+        self._lock_waiting = False
         self.last_active = time.time()
         self._stop = threading.Event()
         self._auto_started = False
@@ -172,11 +175,37 @@ class AppController:
     def _watchdog_loop(self):
         while not self._stop.wait(15):
             try:
-                mins = int(self.settings.get("autolock", 30))
-                if not self.v.locked and mins > 0 and time.time() - self.last_active > mins * 60:
+                if self._autolock_due(time.time()):
                     self.lock()
             except Exception:
-                pass
+                log.exception("auto-lock check failed")
+
+    def _patch_running(self):
+        """True while an approved patch or reboot (from the app or an AI tool) or the rescan right after it is running."""
+        with self._lock:
+            if self.rescanning:
+                return True
+        with self.v.lock:
+            return not self.v.locked and any(p["status"] == "running" for p in self.v.data["pending"].values())
+
+    def _autolock_due(self, now):
+        """Idle long enough to lock? Locking closes every SSH connection, so a running patch is finished first."""
+        if self.v.locked:
+            self._lock_waiting = False
+            return False
+        working = self._patch_running()
+        if working:
+            self._work_seen = now
+        mins = int(self.settings.get("autolock", 30))
+        if mins <= 0 or now - self.last_active <= mins * 60:
+            self._lock_waiting = False
+            return False
+        if working:
+            if not self._lock_waiting:
+                self._lock_waiting = True
+                self.add_log("*", "warn", "auto-lock is waiting for the running patch to finish")
+            return False
+        return now - self._work_seen >= 10       # one more check, so the rescan after a patch has time to start
 
     def _auto_scan_loop(self):
         if self._stop.wait(60):
@@ -456,13 +485,15 @@ class AppController:
             self.v.log(f"removed host(s): {', '.join(removed)}")
         return removed
 
-    def scan_hosts(self, names: list, adopt_key=False):
+    def scan_hosts(self, names: list, adopt_key=False, after_patch=False):
         self.require_unlocked()
         valid = [n for n in names if n in self.v.data["hosts"]]
         if not valid:
             return
         with self._lock:
             self.scanning.update(valid)
+            if after_patch:                      # only machines whose scan really starts; one() always clears them again
+                self.rescanning.update(valid)
 
         def task():
             def one(n):
@@ -484,6 +515,7 @@ class AppController:
                 finally:
                     with self._lock:
                         self.scanning.discard(n)
+                        self.rescanning.discard(n)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
                 list(ex.map(one, valid))
@@ -563,7 +595,7 @@ class AppController:
     def _rescan_patched(self, p):
         """A finished patch makes the last scan out of date, so refresh it instead of still listing the old updates."""
         if p and p.get("status") == "done" and p.get("action", "patch") == "patch" and not self.v.locked:
-            self.scan_hosts([p["host"]])
+            self.scan_hosts([p["host"]], after_patch=True)
 
     def patch_now(self, names: list):
         self.require_unlocked()

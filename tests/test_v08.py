@@ -94,6 +94,42 @@ def test_ai_app_scope_never_widens_by_mistake(ctrl):
     assert [a["hosts"] for a in ctrl.v.data["agents"].values()] == [["box"]]
 
 
+def test_autolock_waits_for_a_running_patch(ctrl):
+    now = time.time()
+    ctrl.settings["autolock"] = 30
+    ctrl.last_active = now - 60
+    assert not ctrl._autolock_due(now)                                 # used a minute ago
+    ctrl.last_active = now - 31 * 60
+    assert ctrl._autolock_due(now)                                     # idle and nothing running: locks as before
+    aid = engine.request_patch(ctrl.v, "box")
+    assert ctrl._autolock_due(now)                                     # a request that only waits for approval holds nothing up
+    ctrl.v.data["pending"][aid]["status"] = "running"
+    assert not ctrl._autolock_due(now) and not ctrl._autolock_due(now + 15)
+    assert sum("auto-lock is waiting" in l["text"] for l in ctrl.logbuf) == 1
+    ctrl.v.data["pending"][aid]["status"] = "done"
+    ctrl.rescanning.add("box")                                         # the rescan after the patch counts as part of it
+    assert not ctrl._autolock_due(now + 30)
+    ctrl.rescanning.clear()
+    assert not ctrl._autolock_due(now + 35) and ctrl._autolock_due(now + 45)
+    ctrl.settings["autolock"] = 0
+    assert not ctrl._autolock_due(now + 45)                            # "Never" still means never
+
+
+def test_rescan_after_a_patch_always_releases_the_lock(ctrl, monkeypatch):
+    aid = engine.request_patch(ctrl.v, "box")
+    monkeypatch.setattr(ssh, "run", lambda h, cmd, timeout=120: (0, "ok", ""))
+    seen = []
+    def lost(v, n):
+        seen.append((set(ctrl.rescanning), ctrl._patch_running())); raise OSError("connection lost")
+    monkeypatch.setattr(engine, "scan_host", lost)
+    ctrl.approve_ids([aid])
+    assert wait(lambda: seen) and seen == [({"box"}, True)]
+    assert wait(lambda: not ctrl.rescanning) and not ctrl._patch_running()      # a failed rescan must not keep the vault open
+    ctrl.scan_hosts(["removed-meanwhile"], after_patch=True)
+    ctrl.scan_hosts(["box"])                                                    # an ordinary scan does not hold the lock
+    assert not ctrl.rescanning
+
+
 def test_state_reports_version(ctrl):
     from patchpilot import __version__
     assert ctrl.get_state()["version"] == __version__
