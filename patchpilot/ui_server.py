@@ -100,6 +100,7 @@ class AppController:
         self.rescanning = set()                  # machines being rescanned because their patch just finished
         self._work_seen = 0                      # last time the auto-lock check saw a patch running
         self._lock_waiting = False
+        self.on_quit = None                      # set by the desktop window: closes it without asking again
         self.last_active = time.time()
         self._stop = threading.Event()
         self._auto_started = False
@@ -180,13 +181,19 @@ class AppController:
             except Exception:
                 log.exception("auto-lock check failed")
 
+    def running_requests(self):
+        """Names of the machines on which an approved patch or reboot (from the app or an AI tool) is running right now."""
+        with self.v.lock:
+            if self.v.locked:
+                return []
+            return sorted({p["host"] for p in self.v.data["pending"].values() if p["status"] == "running"})
+
     def _patch_running(self):
-        """True while an approved patch or reboot (from the app or an AI tool) or the rescan right after it is running."""
+        """True while an approved patch or reboot, or the rescan right after a patch, is running."""
         with self._lock:
             if self.rescanning:
                 return True
-        with self.v.lock:
-            return not self.v.locked and any(p["status"] == "running" for p in self.v.data["pending"].values())
+        return bool(self.running_requests())
 
     def _autolock_due(self, now):
         """Idle long enough to lock? Locking closes every SSH connection, so a running patch is finished first."""
@@ -1037,6 +1044,13 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 if opened:
                     os.startfile(ctrl.log_path)
                 await send_json(send, 200, {"ok": True, "opened": opened})
+                return
+
+            if method == "POST" and path == "/api/system/quit":
+                quit_app = ctrl.on_quit
+                await send_json(send, 200, {"ok": True, "quitting": quit_app is not None})
+                if quit_app is not None:
+                    threading.Thread(target=quit_app, daemon=True).start()
                 return
 
             await send_json(send, 404, {"ok": False, "error": f"Unknown endpoint: {method} {path}"})

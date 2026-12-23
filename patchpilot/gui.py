@@ -4,7 +4,7 @@ Falls back cleanly to Microsoft Edge / Chrome --app mode (or system browser) if 
 Secrets never leave the encrypted vault and are never returned to the UI or to AI tools.
 """
 import json, logging, logging.handlers, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
-from . import mcp_server, theme, ui_server
+from . import engine, mcp_server, theme, ui_server
 
 APPDIR = ui_server.APPDIR
 VAULT = ui_server.VAULT_PATH
@@ -45,12 +45,75 @@ def _launch_browser_fallback(url):
     return True
 
 
+def close_warning(names):
+    return (f"A patch or reboot is still running on {', '.join(names)}. Closing PatchPilot now cuts the connection in the "
+            "middle of the work, which can leave updates half installed.\n\nClose anyway?")
+
+
+class CloseGuard:
+    """Asks before the window closes while a patch or reboot is running. The question is shown inside the app; if the page
+    cannot show it, Windows asks instead, so the window can always be closed."""
+
+    def __init__(self, ctrl, win):
+        self.ctrl, self.win, self.force = ctrl, win, False
+        self._asked = 0                          # when the page was asked and has not answered yet
+        self._prompting = False
+        win.events.closing += self.on_closing
+        ctrl.on_quit = self.close_now
+
+    def on_closing(self):
+        """Runs on the window's own thread, so it must answer at once and never wait for the page. False = stay open."""
+        names = [] if self.force else self.ctrl.running_requests()
+        if not names:
+            return True
+        threading.Thread(target=self._ask, args=(names,), daemon=True).start()
+        return False
+
+    def _ask(self, names):
+        shown = None
+        if self._asked and time.time() - self._asked < 3:
+            return                               # impatient second click: the question is on its way
+        if not self._asked:
+            self._asked = time.time()
+            try:
+                shown = self.win.evaluate_js(f"window.PP ? PP.confirmClose({json.dumps(names)}) : ''")
+            except Exception as e:
+                logging.getLogger("patchpilot").warning("could not ask inside the app: %s", e)
+            self._asked = 0
+        if shown != "shown" and self._system_prompt(names):
+            self.close_now()
+
+    def _system_prompt(self, names):
+        if self._prompting:
+            return False
+        self._prompting = True
+        try:
+            import ctypes
+            # Yes/No, warning icon, "No" preselected, in front of other windows; 7 = No
+            return ctypes.windll.user32.MessageBoxW(None, close_warning(names), "PatchPilot", 0x4 | 0x30 | 0x100 | 0x10000 | 0x40000) != 7
+        except Exception:
+            logging.getLogger("patchpilot").exception("could not ask before closing")
+            return True                          # no way left to ask: never trap the user in an open window
+        finally:
+            self._prompting = False
+
+    def close_now(self):
+        self.force = True
+        self.win.destroy()
+
+
 def _run_fallback_wait_window(url, ctrl):
     """Small minimal control window keeping the local MCP + UI servers alive when using browser fallback."""
     import tkinter as tk
-    from tkinter import ttk
+    from tkinter import messagebox, ttk
+
+    def leave():
+        names = ctrl.running_requests()
+        if not names or messagebox.askyesno("PatchPilot", close_warning(names), icon="warning", default="no", parent=root):
+            root.destroy()
 
     root = tk.Tk()
+    root.protocol("WM_DELETE_WINDOW", leave)
     root.title("PatchPilot")
     root.geometry("420x170")
     root.resizable(False, False)
@@ -62,7 +125,7 @@ def _run_fallback_wait_window(url, ctrl):
     bar = ttk.Frame(f)
     bar.pack(fill="x")
     ttk.Button(bar, text="Open UI again", style="Accent.TButton", command=lambda: _launch_browser_fallback(url)).pack(side="left")
-    ttk.Button(bar, text="Quit PatchPilot", command=root.destroy).pack(side="right")
+    ttk.Button(bar, text="Quit PatchPilot", command=leave).pack(side="right")
     _launch_browser_fallback(url)
     root.mainloop()
 
@@ -77,7 +140,7 @@ def run_desktop():
     try:
         try:
             import webview
-            webview.create_window(
+            win = webview.create_window(
                 "PatchPilot",
                 ui_srv.url,
                 width=1160,
@@ -85,6 +148,7 @@ def run_desktop():
                 min_size=(840, 540),
                 background_color=bg,
             )
+            CloseGuard(ctrl, win)
             webview.start()
         except Exception as e:
             logging.getLogger("patchpilot").warning("pywebview unavailable (%s); using browser fallback", e)
@@ -127,6 +191,38 @@ PAGE_CHECK = """(function () {
   PP.closeModal();
   return bad.length ? bad.join(", ") : "ok";
 })()"""
+
+
+def _press_x(win):
+    """What Windows sends when the user clicks the X, presses Alt+F4 or closes from the taskbar."""
+    import ctypes
+    from ctypes import wintypes
+    ctypes.windll.user32.PostMessageW(wintypes.HWND(win.native.Handle.ToInt64()), 0x0010, 0, 0)
+
+
+def _close_check(win, ctrl):
+    """Closing during a patch must ask, 'Keep open' must keep the window, 'Close anyway' must close it."""
+    def until(js, timeout=6):
+        end = time.time() + timeout
+        while time.time() < end:
+            if win.evaluate_js(js) is True:
+                return True
+            time.sleep(0.1)
+        return False
+    asked = "Boolean(document.getElementById('cfOk') && document.getElementById('cfOk').textContent === 'Close anyway')"
+    aid = engine.request_patch(ctrl.v, "demo")
+    ctrl.v.data["pending"][aid]["status"] = "running"
+    _press_x(win)
+    if not until(asked):
+        return "closing during a patch did not ask"
+    win.evaluate_js("document.getElementById('cfCancel').click()")
+    if not until("document.getElementById('modalBackdrop').classList.contains('hidden')") or win.events.closed.is_set():
+        return "'Keep open' did not keep the window open"
+    _press_x(win)
+    if not until(asked):
+        return "closing a second time did not ask"
+    win.evaluate_js("setTimeout(function () { document.getElementById('cfOk').click(); }, 100)")
+    return "ok" if win.events.closed.wait(8) else "'Close anyway' did not close the window"
 
 
 def smoke():
@@ -192,30 +288,38 @@ def smoke():
         import webview
 
         win = webview.create_window("PatchPilot", ui_srv.url, width=960, height=640)
+        guard = CloseGuard(ctrl, win)
+        wv_done = threading.Event()
 
         def check_window(w):
             try:
                 deadline = time.time() + 20
-                while time.time() < deadline:
+                ready = False
+                while time.time() < deadline and not ready:
                     try:
                         ready = w.evaluate_js(
                             "Boolean(document.title === 'PatchPilot' && window.PP && document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))"
                         )
-                        if ready:
-                            blank = w.evaluate_js(PAGE_CHECK)
-                            wv_res["ok"] = blank == "ok"
-                            wv_res["detail"] = f"page check: {blank}"
-                            break
                     except Exception as ex:
                         wv_res["detail"] = repr(ex)
                     time.sleep(0.25)
+                if ready:
+                    pages = w.evaluate_js(PAGE_CHECK)
+                    closing = _close_check(w, ctrl) if pages == "ok" else "not run"
+                    wv_res["ok"] = pages == closing == "ok"
+                    wv_res["detail"] = f"pages: {pages}; closing: {closing}"
+            except Exception as ex:
+                wv_res["detail"] = repr(ex)
             finally:
+                wv_done.set()
+                guard.force = True
                 try:
                     w.destroy()
                 except Exception:
                     pass
 
         webview.start(check_window, win)
+        wv_done.wait(10)                         # the last check closes the window itself, so let it write its result
 
         # Locked vault => MCP 503
         ctrl.lock()

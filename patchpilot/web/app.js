@@ -1733,7 +1733,7 @@
     $(formId).addEventListener("input", () => { $(formId).dataset.dirty = "1"; });
   }
 
-  function openConfirm(title, bodyText, confirmLabel, danger, onConfirm) {
+  function openConfirm(title, bodyText, confirmLabel, danger, onConfirm, cancelLabel = "Cancel") {
     openModal(
       title,
       "",
@@ -1741,7 +1741,7 @@
         <div class="form-stack">
           <div style="color:var(--muted); white-space:pre-line; line-height:1.6; overflow-wrap:anywhere;">${esc(bodyText)}</div>
           <div class="btn-row" style="justify-content:flex-end; padding-top:6px;">
-            <button id="cfCancel" class="btn" ${danger ? "data-autofocus" : ""}>Cancel</button>
+            <button id="cfCancel" class="btn" ${danger ? "data-autofocus" : ""}>${esc(cancelLabel)}</button>
             <button id="cfOk" class="${danger ? "btn-danger" : "btn-acc"}" ${danger ? "" : "data-autofocus"}>${esc(confirmLabel)}</button>
           </div>
         </div>
@@ -2401,6 +2401,21 @@
       if (!active.length) return attempt(run);
       openConfirm("Lock while a patch is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of the work. That can leave updates half installed.`, "Lock anyway", true, run);
       return undefined;
+    },
+    // The desktop window calls this when it is closed during a patch. Any answer but "shown" makes Windows ask instead,
+    // for example because another dialog with typed text is open.
+    confirmClose(names) {
+      const title = "Close while a patch is running?";
+      if (modalOpen()) return $("modalTitle").textContent === title ? "shown" : "busy";
+      openConfirm(
+        title,
+        `PatchPilot is still working on ${names.join(", ")}. Closing cuts the connection in the middle of the work. That can leave updates half installed.`,
+        "Close anyway",
+        true,
+        () => api("POST", "/api/system/quit"),
+        "Keep open"
+      );
+      return "shown";
     },
     openLogFile() {
       return attempt(async () => {

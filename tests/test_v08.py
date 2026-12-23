@@ -1,7 +1,7 @@
 """Tests for v0.8: honest scan and patch status, no double runs, safe AI app scoping."""
 import threading, time
 import pytest
-from patchpilot import engine, ssh, ui_server
+from patchpilot import engine, gui, ssh, ui_server
 from patchpilot.vault import Vault, VaultError
 
 APT = "openssl/bookworm-security 3 amd64 [upgradable from: 2]\n"
@@ -128,6 +128,72 @@ def test_rescan_after_a_patch_always_releases_the_lock(ctrl, monkeypatch):
     ctrl.scan_hosts(["removed-meanwhile"], after_patch=True)
     ctrl.scan_hosts(["box"])                                                    # an ordinary scan does not hold the lock
     assert not ctrl.rescanning
+
+
+class FakeWindow:
+    """Stands in for the pywebview window; the real one is exercised by the smoke test in CI."""
+    def __init__(self, answer):
+        self.answer, self.asked, self.handlers, self.destroyed = answer, [], [], threading.Event()
+        self.events = type("Events", (), {})()
+        outer = self
+        class Closing:
+            def __iadd__(self, handler): outer.handlers.append(handler); return self
+        self.events.closing = Closing()
+
+    def evaluate_js(self, js):
+        self.asked.append(js)
+        return self.answer() if callable(self.answer) else self.answer
+
+    def destroy(self): self.destroyed.set()
+
+    def press_x(self): return all(h() is not False for h in self.handlers)      # True = the window closes
+
+
+def running_patch(c):
+    aid = engine.request_patch(c.v, "box"); c.v.data["pending"][aid]["status"] = "running"
+    return c.v.data["pending"][aid]
+
+
+def test_closing_asks_only_while_a_patch_runs(ctrl):
+    win = FakeWindow("shown"); gui.CloseGuard(ctrl, win)
+    engine.request_patch(ctrl.v, "box")
+    assert win.press_x() and not win.asked                             # waiting for approval: closes without a question
+    p = running_patch(ctrl)
+    assert not win.press_x() and wait(lambda: win.asked) and "PP.confirmClose([\"box\"])" in win.asked[0]
+    assert not win.destroyed.is_set()                                  # stays open until the user decides
+    p["status"] = "done"
+    assert win.press_x()
+    p["status"] = "running"
+    ctrl.on_quit()                                                     # "Close anyway"
+    assert win.destroyed.is_set() and win.press_x()
+    ctrl.lock()
+    assert ctrl.running_requests() == []
+
+
+def test_windows_asks_when_the_page_cannot(ctrl, monkeypatch):
+    running_patch(ctrl)
+    win, prompts, answer = FakeWindow("busy"), [], [False]
+    guard = gui.CloseGuard(ctrl, win)
+    monkeypatch.setattr(guard, "_system_prompt", lambda names: (prompts.append(names), answer[0])[1])
+    assert not win.press_x() and wait(lambda: prompts == [["box"]]) and not win.destroyed.is_set()
+    answer[0] = True
+    assert not win.press_x() and win.destroyed.wait(5)
+
+
+def test_a_stuck_page_cannot_block_closing(ctrl, monkeypatch):
+    running_patch(ctrl)
+    hang, prompts = threading.Event(), []
+    win = FakeWindow(lambda: hang.wait(10) and "shown")
+    guard = gui.CloseGuard(ctrl, win)
+    monkeypatch.setattr(guard, "_system_prompt", lambda names: prompts.append(names) or True)
+    try:
+        assert not win.press_x() and wait(lambda: win.asked)
+        guard._ask(["box"])
+        assert not prompts                                             # a quick second click does not stack questions
+        guard._asked -= 5                                              # the page has not answered for a while
+        assert not win.press_x() and win.destroyed.wait(5) and prompts == [["box"]]
+    finally:
+        hang.set()
 
 
 def test_state_reports_version(ctrl):
