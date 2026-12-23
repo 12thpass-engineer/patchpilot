@@ -204,6 +204,9 @@ class App(tk.Tk):
         ttk.Button(bar, text="+ Add machine", style="Accent.TButton", command=self.add_host).pack(side="left")
         for t, cmd in (("Scan selected", self.scan_sel), ("Scan all", self.scan_all), ("Request patch", self.req_patch), ("Remove", self.remove)):
             ttk.Button(bar, text=t, command=cmd).pack(side="left", padx=4)
+        ttk.Button(bar, text="Discover LXC", command=self.discover).pack(side="left", padx=4)
+        ttk.Button(bar, text="Patch all guests", command=self.req_all).pack(side="left", padx=4)
+        ttk.Button(bar, text="Snapshots on/off", command=self.toggle_snap).pack(side="left", padx=4)
         self.alert_lbl = ttk.Label(bar, text="", foreground=BAD); self.alert_lbl.pack(side="right")
         ttk.Button(bar, text="Clear alerts", command=self.ack_alerts).pack(side="right", padx=6)
         cols = ("kind", "address", "updates", "security", "vulns", "reboot", "scanned")
@@ -326,6 +329,25 @@ class App(tk.Tk):
                     logging.getLogger("patchpilot").warning("scan %s failed: %s", n, e); out[n] = f"FAILED ({e})"
             return out
         self.bg(run, lambda r, e: (self.toast("; ".join(f"{k}: {x}" for k, x in (r or {}).items()) or str(e)), self.refresh()))
+
+    def discover(self):
+        sel = [n for n in self.tree.selection() if self.v.host(n)["kind"] == "proxmox"]
+        if not sel: messagebox.showinfo("PatchPilot", "Select a Proxmox host first."); return
+        self.toast("Looking for LXC containers...")
+        self.bg(lambda: engine.discover_lxc(self.v, sel[0]), lambda r, e: (
+            self.toast(("; ".join(f"CT{x['vmid']} {x['name']}: {x['result']}" for x in r)) if r is not None else f"Discovery failed: {e}"), self.refresh()))
+
+    def req_all(self):
+        for n in self.tree.selection():
+            r = engine.request_patch_all(self.v, n)
+            self.toast("; ".join(f"{g}: {x}" for g, x in r.items()) or "No guests found. Use 'Discover LXC' first.")
+        self.v.save(); self.refresh()
+
+    def toggle_snap(self):
+        for n in self.tree.selection():
+            ex = self.v.host(n)["extra"]; ex["snapshot"] = not ex.get("snapshot", True)
+            self.toast(f"{n}: pre-patch snapshots {'ON' if ex['snapshot'] else 'OFF'}")
+        self.v.save()
 
     def scan_sel(self): self._scan(list(self.tree.selection()))
     def scan_all(self): self._scan(list(self.v.data["hosts"]))

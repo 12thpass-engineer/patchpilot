@@ -62,3 +62,34 @@ def test_osv_and_snapshot(tmp_path, monkeypatch):
     calls.clear(); monkeypatch.setattr(ssh, "run", lambda h, c, timeout=0: (calls.append(c) or (1, "", "no space")))
     p = engine.approve(v, engine.request_patch(v, "ct"))
     assert p["status"] == "failed" and len(calls) == 1 and "NOT run" in p["tail"]
+
+
+def test_lxc_discovery_and_exec_via_host(tmp_path, monkeypatch):
+    from patchpilot import engine, ssh
+    v = Vault(tmp_path / "v.pp"); v.create("correct horse battery")
+    v.add_host("pve", "1.1.1.1", "proxmox", "root", password="x")
+    PCT = "VMID       Status     Lock         Name\n101        running                 nextcloud\n102        stopped                 old-ct\n103        running    backup       alpine-ct\n104        running                 web\n"
+    log = []
+    def fake(host, cmd, timeout=0):
+        log.append((host["address"], cmd))
+        if cmd == "pct list": return 0, PCT, ""
+        if "cat /etc/os-release" in cmd and "pct exec 103" in cmd: return 0, "ID=alpine\n", ""
+        if "cat /etc/os-release" in cmd and "pct exec" in cmd: return 0, 'ID=debian\nVERSION_ID="12"\n', ""
+        if "apt list" in cmd: return 0, "bash/stable 2 amd64 [upgradable from: 1]\n", ""
+        return 0, "ok", ""
+    monkeypatch.setattr(ssh, "run", fake)
+    assert engine.parse_pct_list(PCT) == [(101, "running", "nextcloud"), (102, "stopped", "old-ct"), (103, "running", "alpine-ct"), (104, "running", "web")]
+    r = {x["vmid"]: x["result"] for x in engine.discover_lxc(v, "pve")}
+    assert r[101] == "added" and r[102] == "added" and r[104] == "added" and "unsupported" in r[103]
+    assert "alpine-ct" not in v.data["hosts"] and "nextcloud" in v.data["hosts"]
+    assert all(x["result"] == "already added" for x in engine.discover_lxc(v, "pve") if x["vmid"] != 103)
+    log.clear(); engine.scan_host(v, "nextcloud")
+    assert log and all(a == "1.1.1.1" and c.startswith("pct exec 101 -- sh -c ") for a, c in log)   # never SSHes to the container
+    assert v.host("nextcloud")["password"] is None
+    assert list(engine.request_patch_all(v, "pve").values())[0] and sum(x.startswith("skipped") for x in engine.request_patch_all(v, "pve").values()) == 2
+    log.clear(); aid = [k for k, p in v.data["pending"].items() if p["host"] == "nextcloud"][0]
+    p = engine.approve(v, aid)
+    assert p["status"] == "done" and log[0][1].startswith("pct snapshot 101") and "pct exec 101" in log[1][1]
+    v.host("web")["extra"]["snapshot"] = False; v.host("web")["last_scan"] = {"updates": [1], "t": 0}
+    log.clear(); engine.approve(v, engine.request_patch(v, "web"))
+    assert len(log) == 1 and "pct exec 104" in log[0][1]

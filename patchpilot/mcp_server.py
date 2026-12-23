@@ -34,6 +34,17 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         allowed(name); return engine.scan_host(v, name)
 
     @mcp.tool()
+    def discover_guests(name: str) -> list:
+        """Find the LXC containers on a Proxmox host and add them as machines reached THROUGH the host
+        (no separate credentials). Only Debian/Ubuntu containers are added."""
+        allowed(name); return engine.discover_lxc(v, name)
+
+    @mcp.tool()
+    def request_patch_all_guests(name: str) -> dict:
+        """Queue (not run) patches for every guest of a Proxmox host that has pending updates. Owner approves each."""
+        allowed(name); return {g: r for g, r in engine.request_patch_all(v, name).items()}
+
+    @mcp.tool()
     def vulnerability_summary() -> list:
         """Hosts with pending security updates or reboot needed, from last scans."""
         return [{"host": n, "security": h["last_scan"]["security_updates"], "total": len(h["last_scan"]["updates"]),
