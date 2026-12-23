@@ -1,15 +1,17 @@
-"""MCP server. Runs INSIDE the GUI process (one owner of the vault) over local HTTP, or standalone via `python -m`.
+"""MCP server. Runs INSIDE the GUI process (one owner of the vault) over local HTTP (Streamable HTTP).
 AI tools get host metadata and scan results only - never secrets. Each agent has its own expiring token
 scoped to a list of hosts. Patching is request-only; a human approves in the GUI/CLI."""
-import contextvars, threading
+import contextvars, json, logging, socket, threading, urllib.request
 from mcp.server.fastmcp import FastMCP
 from . import engine
 from .vault import VaultError
 
+log = logging.getLogger("patchpilot.mcp")
 current = contextvars.ContextVar("agent", default=None)
+DEFAULT_PORT = 8765
 
 
-def build(v, host="127.0.0.1", port=8765):
+def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     mcp = FastMCP("patchpilot", host=host, port=port)
 
     def allowed(name):
@@ -28,7 +30,7 @@ def build(v, host="127.0.0.1", port=8765):
 
     @mcp.tool()
     def scan_host(name: str) -> dict:
-        """Connect, read specs, list pending updates / security updates."""
+        """Connect, read specs, list pending updates / security updates / known vulnerabilities."""
         allowed(name); return engine.scan_host(v, name)
 
     @mcp.tool()
@@ -73,8 +75,11 @@ def app(v, mcp):
             hdr = dict(scope["headers"]).get(b"authorization", b"").decode()
             a = v.agent_for(hdr[7:]) if hdr.startswith("Bearer ") else None
             if a is None:
+                why = "no Authorization header" if not hdr else ("not a Bearer token" if not hdr.startswith("Bearer ") else "unknown or expired token")
+                log.warning("rejected %s %s: %s", scope.get("method"), scope.get("path"), why)
                 await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"text/plain")]})
-                await send({"type": "http.response.body", "body": b"invalid or expired agent token"}); return
+                await send({"type": "http.response.body", "body": f"PatchPilot: {why}".encode()}); return
+            log.info("%s %s from agent '%s'", scope.get("method"), scope.get("path"), a["name"])
             tok = current.set(a)
             try: await inner(scope, receive, send)
             finally: current.reset(tok)
@@ -83,9 +88,59 @@ def app(v, mcp):
     return asgi
 
 
-def serve_in_thread(v, port=8765):
+def _free_port(start):
+    for p in range(start, start + 11):
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", p)) != 0:  # nothing listening there
+                return p
+    raise OSError(f"ports {start}-{start + 10} are all in use")
+
+
+def serve_in_thread(v, port=DEFAULT_PORT):
+    """Start the server; returns an object with .port, .error and .should_exit. Never raises: failures land in .error."""
     import uvicorn
-    a = app(v, build(v, port=port))
-    srv = uvicorn.Server(uvicorn.Config(a, host="127.0.0.1", port=port, log_level="warning"))
-    threading.Thread(target=srv.run, daemon=True).start()
-    return srv
+    class Handle:
+        error = None; running = False
+        should_exit = property(lambda self: self.server.should_exit,
+                               lambda self, val: setattr(self.server, 'should_exit', val))
+    h = Handle()
+    try:
+        h.port = _free_port(port)
+        a = app(v, build(v, port=h.port))
+        # log_config=None: uvicorn's default logging crashes when the frozen --noconsole exe has no stdout
+        h.server = uvicorn.Server(uvicorn.Config(a, host="127.0.0.1", port=h.port, log_config=None, access_log=False))
+    except Exception as e:
+        h.error = f"{type(e).__name__}: {e}"; log.exception("MCP server setup failed"); h.port = port; return h
+
+    def run():
+        try:
+            h.server.run()
+        except BaseException as e:
+            h.error = f"{type(e).__name__}: {e}"; log.exception("MCP server crashed")
+        h.running = False
+    threading.Thread(target=run, daemon=True).start()
+    h.url = f"http://127.0.0.1:{h.port}/mcp"
+    return h
+
+
+def wait_ready(h, timeout=10):
+    import time
+    t = time.time() + timeout
+    while time.time() < t and not h.error:
+        if getattr(h, "server", None) is not None and h.server.started:
+            h.running = True; return True
+        time.sleep(0.1)
+    return False
+
+
+def self_test(url, token, timeout=8):
+    """Real MCP initialize call against the local endpoint, exactly what an AI client does."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "patchpilot-selftest", "version": "1"}}}).encode()
+    r = urllib.request.Request(url, body, {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                                           "Authorization": f"Bearer {token}"})
+    try:
+        resp = urllib.request.urlopen(r, timeout=timeout)
+        return resp.status == 200, f"HTTP {resp.status}"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
