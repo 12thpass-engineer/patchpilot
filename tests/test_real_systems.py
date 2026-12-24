@@ -167,6 +167,52 @@ def test_windows_over_real_ssh(tmp_path):
     ssh.close_all()
 
 
+# ---------- WinRM: this CI machine, prepared with exactly the commands the app shows (job "winrm-checks")
+@pytest.mark.skipif(os.environ.get("PP_REAL") != "winrm", reason="CI job winrm-checks")
+def test_windows_over_real_winrm(tmp_path):
+    import json, re, secrets
+    from patchpilot import mcp_server, winrm
+    js = open(os.path.join(os.path.dirname(engine.__file__), "web", "app.js"), encoding="utf-8").read()
+    setup = json.loads(re.search(r'const WINRM_SETUP = (".*?");\n', js).group(1))
+    user, pw = "pp-test", "Aa1!" + secrets.token_urlsafe(16)
+    do = lambda s: subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop';" + s], capture_output=True, text=True, timeout=120,
+                                  env={k: x for k, x in os.environ.items() if k.upper() != "PSMODULEPATH"})
+    r = do(f"New-LocalUser {user} -Password (ConvertTo-SecureString '{pw}' -AsPlainText -Force) | Out-Null; Add-LocalGroupMember Administrators {user}"); assert r.returncode == 0, r.stderr
+    r = do("Get-ChildItem WSMan:\\localhost\\Listener | Where-Object Keys -contains 'Transport=HTTPS' | Remove-Item -Recurse -Force"); assert r.returncode == 0, r.stderr   # the CI machine brings one
+    for _ in range(2):                                                       # running the commands again must not hurt
+        r = do(setup.replace("\n", ";")); assert r.returncode == 0, r.stdout + r.stderr
+    ip = mcp_server.lan_addresses()[0]
+    for port in (5986, 5985):
+        t = time.time(); c = engine.test_connection(ip, "windows", user, port, pw, conn="winrm"); print(port, c, f"{time.time() - t:.1f}s")
+        assert c["ok"] and bool(c["fingerprint"]) == (port == 5986)
+        c = engine.test_connection(ip, "windows", user, port, "wrong" + pw, conn="winrm"); print(port, c); assert not c["ok"] and "authentication failed" in c["message"]
+    c = engine.test_connection(ip, "windows", user, 5999, pw, conn="winrm"); print(c); assert not c["ok"] and "does not answer" in c["message"]
+
+    v = Vault(tmp_path / "v.pp"); v.create("correct horse battery")
+    v.add_host("win", ip, "windows", user, 5986, password=pw, extra={"conn": "winrm", "checks": {"services": True}}); h = v.host("win")
+    t = time.time(); s = engine.scan_host(v, "win"); print(f"scan {time.time() - t:.0f}s", {k: x for k, x in s.items() if k != "services"})
+    assert h["fingerprint"].startswith("SHA256:") and h["access"]["level"] == "root" and h["access"]["user"] == user
+    assert "Windows Server" in s["os"] and len(s["services"]) > 10 and not [p for p in s["problems"] if p["src"] == "system"], s["problems"]
+    p = engine.approve(v, engine.request_command(v, "win", "Write-Output \"it's é\"; cmd /c exit 5", admin=True)); assert p["rc"] == 5 and "it's é" in p["tail"], p
+    p = engine.approve(v, engine.request_command(v, "win", "Get-Item C:\\nope", admin=True)); assert "nope" in p["tail"] and "CLIXML" not in p["tail"], p["tail"]
+    with pytest.raises(TimeoutError, match="may still be running"): winrm.run_limited(h, windows.ps("Start-Sleep 60"), 3)
+    with pytest.raises(EOFError, match="may or may not"): winrm.run(h, "powershell Start-Sleep 2; Restart-Service WinRM -Force; Start-Sleep 30", 60)     # cut off in the middle
+    r = do("Start-Service WinRM"); assert r.returncode == 0, r.stderr
+    rc, out, _ = winrm.run_limited(h, windows.ps("'x'*5000;'end'"), 60, 1000); assert rc == 0 and out.startswith("[earlier") and out.strip().endswith("end")
+    with pytest.raises(VaultError, match="password stays"): engine.adopt_key(v, "win")
+    p = engine.approve(v, engine.request_patch(v, "win")); print("install:", p["tail"])
+    assert p["status"] == "done" and ("No updates to install" in p["tail"] or "ok  " in p["tail"]) and "FAILED" not in p["tail"], p["tail"]
+    good, h["fingerprint"] = h["fingerprint"], "SHA256:" + "0" * 64
+    with pytest.raises(ConnectionError, match="HOST KEY CHANGED"): ssh.run(h, "echo hi")
+    # Somebody takes over between our look at the certificate and the login: the login must not be sent
+    real, winrm.certificate = winrm.certificate, lambda *a: h["fingerprint"]
+    try:
+        with pytest.raises(ConnectionError, match="refusing to log in") as e: ssh.run(h, "echo hi")
+        print("wrong certificate:", repr(e.value)[:300])
+    finally: winrm.certificate, h["fingerprint"] = real, good
+    assert ssh.run(h, "echo hi")[1].strip() == "hi"
+
+
 # ---------- routers: the real systems in virtual machines, over real SSH (job "routers-checks", started by tests/router_vms.sh)
 ROUTERS = os.environ.get("PP_REAL") == "routers"
 

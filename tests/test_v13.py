@@ -84,7 +84,7 @@ def test_same_ca_after_restart_new_one_after_rename(tmp_path, monkeypatch):
 
 def test_new_network_address_gets_a_new_certificate(ctrl, monkeypatch):
     monkeypatch.setattr(mcp_server, "lan_addresses", lambda: ["192.168.7.7"])
-    ctrl.set_network(True); port, ca = ctrl.srv.port, ctrl.srv.ca
+    ctrl.set_network(True, ["10.0.0.8"]); port, ca = ctrl.srv.port, ctrl.srv.ca
     assert ctrl.lan_urls() == [f"https://192.168.7.7:{port}/mcp", f"https://{certs.pc_name()}.local:{port}/mcp"]
     served_cert(port, ca, "192.168.7.7"); assert not mcp_server.renew(ctrl.srv, ctrl.v)
     monkeypatch.setattr(mcp_server, "lan_addresses", lambda: ["192.168.8.8"])
@@ -94,7 +94,7 @@ def test_new_network_address_gets_a_new_certificate(ctrl, monkeypatch):
 
 def test_other_devices_never_over_http(ctrl):
     with pytest.raises(ValueError): mcp_server.serve_in_thread(ctrl.v, lan=True)
-    ctrl.set_http(True); ctrl.set_network(True)
+    ctrl.set_http(True); ctrl.set_network(True, ["10.0.0.8"])
     for ip in mcp_server.lan_addresses():
         with pytest.raises(OSError): socket.create_connection((ip, ctrl.http.port), timeout=3)
 
@@ -107,7 +107,7 @@ def test_upgrade_keeps_apps_and_closes_the_network(tmp_path):
         assert c.settings["lan"] is False and c.settings["http"] is True and not c.srv.lan
         assert mcp_server.self_test(c.http.url, tok)[0] and mcp_server.self_test(c.srv.url, tok, ca=c.srv.ca)[0]
         assert c.get_state()["mcp"]["http_url"] == c.http.url
-        c.set_network(True); old = c.http.url
+        c.set_network(True, ["10.0.0.8"]); old = c.http.url
         c.lock(); c.unlock_vault(PW); assert c.settings["lan"] is True                # asked once, then the owner's choice stays
         c.set_http(False); assert c.http is None and not mcp_server.self_test(old, tok, timeout=3)[0]
         c.set_mcp(False); c.set_http(True); assert c.http is None                     # the whole server is off

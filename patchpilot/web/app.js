@@ -653,7 +653,7 @@
       ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts], [...ui.closedSections],
       [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
       [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
-      steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
+      steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp_keep, st.mcp, st.busy,
     ]);
     if (!force && hash === ui.lastRenderHash) return;
     ui.lastRenderHash = hash;
@@ -675,7 +675,7 @@
   // ---------- Auth (Unlock / Create Vault) ----------
   function renderAuthScreen() {
     const el = $("authLayer");
-    const mode = ui.state.vault_exists ? "unlock" : "create";
+    const mode = !ui.state.vault_exists ? "create" : ui.state.mcp_open ? "unlock-mcp" : "unlock";
     if (el.dataset.mode === mode) return;
     el.dataset.mode = mode;
     const create = mode === "create";
@@ -708,16 +708,22 @@
             <div class="caution-box">Write it down somewhere safe. If you forget it, nobody can recover the vault.</div>
             <p class="row-sub">Encrypted with AES-256-GCM on this PC only. AI tools never see your passwords or SSH keys.</p>
           ` : `
-            <p class="row-sub">While the vault is locked, AI tools cannot scan or patch anything.</p>
+            <p class="row-sub">${mode === "unlock-mcp"
+              ? `Only this window is locked. AI apps can keep using the MCP server ${ui.state.mcp_until ? `until ${fmtDateTime(ui.state.mcp_until)}` : "until PatchPilot is closed"}.`
+              : "While the vault is locked, AI tools cannot scan or patch anything."}</p>
           `}
           <div id="authErr" class="err-text" role="alert"></div>
           <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">
-            ${create ? "Create vault and continue" : "Unlock vault"}
+            ${create ? "Create vault and continue" : mode === "unlock-mcp" ? "Unlock" : "Unlock vault"}
           </button>
+          ${create ? `<button id="authRestore" type="button" class="ghost-btn" style="width:100%;">Restore from a backup file</button>` : ""}
+          ${mode === "unlock-mcp" ? `<button id="authLockMcp" type="button" class="ghost-btn" style="width:100%;">Lock the MCP server too</button>` : ""}
         </form>
       </div>
     `;
 
+    $("authRestore")?.addEventListener("click", () => openImport(true));
+    $("authLockMcp")?.addEventListener("click", (e) => attempt(() => withBusy(e.currentTarget, "Locking…", () => api("POST", "/api/vault/lock", { everything: true }))));
     const pw1El = $("pw1");
     const err = $("authErr");
     pw1El.focus();
@@ -1391,6 +1397,8 @@
                 ? "The API key is stored in the encrypted vault."
                 : h.fingerprint
                 ? `Pinned identity key: <span class="mono">${esc(h.fingerprint)}</span>`
+                : h.conn === "winrm" && h.port === 5985
+                ? "Connected over WinRM. Every message is encrypted with the login."
                 : "The machine's identity key is pinned the first time PatchPilot connects."}
             </div>
             ${h.kind === "portainer" ? "" : `
@@ -1401,10 +1409,10 @@
             `}
             ${h.auth_type === "pct" ? "" : `
               <div class="btn-row">
-                ${h.auth_type === "password" && !OWN_KEYS.includes(h.kind) ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
+                ${h.auth_type === "password" && h.conn !== "winrm" && !OWN_KEYS.includes(h.kind) ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
                 <button class="btn" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit connection</button>
               </div>
-              ${h.auth_type === "password" && !OWN_KEYS.includes(h.kind) ? `<div class="row-sub">Switching installs a key that only PatchPilot has, checks that it works, then forgets the password.</div>` : ""}
+              ${h.auth_type === "password" && h.conn !== "winrm" && !OWN_KEYS.includes(h.kind) ? `<div class="row-sub">Switching installs a key that only PatchPilot has, checks that it works, then forgets the password.</div>` : ""}
             `}
           </div>
 
@@ -1612,9 +1620,15 @@
             <div class="row-sub">${mcp.lan
               ? urls.length ? `On your network: <span class="mono">${esc(urls[0])}</span>${urls.length > 1 ? `<br />Also: <span class="mono">${esc(urls.slice(1).join(", "))}</span>` : ""}` : "This PC has no local network address right now."
               : "Off. Only AI apps on this PC can connect."}</div>
+            ${mcp.lan ? `<div class="row-sub">Allowed: <span class="mono">${esc((mcp.allow || []).join(", "))}</span></div>
+            <div class="row-sub">${{ on: "Everyone else gets no answer (Windows Firewall).",
+              old: "<strong>The Windows Firewall rules are for an older list.</strong> Choose Edit and Save to renew them.",
+              disabled: "<strong>Windows Firewall is turned off</strong>, so a port scan can see that something is here. Others are still dropped without a word." }[mcp.firewall]
+              || "Others are dropped without a word, but a port scan can see an open port. Choose Edit to make it silent."}</div>` : ""}
           </div>
           <div class="row-right">
             ${urls.length ? `<button class="btn sm" onclick="PP.copy(${jsArg(urls[0])}, 'Copied network address')">Copy address</button>` : ""}
+            ${mcp.lan ? `<button class="btn sm" aria-label="Edit allowed addresses" onclick="PP.editNetwork()">Edit</button>` : ""}
             <button class="switch" role="switch" aria-checked="${Boolean(mcp.lan)}" aria-labelledby="netLabel" onclick="PP.setNetwork(${!mcp.lan}, this)"><span class="track" aria-hidden="true"></span>${mcp.lan ? "On" : "Off"}</button>
           </div>
         </div>
@@ -1624,7 +1638,7 @@
               <li>${netApps ? `${plural(netApps, "app")} may connect from other devices.` : `No app may connect from other devices yet. Turn it on for an app under Permissions.`}</li>
               <li>Copy the certificate file (Show file, above) to each device once and let it trust the file. On Windows: open the file, choose Install Certificate, Current User, and the store "Trusted Root Certification Authorities".</li>
               <li>If Windows asks about the firewall, allow private networks. If a device still cannot connect, that is the first thing to check.</li>
-              <li>PatchPilot must be open and unlocked.${ui.state.autolock ? ` It locks after ${ui.state.autolock} minutes without use here, and use from another device does not count.` : ""}</li>
+              <li>PatchPilot must be open. ${ui.state.mcp_keep ? "The MCP server stays available for a while after the app locks" : "The MCP server locks together with the app"}; change that in Settings under Lock the MCP server.</li>
             </ul>
           </div>
         ` : ""}
@@ -1818,6 +1832,153 @@
     `;
   }
 
+  // ---------- Backup dialogs ----------
+  function openExport() {
+    openModal("Export an encrypted backup", "The file holds your stored logins, so it is always encrypted.", `
+      <form id="bxForm" class="form-stack" novalidate>
+        <div><label class="field-label" for="bx_master">Your master passphrase</label>
+          <input id="bx_master" type="password" class="input" autocomplete="off" /></div>
+        <div class="form-grid">
+          <div><label class="field-label" for="bx_pw">New password for this file</label>
+            <input id="bx_pw" type="password" class="input" autocomplete="off" /></div>
+          <div><label class="field-label" for="bx_pw2">Repeat it</label>
+            <input id="bx_pw2" type="password" class="input" autocomplete="off" /></div>
+        </div>
+        <div><label class="field-label" for="bx_dir">Save in folder</label>
+          <input id="bx_dir" class="input mono" value="${esc(ui.state.backup_dir || "")}" spellcheck="false" /></div>
+        <div class="caution-box">Without this password nobody can open the file, not even you. Use at least 12 characters.</div>
+        <div id="bx_err" class="err-text" role="alert"></div>
+        <div class="btn-row" style="justify-content:flex-end;"><button id="bx_go" type="submit" class="btn-acc">Export</button></div>
+      </form>`);
+    $("bxForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const v = (id) => $(id).value;
+      const stop = (id, msg) => { fieldError(id, msg); $(id).focus(); };
+      if (!v("bx_master")) return stop("bx_master", "Enter your master passphrase.");
+      if (v("bx_pw").length < 12) return stop("bx_pw", "Use at least 12 characters.");
+      if (v("bx_pw") !== v("bx_pw2")) return stop("bx_pw2", "The two passwords do not match.");
+      $("bx_err").textContent = "";
+      try {
+        const r = await withBusy($("bx_go"), "Encrypting…", () => api("POST", "/api/backup/export", { master: v("bx_master"), password: v("bx_pw"), folder: v("bx_dir") }));
+        openModal("Backup saved", "", `<div class="form-stack">
+          <div class="info-box"><span class="mono" style="overflow-wrap:anywhere;">${esc(r.path)}</span></div>
+          <p class="row-sub" style="margin:0;">Copy it to another drive or PC. A backup on the same drive is lost together with the drive.</p>
+          <div class="btn-row" style="justify-content:flex-end;"><button class="btn" onclick="PP.showBackup()">Show file</button><button class="btn-acc" onclick="PP.closeModal()">Done</button></div></div>`);
+      } catch (ex) { if ($("bx_err")) $("bx_err").textContent = ex.message; }
+      return undefined;
+    });
+  }
+
+  // fresh: there is no vault yet, so this creates one with a new master passphrase
+  function openImport(fresh = false) {
+    let file = "", seen = null;
+    openModal(fresh ? "Restore from a backup" : "Import a backup", "Choose a .ppbackup file that PatchPilot exported.", `
+      <form id="biForm" class="form-stack" novalidate>
+        <div><label class="field-label" for="bi_file">Backup file</label><input id="bi_file" type="file" accept=".ppbackup" class="input" /></div>
+        <div><label class="field-label" for="bi_pw">Password of this file</label><input id="bi_pw" type="password" class="input" autocomplete="off" /></div>
+        <div id="bi_more" class="form-stack hidden"></div>
+        <div id="bi_err" class="err-text" role="alert"></div>
+        <div class="btn-row" style="justify-content:flex-end;"><button id="bi_go" type="submit" class="btn-acc">Open backup</button></div>
+      </form>`);
+    const again = () => { seen = null; $("bi_more").classList.add("hidden"); $("bi_go").textContent = "Open backup"; $("bi_err").textContent = ""; };
+    $("bi_pw").addEventListener("input", again);
+    $("bi_file").addEventListener("change", again);
+    const read = (f) => new Promise((ok, no) => {
+      const r = new FileReader();
+      r.onload = () => ok(String(r.result).split(",")[1] || "");
+      r.onerror = () => no(new Error("The file could not be read"));
+      r.readAsDataURL(f);
+    });
+    $("biForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const stop = (id, msg) => { fieldError(id, msg); $(id).focus(); };
+      const password = $("bi_pw").value;
+      $("bi_err").textContent = "";
+      try {
+        if (!seen) {
+          const f = $("bi_file").files[0];
+          if (!f) return stop("bi_file", "Choose a backup file.");
+          if (f.size > 30e6) return stop("bi_file", "This is too large to be a PatchPilot backup.");
+          if (!password) return stop("bi_pw", "Enter the password of this file.");
+          file = await read(f);
+          seen = (await withBusy($("bi_go"), "Opening…", () => api("POST", "/api/backup/inspect", { file, password }))).result;
+          const s = seen;
+          $("bi_more").innerHTML = `
+            <div class="info-box">
+              <div class="strong" style="color:inherit;">Made ${fmtDateTime(s.made)}${s.pc ? ` on ${esc(s.pc)}` : ""}</div>
+              <div>${plural(s.hosts.length, "machine")}, ${plural(s.folders, "folder")}, ${plural(s.notes, "note")}</div>
+              <div>AI apps: ${s.apps.length ? esc(s.apps.join(", ")) : "none"}</div>
+            </div>
+            ${fresh ? `
+              <div class="form-grid">
+                <div><label class="field-label" for="bi_m1">New master passphrase</label><input id="bi_m1" type="password" class="input" autocomplete="off" /></div>
+                <div><label class="field-label" for="bi_m2">Repeat it</label><input id="bi_m2" type="password" class="input" autocomplete="off" /></div>
+              </div>
+              <p class="row-sub" style="margin:0;">For the vault on this PC. At least 12 characters; it may differ from the old one.</p>
+            ` : `
+              <fieldset class="fieldset">
+                <legend class="field-label">How to import</legend>
+                <label class="checkbox-label"><input type="radio" name="bi_mode" value="add" checked /><span>Add what is missing here: machines, folders and notes. Nothing here changes.</span></label>
+                <label class="checkbox-label"><input type="radio" name="bi_mode" value="replace" /><span>Replace everything here with the backup, also AI apps and settings. Your master passphrase stays.</span></label>
+              </fieldset>
+            `}
+            ${s.apps.length ? `<p class="row-sub" style="margin:0;">AI apps on another PC have to be connected again there.</p>` : ""}`;
+          $("bi_more").classList.remove("hidden");
+          $("bi_go").textContent = fresh ? "Restore" : "Import";
+          ($("bi_m1") || $("bi_go")).focus();
+          return undefined;
+        }
+        const body = { file, password, mode: "replace" };
+        if (fresh) {
+          if ($("bi_m1").value.length < 12) return stop("bi_m1", "Use at least 12 characters.");
+          if ($("bi_m1").value !== $("bi_m2").value) return stop("bi_m2", "The two passphrases do not match.");
+          body.new_master = $("bi_m1").value;
+        } else body.mode = document.querySelector("input[name=bi_mode]:checked").value;
+        const n = (ui.state.hosts || []).length;
+        if (!fresh && body.mode === "replace" && $("bi_go").dataset.sure !== "1") {
+          $("bi_go").dataset.sure = "1";
+          $("bi_go").textContent = "Yes, replace everything";
+          $("bi_err").textContent = `This removes the ${plural(n, "machine")} stored here now. A copy of the vault is kept beside it.`;
+          return undefined;
+        }
+        const r = (await withBusy($("bi_go"), "Importing…", () => api("POST", "/api/backup/import", body))).result;
+        closeModal();
+        if (fresh) { const el = $("authLayer"); el.dataset.mode = ""; el.innerHTML = ""; }
+        toast(`${plural(r.added, "machine")} imported${r.skipped.length ? `, ${r.skipped.length} already here` : ""}`);
+      } catch (ex) { if ($("bi_err")) $("bi_err").textContent = ex.message; else toast(ex.message, "bad"); }
+      return undefined;
+    });
+    $("biForm").addEventListener("change", (e) => { if (e.target.name === "bi_mode") { delete $("bi_go").dataset.sure; $("bi_go").textContent = "Import"; $("bi_err").textContent = ""; } });
+  }
+
+  // Which devices may reach the MCP server; also turns the access on
+  function openNetwork() {
+    const mcp = ui.state.mcp || {};
+    openModal(mcp.lan ? "Allowed devices" : "Use from other devices", "Only these addresses can reach the MCP server. This PC always can.", `
+      <form id="nwForm" class="form-stack" novalidate>
+        <div><label class="field-label" for="nw_list">Allowed addresses</label>
+          <textarea id="nw_list" class="textarea mono" spellcheck="false" placeholder="10.0.0.8">${esc((mcp.allow || []).join("\n"))}</textarea>
+          <div class="field-hint">One per line. Write 10.0.0.8 for one device, or 10.0.0.0/24 for a whole network. Give the device a fixed address in your router, so it does not change.</div></div>
+        <label class="checkbox-label"><input id="nw_silent" type="checkbox" checked /><span>Give everyone else no answer at all, so a port scan finds nothing. This sets Windows Firewall rules; Windows asks for administrator approval.</span></label>
+        <p class="row-sub" style="margin:0;">Allowed devices still need a token that may be used from other devices, and must trust PatchPilot's certificate once.</p>
+        <div id="nw_err" class="err-text" role="alert"></div>
+        <div class="btn-row" style="justify-content:flex-end;"><button id="nw_go" type="submit" class="btn-acc">${mcp.lan ? "Save" : "Turn on"}</button></div>
+      </form>`);
+    $("nwForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const allow = $("nw_list").value.split(/[\s,;]+/).filter(Boolean);
+      if (!allow.length) { fieldError("nw_list", "Enter at least one address."); $("nw_list").focus(); return; }
+      $("nw_err").textContent = "";
+      try {
+        await withBusy($("nw_go"), $("nw_silent").checked ? "Answer Windows…" : "Saving…", () => api("POST", "/api/mcp/network", { enabled: true, allow, silent: $("nw_silent").checked }));
+        closeModal();
+        toast("Only the allowed addresses can reach the MCP server");
+      } catch (ex) { if ($("nw_err")) $("nw_err").textContent = ex.message; else toast(ex.message, "bad"); }
+    });
+  }
+
+  const KEEP = [[0, "Together with the app"], [30, "30 minutes after the app"], [60, "1 hour after the app"], [240, "4 hours after the app"], [480, "8 hours after the app"], [1440, "1 day after the app"], [10080, "7 days after the app"], [-1, "Only when PatchPilot closes"]];
+
   // ---------- 6. SETTINGS ----------
   function viewSettings() {
     const st = ui.state;
@@ -1858,12 +2019,23 @@
           </div>
           <div class="list-row wrap">
             <div class="row-text">
-              <div class="row-title">Lock automatically</div>
-              <div class="row-sub">When you have not used PatchPilot for this long. Running work is finished first.</div>
+              <div class="row-title">Lock the app automatically</div>
+              <div class="row-sub">When you have not used PatchPilot for this long. Opening it again needs your master passphrase.</div>
             </div>
             <div class="seg" role="group" aria-label="Lock automatically after">
               ${[15, 30, 60, 0].map((m) => `<button class="${st.autolock === m ? "active" : ""} ${m === 0 ? "risky" : ""}" aria-pressed="${st.autolock === m}" onclick="PP.setAutolock(${m})">${m === 0 ? "Never" : `${m} min`}</button>`).join("")}
             </div>
+          </div>
+          <div class="list-row wrap">
+            <div class="row-text" style="flex:1 1 260px;">
+              <div class="row-title" id="keepLabel">Lock the MCP server</div>
+              <div class="row-sub">${st.mcp_keep
+                ? "AI apps go on working while this window is locked. Requests that ask you wait until you unlock it. Running work is finished before the MCP server locks."
+                : "The MCP server locks together with the app, so AI apps stop working then. Running work is finished first."}</div>
+            </div>
+            <select class="select" style="width:auto;" aria-labelledby="keepLabel" onchange="PP.setKeep(Number(this.value), this)">
+              ${KEEP.map(([m, lbl]) => `<option value="${m}" ${st.mcp_keep === m ? "selected" : ""}>${lbl}</option>`).join("")}
+            </select>
           </div>
           <div class="list-row">
             <div class="row-text">
@@ -1878,6 +2050,18 @@
               <div class="row-sub mono">${esc(st.log_path)}</div>
             </div>
             <button class="btn sm" onclick="PP.openLogFile()">Open</button>
+          </div>
+        </div>
+        <div class="card" data-key="backup">
+          <div class="list-row wrap">
+            <div class="row-text" style="flex:1 1 260px;">
+              <div class="row-title">Backup</div>
+              <div class="row-sub">Save machines, logins, folders, notes, AI apps and settings to one encrypted file, or bring them in from another PC. Only PatchPilot can open the file, and only with its password.</div>
+            </div>
+            <div class="row-right">
+              <button class="btn sm" onclick="PP.exportBackup()">Export</button>
+              <button class="btn sm" onclick="PP.importBackup()">Import</button>
+            </div>
           </div>
         </div>
         <div class="card card-pad" data-key="keys">
@@ -2255,6 +2439,11 @@
   }
 
   const WINDOWS_SETUP = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0\nSet-Service sshd -StartupType Automatic\nStart-Service sshd";
+  const WINRM_SETUP = "Enable-PSRemoting -Force -SkipNetworkProfileCheck\nif (-not (Get-ChildItem WSMan:\\localhost\\Listener | Where-Object Keys -contains 'Transport=HTTPS')) { $c = New-SelfSignedCertificate -DnsName $env:COMPUTERNAME -CertStoreLocation Cert:\\LocalMachine\\My -NotAfter (Get-Date).AddYears(10); New-Item WSMan:\\localhost\\Listener -Transport HTTPS -Address * -CertificateThumbPrint $c.Thumbprint -Force }\nNew-NetFirewallRule -DisplayName 'WinRM HTTPS for PatchPilot' -Direction Inbound -Protocol TCP -LocalPort 5986 -Action Allow -RemoteAddress 10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+  const WINDOWS_WAYS = {
+    ssh: { port: 22, setup: WINDOWS_SETUP, text: "PatchPilot connects over SSH, which Windows includes but does not switch on. Open PowerShell as administrator on that PC and run:" },
+    winrm: { port: 5986, setup: WINRM_SETUP, text: "PatchPilot connects over WinRM, Windows' own remote management, encrypted on port 5986. Open Windows PowerShell as administrator on that PC and run:" },
+  };
   const folderSelect = (id, current) => `
     <label class="field-label" for="${id}">Folder</label>
     <select id="${id}" class="select"><option value="">No folder</option>${(ui.state.groups || []).map((g) => `<option value="${esc(g)}" ${g === current ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>`;
@@ -2280,9 +2469,17 @@
           ${howTo ? `<div class="info-box">${esc(howTo)}</div>` : ""}
           ${isWindows ? `
             <div class="card card-pad form-stack" style="gap:8px;">
+              <div>
+                <label class="field-label" for="ah_conn">Connect with</label>
+                <select id="ah_conn" class="select">
+                  <option value="ssh">SSH: can switch from your password to a key</option>
+                  <option value="winrm">WinRM: often already on in companies and on servers</option>
+                </select>
+              </div>
               <div class="strong">Prepare that PC once</div>
-              <div class="row-sub">PatchPilot connects over SSH, which Windows includes but does not switch on. Open PowerShell as administrator on that PC and run:</div>
-              <pre class="code-box" tabindex="0">${esc(WINDOWS_SETUP)}</pre>
+              <div id="ah_waytext" class="row-sub">${WINDOWS_WAYS.ssh.text}</div>
+              <pre id="ah_setup" class="code-box" tabindex="0">${esc(WINDOWS_SETUP)}</pre>
+              <div id="ah_http" class="row-sub hidden">If that PC already answers on port 5985, skip this and enter 5985 below. Messages are encrypted there too.</div>
               <div class="btn-row"><button type="button" id="ah_copysetup" class="btn sm">Copy commands</button><span class="row-sub">Use an administrator account and its password. A PIN does not work.</span></div>
             </div>
           ` : ""}
@@ -2303,7 +2500,7 @@
                 <input id="ah_user" class="input" value="${isWindows ? "" : t.kind === "mikrotik" || t.kind === "pfsense" ? "admin" : "root"}" autocomplete="off" spellcheck="false" />
               </div>
               <div>
-                <label class="field-label" for="ah_port">SSH port</label>
+                <label class="field-label" for="ah_port" id="ah_portlabel">SSH port</label>
                 <input id="ah_port" type="number" min="1" max="65535" class="input" value="22" />
               </div>
             </div>
@@ -2313,7 +2510,7 @@
             <input id="ah_pw" type="password" class="input" autocomplete="off" />
           </div>
           ${!isPortainer ? `
-            <div>
+            <div id="ah_keyrow">
               <label class="field-label" for="ah_keyfile">Or an SSH private key file</label>
               <input id="ah_keyfile" type="file" class="input" />
             </div>
@@ -2346,7 +2543,19 @@
     );
     trackDirty("addHostForm");
     $("ah_back").addEventListener("click", openAddMachine);
-    $("ah_copysetup")?.addEventListener("click", () => copyText(WINDOWS_SETUP, "Commands copied"));
+    const conn = () => $("ah_conn")?.value || "ssh";
+    $("ah_copysetup")?.addEventListener("click", () => copyText(WINDOWS_WAYS[conn()].setup, "Commands copied"));
+    $("ah_conn")?.addEventListener("change", () => {
+      const way = WINDOWS_WAYS[conn()], rm = conn() === "winrm";
+      $("ah_waytext").textContent = way.text;
+      $("ah_setup").textContent = way.setup;
+      $("ah_port").value = way.port;
+      $("ah_portlabel").textContent = rm ? "WinRM port" : "SSH port";
+      $("ah_http").classList.toggle("hidden", !rm);
+      $("ah_keyrow").classList.toggle("hidden", rm);
+      $("ah_adopt_row").classList.toggle("hidden", rm || Boolean(keyPem));
+      $("ah_msg").innerHTML = "";
+    });
     wireKeyFile("ah_keyfile", (pem) => {
       keyPem = pem;
       $("ah_adopt_row").classList.toggle("hidden", Boolean(pem) || ownKeys);    // a key is already in use, nothing to replace
@@ -2356,15 +2565,16 @@
     const collectPayload = () => ({
       type_id: t.id,
       kind: t.kind,
+      conn: conn(),
       name: $("ah_name").value.trim(),
       address: $("ah_addr").value.trim(),
       user: $("ah_user")?.value.trim() || (isWindows ? "" : "root"),
       group: $("ah_group")?.value || "",
       port: Number($("ah_port")?.value || 22),
       password: $("ah_pw").value || "",
-      key_pem: keyPem || "",
+      key_pem: conn() === "winrm" ? "" : keyPem || "",
       notes: $("ah_notes")?.value.trim() || "",
-      adopt_key: !keyPem && Boolean($("ah_adopt")?.checked),
+      adopt_key: conn() !== "winrm" && !keyPem && Boolean($("ah_adopt")?.checked),
       tls_insecure: Boolean($("ah_tls")?.checked),
     });
 
@@ -2376,7 +2586,7 @@
       else if (isPortainer && !/^https?:\/\/.+/i.test(p.address)) errors.push(["ah_addr", "Start the address with https:// or http://."]);
       if (isWindows && !p.user) errors.push(["ah_user", "Enter the name of an administrator on that PC."]);
       if (!isPortainer) errors.push(...portError("ah_port"));
-      if (!p.password && !p.key_pem) errors.push(["ah_pw", isPortainer ? "Enter the API key." : "Enter the password, or choose a key file below."]);
+      if (!p.password && !p.key_pem) errors.push(["ah_pw", isPortainer ? "Enter the API key." : p.conn === "winrm" ? "Enter the Windows password." : "Enter the password, or choose a key file below."]);
       return errors;
     };
 
@@ -2432,20 +2642,25 @@
               </div>
               ${!isPortainer ? `
                 <div>
-                  <label class="field-label" for="eh_port">SSH port</label>
+                  <label class="field-label" for="eh_port">${h.kind === "windows" ? "Port" : "SSH port"}</label>
                   <input id="eh_port" type="number" min="1" max="65535" class="input" value="${esc(h.port || 22)}" />
                 </div>
               ` : ""}
             </div>
             ${!isPortainer ? `
+              ${h.kind === "windows" ? `
+                <div>
+                  <label class="field-label" for="eh_conn">Connect with</label>
+                  <select id="eh_conn" class="select"><option value="ssh" ${h.conn !== "winrm" ? "selected" : ""}>SSH</option><option value="winrm" ${h.conn === "winrm" ? "selected" : ""}>WinRM</option></select>
+                </div>` : ""}
               <div class="field-hint" style="margin-top:-6px;">Changing the address or port also clears the pinned identity key. The next connection pins the new one.</div>
               <div>
-                <label class="field-label" for="eh_user">SSH user</label>
+                <label class="field-label" for="eh_user">${h.kind === "windows" ? "Windows user name" : "SSH user"}</label>
                 <input id="eh_user" class="input" value="${esc(h.user || "root")}" autocomplete="off" spellcheck="false" />
               </div>
             ` : ""}
             <div>
-              <label class="field-label" for="eh_pw">New ${isPortainer ? "API key" : "SSH password"} (optional)</label>
+              <label class="field-label" for="eh_pw">New ${isPortainer ? "API key" : h.kind === "windows" ? "Windows password" : "SSH password"} (optional)</label>
               <input id="eh_pw" type="password" class="input" autocomplete="off" />
             </div>
             ${!isPortainer ? `
@@ -2483,6 +2698,7 @@
     );
     trackDirty("editHostForm");
     wireKeyFile("eh_keyfile", (pem) => { keyPem = pem; });
+    $("eh_conn")?.addEventListener("change", (e) => { $("eh_port").value = WINDOWS_WAYS[e.target.value].port; });
     let picked = MACHINE_ICONS[h.icon] ? h.icon : "";
     $("eh_icons").addEventListener("click", (e) => {
       const b = e.target.closest("[data-icon]");
@@ -2503,6 +2719,7 @@
           errors.push(...portError("eh_port"));
           payload.user = $("eh_user").value.trim() || "root";
           payload.port = Number($("eh_port").value || 22);
+          if ($("eh_conn")) payload.conn = $("eh_conn").value;
         }
         if (!showFieldErrors(errors)) return;
         const pw = $("eh_pw").value;
@@ -2984,13 +3201,21 @@
         toast(on ? "Other devices can now reach the MCP server" : "Only this PC can reach the MCP server now");
       };
       if (!on) return attempt(run);
-      openConfirm(
-        "Open PatchPilot to your network?",
-        "Devices on your local network can then reach the MCP server. Only apps whose token you allow for other devices get in; connections from the internet are turned away.\n\nWindows may ask about the firewall: allow private networks.\n\nThe connection is encrypted. Each device must trust PatchPilot's certificate once; the steps appear after you turn this on.",
-        "Turn on",
-        false,
-        run
-      );
+      openNetwork();
+      return undefined;
+    },
+    editNetwork() { openNetwork(); },
+    exportBackup() { openExport(); },
+    importBackup() { openImport(); },
+    showBackup() { return attempt(() => api("POST", "/api/backup/show")); },
+    setKeep(mins, sel) {
+      const run = async () => {
+        await api("POST", "/api/settings", { mcp_keep: mins });
+        toast(mins ? "Saved. The app and the MCP server now lock separately" : "Saved. The app and the MCP server lock together");
+      };
+      if (!mins) return attempt(run);
+      sel.value = String(ui.state.mcp_keep || 0);      // shows the new choice once it is confirmed
+      openConfirm("Keep the MCP server open longer?", "When the app locks, this window needs your master passphrase, but the vault stays open in this PC's memory so AI apps can go on working.\n\nApps can then do whatever their permissions allow without you. Anything set to Ask me waits until you unlock.", "Save", false, run);
       return undefined;
     },
     setHttp(on, btn) {
@@ -3090,7 +3315,7 @@
         toast(mins === 0 ? "PatchPilot no longer locks by itself" : `Locks after ${mins} minutes without activity`);
       };
       if (mins !== 0) return attempt(run);
-      openConfirm("Never lock automatically?", "The vault stays open until you lock it or close PatchPilot. Anyone at this PC could use it, and AI apps keep their access.", "Never lock", true, run);
+      openConfirm("Never lock automatically?", "PatchPilot stays open until you lock it or close it. Anyone at this PC could use it, and AI apps keep their access.", "Never lock", true, run);
       return undefined;
     },
     lockVault() {
@@ -3098,6 +3323,7 @@
         ui.lockedByUser = true;
         await api("POST", "/api/vault/lock");
       };
+      if (ui.state?.mcp_keep && ui.state.mcp?.enabled !== false) return attempt(run);      // only the window locks, connections stay open
       const active = (ui.state?.hosts || []).filter((h) => Object.values(WORKING).includes(hostJob(h))).map((h) => h.name);
       if (!active.length) return attempt(run);
       openConfirm("Lock while work is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of a patch, reboot or command. That can leave updates half installed.`, "Lock anyway", true, run);

@@ -66,6 +66,7 @@ class CloseGuard:
         names = [] if self.force else self.ctrl.running_requests()
         if not names:
             return True
+        if self.ctrl.app_locked: names = ["one of your machines"]      # no names on a locked screen
         threading.Thread(target=self._ask, args=(names,), daemon=True).start()
         return False
 
@@ -192,6 +193,10 @@ PAGE_CHECK = """(function () {
   check("folder", function () { PP.go("machines"); PP.newFolder(); }, "#folderName");
   check("add machine types", function () { PP.closeModal(); PP.openAddMachine(); document.querySelector("[data-cat=windows]").click(); }, "[data-type=windows-pc]");
   check("add machine", function () { PP.openAddMachineStep2("debian"); }, "#addHostForm");
+  check("add windows over winrm", function () { PP.closeModal(); PP.openAddMachineStep2("windows-pc"); var c = document.getElementById("ah_conn"); c.value = "winrm"; c.dispatchEvent(new Event("change")); if (document.getElementById("ah_port").value !== "5986") throw new Error("port"); }, "#ah_setup");
+  check("export", function () { PP.closeModal(); PP.exportBackup(); }, "#bx_pw2");
+  check("import", function () { PP.importBackup(); }, "#bi_file");
+  check("allowed devices", function () { PP.setNetwork(true); }, "#nw_list");
   check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
   check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");
   check("permissions", function () { PP.closeModal(); PP.go("ai"); document.querySelector("[aria-label='Permissions of demo-app']").click(); }, "#permBox [data-perm=command]");
@@ -250,6 +255,8 @@ def smoke():
     ctrl = None
     ui_srv = None
     try:
+        from . import winrm
+        winrm.self_check()                       # its parts must be inside the .exe
         tmp = tempfile.mkdtemp(prefix="pp-smoke-")
         ctrl = ui_server.AppController(vault_path=os.path.join(tmp, "v.pp"), appdir=tmp, smoke=True, enable_timers=False)
         ctrl.create_vault("smoke-test-passphrase")

@@ -222,7 +222,7 @@ def test_mcp_switch(tmp_path):
         assert mcp_server.self_test(url, tok, ca=ca)[0]
         c.set_mcp(False)
         assert not mcp_server.self_test(url, tok, timeout=3, ca=ca)[0] and c.get_state()["mcp"]["enabled"] is False
-        c.set_network(True); assert c.srv is None                                                   # the network switch does not bring it back
+        c.set_network(True, ["10.0.0.8"]); assert c.srv is None                                                   # the network switch does not bring it back
         c.lock(); c.unlock_vault("correct horse battery"); assert c.srv is None                     # nor does unlocking
         c.set_network(False); c.set_mcp(True)
         assert c.srv.url == url and mcp_server.self_test(url, tok, ca=ca)[0] and c.get_state()["mcp"]["enabled"]

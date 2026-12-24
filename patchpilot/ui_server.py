@@ -6,16 +6,17 @@ Security guarantees:
 - Host and Origin headers are strictly validated against 127.0.0.1:<port> to block DNS rebinding and CSRF.
 - Host passwords and SSH private keys are write-only and NEVER serialized in any API response.
 """
-import asyncio, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
+import asyncio, base64, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, certs, engine, mcp_server, scan, ssh, theme
+from . import __version__, backup, certs, engine, firewall, mcp_server, scan, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
 APPDIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
 VAULT_PATH = os.path.join(APPDIR, "vault.pp")
 LOG_PATH = os.path.join(APPDIR, "patchpilot.log")
+MCP_KEEP = (0, 30, 60, 240, 480, 1440, 10080, -1)     # minutes the MCP server stays after the app locks; 0 = locks with it, -1 = until closed
 APPROVAL_TTL = 900
 AUTO_SCAN_HOURS = 6
 
@@ -35,8 +36,8 @@ TYPES = [
     {"id": "arch", "kind": "arch", "cat": "linux", "icon": "server", "title": "Arch Linux", "desc": "Also Manjaro and EndeavourOS (pacman)"},
     {"id": "opensuse", "kind": "suse", "cat": "linux", "icon": "server", "title": "openSUSE", "desc": "Leap or Tumbleweed (zypper)"},
     {"id": "alpine", "kind": "alpine", "cat": "linux", "icon": "server", "title": "Alpine Linux", "desc": "Small servers and containers (apk)"},
-    {"id": "windows-pc", "kind": "windows", "cat": "windows", "icon": "desktop", "title": "Windows 10 or 11", "desc": "Windows Update and winget apps, over SSH"},
-    {"id": "windows-server", "kind": "windows", "cat": "windows", "icon": "server", "title": "Windows Server", "desc": "2019 or newer, over SSH"},
+    {"id": "windows-pc", "kind": "windows", "cat": "windows", "icon": "desktop", "title": "Windows 10 or 11", "desc": "Windows Update and winget apps, over SSH or WinRM"},
+    {"id": "windows-server", "kind": "windows", "cat": "windows", "icon": "server", "title": "Windows Server", "desc": "2019 or newer, over SSH or WinRM"},
     {"id": "openwrt", "kind": "openwrt", "cat": "network", "icon": "router", "title": "OpenWrt router", "desc": "Packages (apk or opkg) and new OpenWrt releases"},
     {"id": "opnsense", "kind": "opnsense", "cat": "network", "icon": "shield", "title": "OPNsense", "desc": "Firewall. Checks and installs its updates"},
     {"id": "mikrotik", "kind": "mikrotik", "cat": "network", "icon": "router", "title": "MikroTik RouterOS", "desc": "Version 7. Checks and installs RouterOS"},
@@ -100,6 +101,17 @@ def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
     return out
 
 
+def downloads_dir():
+    """The user's Downloads folder, also when it was moved to another drive."""
+    if os.name == "nt":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+                return os.path.expandvars(winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")[0])
+        except OSError: pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
+
+
 def _free_local_port():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -118,6 +130,10 @@ class AppController:
         self.v = Vault(self.vault_path)
         self.srv = None                          # the MCP server (HTTPS)
         self.http = None                         # the same over plain HTTP, this PC only, for apps connected before v0.13
+        self._fw = (0, "")                       # (when looked up, state of the Windows Firewall rules)
+        self.app_locked = False                  # the window asks for the passphrase while the MCP server goes on (vault still open)
+        self.app_locked_at = 0
+        self.last_backup = ""
         self._trust = (0, False)                 # (when looked up, whether Windows trusts our certificate)
         self._lock = threading.RLock()
         self._lh = False
@@ -197,6 +213,10 @@ class AppController:
                 self.settings["lan"] = False
                 self.add_log("*", "warn", "use from other devices was turned off: it now needs HTTPS and PatchPilot's certificate on those devices")
             self.save_settings()
+        if self.settings.get("lan") and not self.settings.get("allow"):       # switched on before there was a list
+            self.settings["lan"] = False
+            self.add_log("*", "warn", "use from other devices was turned off: choose which addresses may connect, then turn it on again")
+            self.save_settings()
         if self.srv is None and self.settings.get("mcp", True):
             self._serve()
             threading.Thread(target=self._wait_servers, daemon=True).start()
@@ -205,7 +225,7 @@ class AppController:
             threading.Thread(target=self._auto_scan_loop, daemon=True).start()
 
     def _serve(self, port=mcp_server.TLS_PORT):
-        self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(self.settings.get("lan", False)), tls=True)
+        self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(self.settings.get("lan", False)), tls=True, allow=self.settings.get("allow", []))
         if not self.srv.error:
             try: certs.publish(self.appdir, self.srv.url, self.srv.ca)
             except OSError: log.exception("could not write the certificate file")
@@ -253,12 +273,28 @@ class AppController:
         if os.name == "nt": subprocess.Popen(f'explorer /select,"{path}"')
         return path
 
-    def set_network(self, on: bool):
-        """Open the MCP server to the local network, or close it to this PC only. Restarts just that server, on the same port."""
+    def firewall_state(self):
+        when, state = self._fw
+        if time.time() - when > 5:
+            state = firewall.status(getattr(self.srv, "port", mcp_server.TLS_PORT), self.settings.get("allow", []))
+            self._fw = (time.time(), state)
+        return state
+
+    def set_network(self, on: bool, allow=None, silent=False):
+        """Open the MCP server to the addresses in allow, or close it to this PC only. Restarts just that server, on the same port.
+        silent: first make Windows Firewall ignore everybody else; if that fails, nothing is opened."""
         with self._net_lock:
-            self.settings["lan"] = bool(on)
+            allow = firewall.parse(self.settings.get("allow", []) if allow is None else allow)
+            if on and not allow:
+                raise VaultError("Enter at least one address that may connect")
+            if on and silent:
+                try: firewall.apply(getattr(self.srv, "port", mcp_server.TLS_PORT), allow)
+                finally: self._fw = (0, "")
+            same = allow == self.settings.get("allow", []) or not on
+            self.settings["allow"], self.settings["lan"] = allow, bool(on)
             self.save_settings()
-            if self.srv is None or getattr(self.srv, "lan", False) == bool(on) and not self.srv.error:
+            self._fw = (0, "")
+            if self.srv is None or getattr(self.srv, "lan", False) == bool(on) and same and not self.srv.error:
                 return
             port = getattr(self.srv, "port", mcp_server.TLS_PORT)
             mcp_server.stop(self.srv)
@@ -268,7 +304,7 @@ class AppController:
         if self.srv.error:
             raise VaultError(f"The MCP server did not restart: {self.srv.error}")
         self.add_log("*", "warn" if on else "info",
-                     "MCP server is open to the local network" if on else "MCP server is reachable from this PC only")
+                     f"MCP server is open to {', '.join(allow)}" if on else "MCP server is reachable from this PC only")
 
     def set_mcp(self, on: bool):
         """Turn the whole MCP server on or off. Off means no app can connect at all, not even from this PC. Tokens are kept."""
@@ -299,8 +335,7 @@ class AppController:
     def _watchdog_loop(self):
         while not self._stop.wait(15):
             try:
-                if self._autolock_due(time.time()):
-                    self.lock()
+                self._lock_check(time.time())
             except Exception:
                 log.exception("auto-lock check failed")
             try:
@@ -341,6 +376,28 @@ class AppController:
             return False
         return now - self._work_seen >= 10       # one more check, so the rescan after a patch has time to start
 
+    @property
+    def locked(self):
+        """Is the window locked? The MCP server may still be available."""
+        return self.v.locked or self.app_locked
+
+    def _keep(self):
+        """Minutes the MCP server outlives the app's lock; 0 = not at all, -1 = until PatchPilot is closed."""
+        return int(self.settings.get("mcp_keep", 0)) if self.settings.get("mcp", True) else 0
+
+    def _lock_check(self, now):
+        if self.app_locked:
+            keep = self._keep()
+            if keep >= 0 and now - self.app_locked_at >= keep * 60:
+                if not self._patch_running(): self.lock(everything=True)
+                elif not self._lock_waiting:
+                    self._lock_waiting = True
+                    self.add_log("*", "warn", "locking the MCP server is waiting for running work to finish")
+        elif self._keep() and not self.v.locked:     # connections stay open, so running work is no reason to wait
+            mins = int(self.settings.get("autolock", 30))
+            if mins > 0 and now - self.last_active > mins * 60: self.lock()
+        elif self._autolock_due(now): self.lock()
+
     def _auto_scan_loop(self):
         if self._stop.wait(60):
             return
@@ -371,13 +428,27 @@ class AppController:
         self.add_log("*", "info", "vault created and unlocked")
 
     def unlock_vault(self, pw: str):
+        if self.app_locked and not self.v.locked:
+            if not self.v.check(pw): raise VaultError("wrong passphrase or corrupt vault")
+            self.touch()
+            self.app_locked = False
+            self.add_log("*", "info", "app unlocked")
+            return
         self.v.unlock(pw)
         engine.fail_interrupted(self.v)
         self.touch()
         self.start_mcp()
         self.add_log("*", "info", "vault unlocked")
 
-    def lock(self):
+    def lock(self, everything=False):
+        """Lock the window. The vault closes with it, and with that the MCP server, unless the owner lets the MCP server stay longer."""
+        if not everything and self._keep() and not self.v.locked:
+            if not self.app_locked:
+                self.app_locked, self.app_locked_at = True, time.time()
+                self._lock_waiting = False
+                self.add_log("*", "info", "app locked; the MCP server stays available")
+            return
+        self.app_locked = self._lock_waiting = False
         if not self.v.locked:
             self.v.lock_now()
             ssh.close_all()
@@ -387,6 +458,51 @@ class AppController:
                 self.scan_errors = {}
             log.info("vault locked")
             self.add_log("*", "warn", "vault locked; MCP requests now return HTTP 503")
+
+    # ---------- Backup
+    def export_backup(self, master, pw, folder):
+        """Write an encrypted backup. It holds every stored login, so the master passphrase is asked for again."""
+        self.require_unlocked()
+        if not self.v.check(master): raise VaultError("That is not your master passphrase")
+        folder = os.path.abspath(os.path.expandvars((folder or "").strip() or downloads_dir()))
+        if not os.path.isdir(folder): raise VaultError(f"There is no folder {folder}")
+        blob = backup.pack(self.v, self.settings, pw, certs.pc_name(), __version__)
+        path = os.path.join(folder, f"PatchPilot-{certs.pc_name()}-{time.strftime('%Y-%m-%d-%H%M%S')}.ppbackup")
+        try:
+            with open(path, "xb") as f: f.write(blob)
+        except OSError as e: raise VaultError(f"The backup could not be written: {e.strerror}") from None
+        self.last_backup = path
+        self.v.log("encrypted backup exported")
+        return path
+
+    def show_backup(self):
+        if self.last_backup and os.name == "nt": subprocess.Popen(f'explorer /select,"{self.last_backup}"')
+
+    def import_backup(self, blob, pw, mode, new_master=""):
+        """mode "replace" or "add". Without a vault (a new PC) this creates one, protected by new_master."""
+        b = backup.unpack(blob, pw)
+        fresh = not os.path.exists(self.vault_path)
+        if fresh: self.create_vault(new_master); mode = "replace"
+        self.require_unlocked()
+        if self.running_requests(): raise VaultError("Wait until the running patch, reboot or command has finished")
+        if mode not in ("replace", "add"): raise VaultError("Choose how to import")
+        ssh.close_all()
+        res = backup.replace(self.v, b) if mode == "replace" else backup.merge(self.v, b)
+        if mode == "replace":
+            self.update_settings(b.get("settings", {}))
+            try: self.settings["allow"] = firewall.parse(b.get("settings", {}).get("allow", []))
+            except VaultError: self.settings["allow"] = []
+            self.settings["onboarded"] = True
+            if fresh: self.settings["lan"] = False
+            if not self.settings["allow"]: self.settings["lan"] = False
+            self.save_settings()
+            with self._lock: self.snaprows, self.snap_status, self.scan_errors = [], "", {}
+            with self._net_lock:
+                if self.srv is not None:         # the certificate and the list may be different ones now
+                    port = getattr(self.srv, "port", mcp_server.TLS_PORT)
+                    mcp_server.stop(self.srv); self._serve(port); self._wait_servers()
+                self._trust = self._fw = (0, "")
+        return res
 
     def require_unlocked(self):
         if self.v.locked:
@@ -419,7 +535,7 @@ class AppController:
     def get_state(self, since_log_seq=0):
         enabled = bool(self.settings.get("mcp", True))
         mcp_info = {"enabled": enabled, "running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": [],
-                    "trusted": False, "http": bool(self.settings.get("http", False)), "http_url": "", "http_error": None}
+                    "allow": [], "firewall": "", "trusted": False, "http": bool(self.settings.get("http", False)), "http_url": "", "http_error": None}
         if self.srv is not None:
             mcp_info = {
                 "enabled": enabled,
@@ -428,6 +544,8 @@ class AppController:
                 "error": self.srv.error,
                 "lan": bool(self.settings.get("lan", False)),
                 "lan_urls": self.lan_urls(),
+                "allow": [] if self.locked else self.settings.get("allow", []),
+                "firewall": self.firewall_state() if self.settings.get("lan") else "",
                 "trusted": self.trusted(),
                 "http": bool(self.settings.get("http", False)),
                 "http_url": getattr(self.http, "url", ""),
@@ -443,10 +561,16 @@ class AppController:
             snap_status = self.snap_status
             scanning = set(self.scanning)
             scan_errors = dict(self.scan_errors)
+        if self.locked:                          # nothing about machines or work for somebody without the passphrase; it follows after unlocking
+            logs, log_seq, busy_list = [], since_log_seq, []
 
         base = {
             "version": __version__,
-            "locked": self.v.locked,
+            "locked": self.locked,
+            "mcp_open": self.app_locked,         # locked window, MCP server still available
+            "mcp_until": (self.app_locked_at + self._keep() * 60 if self._keep() > 0 else 0) if self.app_locked else 0,
+            "mcp_keep": int(self.settings.get("mcp_keep", 0)),
+            "backup_dir": downloads_dir(),
             "vault_exists": os.path.exists(self.vault_path),
             "onboarded": bool(self.settings.get("onboarded", False)),
             "theme": self.settings.get("theme", "dark"),
@@ -459,14 +583,14 @@ class AppController:
             "categories": CATEGORIES,
             "busy": busy_list,
             "work_seq": work_seq,
-            "jobs": [] if self.v.locked else self.v.jobs.public(),
+            "jobs": [] if self.locked else self.v.jobs.public(),
             "work_view": self.settings.get("work_view", "hacker"),
             "sidebar_mini": bool(self.settings.get("sidebar_mini", False)),
             "split_view": bool(self.settings.get("split_view", True)),
             "log_seq": log_seq,
             "logs": logs,
         }
-        if self.v.locked:
+        if self.locked:
             return base
 
         now = time.time()
@@ -491,6 +615,7 @@ class AppController:
                     "parent": ex.get("parent"),
                     "vmid": ex.get("vmid"),
                     "via": ex.get("via"),
+                    "conn": ex.get("conn") or "ssh",
                     "snapshot": bool(ex.get("snapshot", True)) if ex.get("parent") else False,
                     "tls_insecure": bool(ex.get("tls_insecure", False)),
                     "last_scan": h.get("last_scan"),
@@ -599,6 +724,9 @@ class AppController:
         if "autolock" in data:
             self.settings["autolock"] = max(0, min(240, int(data["autolock"])))
             changed = True
+        if data.get("mcp_keep") in MCP_KEEP and not isinstance(data["mcp_keep"], bool):
+            self.settings["mcp_keep"] = data["mcp_keep"]
+            changed = True
         if "onboarded" in data:
             self.settings["onboarded"] = bool(data["onboarded"])
             changed = True
@@ -625,6 +753,9 @@ class AppController:
         notes = (data.get("notes") or "").strip()
         extra = {"label": tid} if (type_meta and tid != kind) else {}
         if type_meta: extra["type"] = tid
+        if data.get("conn") == "winrm" and kind == "windows":
+            if not password: raise VaultError("WinRM needs the Windows password")
+            extra["conn"], key_pem = "winrm", None
         if data.get("group"):
             if data["group"] not in self.v.data["groups"]: raise VaultError("Unknown folder")
             extra["group"] = data["group"]
@@ -633,7 +764,7 @@ class AppController:
         self.v.add_host(name, addr, kind, user, port, password, key_pem, notes, extra=extra)
         self.v.log(f"host added: {name} ({kind})")
         if data.get("scan_now", True):
-            adopt = bool(data.get("adopt_key")) and not key_pem and kind != "portainer" and kind not in engine.routers.NO_KEY_SWITCH
+            adopt = bool(data.get("adopt_key")) and not key_pem and extra.get("conn") != "winrm" and kind != "portainer" and kind not in engine.routers.NO_KEY_SWITCH
             self.scan_hosts([name], adopt_key=adopt)
         return name
 
@@ -652,6 +783,11 @@ class AppController:
             if data.get("clear_password"):
                 kw["password"] = None
         extra = {}
+        if data.get("conn") in ("ssh", "winrm") and self.v.host(name)["kind"] == "windows":
+            h = self.v.host(name)
+            if data["conn"] == "winrm" and not (data.get("password") or h.get("password")): raise VaultError("WinRM needs the Windows password")
+            if data["conn"] != (h["extra"].get("conn") or "ssh"): h["fingerprint"] = None      # another service shows another identity
+            extra["conn"] = data["conn"]
         if "tls_insecure" in data:
             extra["tls_insecure"] = bool(data["tls_insecure"])
         if "icon" in data:
@@ -1044,14 +1180,14 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
     async def send_json(send, status: int, obj: dict):
         await send_bytes(send, status, json.dumps(obj).encode("utf-8"), "application/json; charset=utf-8")
 
-    async def read_json(receive):
+    async def read_json(receive, limit=2_000_000):
         chunks = []
         total = 0
         while True:
             msg = await receive()
             chunk = msg.get("body", b"")
             total += len(chunk)
-            if total > 2_000_000:
+            if total > limit:
                 raise VaultError("Request payload too large")
             chunks.append(chunk)
             if not msg.get("more_body", False):
@@ -1144,7 +1280,30 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 await send_json(send, 200, {"ok": True})
                 return
 
-            body = await read_json(receive) if method in ("POST", "PUT", "PATCH") else {}
+            if ctrl.app_locked and path not in ("/api/vault/unlock", "/api/vault/lock", "/api/settings", "/api/system/quit"):
+                raise VaultError("PatchPilot is locked")
+            big = path in ("/api/backup/inspect", "/api/backup/import")
+            body = await read_json(receive, backup.MAX_FILE * 3 // 2 if big else 2_000_000) if method in ("POST", "PUT", "PATCH") else {}
+
+            # Backup. Import also works before there is a vault: that is how one moves to a new PC
+            if method == "POST" and path == "/api/backup/export":
+                p = await asyncio.to_thread(ctrl.export_backup, str(body.get("master") or ""), str(body.get("password") or ""), str(body.get("folder") or ""))
+                await send_json(send, 200, {"ok": True, "path": p, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/backup/show":
+                ctrl.show_backup()
+                await send_json(send, 200, {"ok": True})
+                return
+            if method == "POST" and big:
+                try: blob = base64.b64decode(str(body.get("file") or ""), validate=True)
+                except ValueError: raise VaultError("The file could not be read") from None
+                pw = str(body.get("password") or "")
+                if path.endswith("inspect"):
+                    res = backup.summary(await asyncio.to_thread(backup.unpack, blob, pw))
+                else:
+                    res = await asyncio.to_thread(ctrl.import_backup, blob, pw, str(body.get("mode") or ""), str(body.get("new_master") or ""))
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
 
             if method == "POST" and path == "/api/vault/create":
                 await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")))
@@ -1155,11 +1314,11 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/vault/lock":
-                ctrl.lock()
+                ctrl.lock(everything=body.get("everything") is True)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/settings":
-                ctrl.update_settings(body)
+                ctrl.update_settings({k: x for k, x in body.items() if k == "theme"} if ctrl.locked else body)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
 
@@ -1178,6 +1337,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                     body.get("password") or None,
                     body.get("key_pem") or None,
                     bool(body.get("tls_insecure")),
+                    str(body.get("conn") or ""),
                 )
                 await send_json(send, 200, {"ok": True, "result": res})
                 return
@@ -1293,12 +1453,18 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 return
             if method == "POST" and path == "/api/mcp/network":
                 ctrl.require_unlocked()
-                await asyncio.to_thread(ctrl.set_network, body.get("enabled") is True)
+                await asyncio.to_thread(ctrl.set_network, body.get("enabled") is True, body.get("allow"), body.get("silent") is True)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path in ("/api/mcp/http", "/api/mcp/trust"):
                 ctrl.require_unlocked()
                 await asyncio.to_thread(ctrl.set_http if path.endswith("http") else ctrl.set_trust, body.get("enabled") is True)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/mcp/firewall-remove":
+                ctrl.require_unlocked()
+                await asyncio.to_thread(firewall.remove)
+                ctrl._fw = (0, "")
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/mcp/show-certificate":

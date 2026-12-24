@@ -1,5 +1,5 @@
 import json, logging, re, shlex, ssl, time, urllib.request, uuid
-from . import online, routers, scan, ssh, vulns, windows
+from . import online, routers, scan, ssh, vulns, windows, winrm
 from .vault import VaultError
 
 log = logging.getLogger("patchpilot.scan")
@@ -20,6 +20,8 @@ def adopt_key(v, name):
     h = v.host(name)
     if h.get("extra", {}).get("via") == "pct" or h["kind"] == "portainer":
         raise VaultError("this machine does not use an SSH password")
+    if winrm.uses(h):
+        raise VaultError("WinRM logs in with the Windows password, so the password stays")
     if h["kind"] in routers.NO_KEY_SWITCH:
         raise VaultError("this router manages login keys in its own settings, so the password stays")
     if not h.get("password"):
@@ -179,7 +181,7 @@ def scan_portainer(h):
     return {"stacks": [s["Name"] for s in _portainer(h, "/stacks")], "containers": cs, "updates": []}
 
 
-def test_connection(address, kind, user="root", port=22, password=None, key_pem=None, tls_insecure=False):
+def test_connection(address, kind, user="root", port=22, password=None, key_pem=None, tls_insecure=False, conn=""):
     """Test connectivity to a prospective machine before saving it to the vault."""
     if kind == "portainer":
         try:
@@ -187,7 +189,7 @@ def test_connection(address, kind, user="root", port=22, password=None, key_pem=
             return {"ok": True, "message": f"Connected to Portainer ({len(eps)} endpoint(s))", "fingerprint": None}
         except Exception as e:
             return {"ok": False, "message": f"{type(e).__name__}: {e}", "fingerprint": None}
-    ok, msg, fp = ssh.probe({"address": address, "port": int(port), "user": user, "password": password, "key_pem": key_pem, "kind": kind})
+    ok, msg, fp = ssh.probe({"address": address, "port": int(port), "user": user, "password": password, "key_pem": key_pem, "kind": kind, "extra": {"conn": conn}})
     return {"ok": ok, "message": msg, "fingerprint": fp}
 
 

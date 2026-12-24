@@ -1,5 +1,6 @@
 import io, hashlib, base64, threading, time
 import paramiko
+from . import winrm
 
 
 class PinPolicy(paramiko.MissingHostKeyPolicy):
@@ -62,6 +63,7 @@ def close_all():
 
 
 def run(host: dict, command: str, timeout=120):
+    if winrm.uses(host): return winrm.run(host, command, timeout)
     for attempt in (0, 1):
         c = _client(host, fresh=attempt == 1)
         try:
@@ -80,6 +82,7 @@ def _collect(o, e):
 
 def run_limited(host: dict, command: str, timeout=120, limit=200_000):
     """One command for an AI app: started at most once, one deadline for the whole run, and only the end of long output is kept."""
+    if winrm.uses(host): return winrm.run_limited(host, command, timeout, limit)
     for attempt in (0, 1):
         try:
             ch = _client(host, fresh=attempt == 1).get_transport().open_session(timeout=15); break
@@ -119,6 +122,7 @@ def run_limited(host: dict, command: str, timeout=120, limit=200_000):
 
 def probe(host: dict, timeout=12):
     """One-shot SSH connectivity test (not pooled). Returns (ok, message, fingerprint)."""
+    if winrm.uses(host): return winrm.probe(host, timeout)
     seen = {"fp": None}
 
     class CapturePolicy(paramiko.MissingHostKeyPolicy):

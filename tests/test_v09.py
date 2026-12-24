@@ -359,7 +359,7 @@ def test_network_switch_keeps_the_address_and_survives_restart(tmp_path):
     c.create_vault("correct horse battery"); assert mcp_server.wait_ready(c.srv), c.srv.error
     tok = c.v.create_agent("here", "*", 1); url = c.srv.url
     try:
-        c.set_network(True)
+        c.set_network(True, ["10.0.0.8"])
         assert c.srv.url == url and post(url, tok, ca=c.srv.ca) == 200 and c.settings["lan"] is True
         m = c.get_state()["mcp"]
         assert m["lan"] and all(u.endswith(f":{c.srv.port}/mcp") for u in m["lan_urls"])

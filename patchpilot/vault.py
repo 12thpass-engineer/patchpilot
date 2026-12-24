@@ -1,7 +1,7 @@
 """Encrypted vault: scrypt (128 MiB) -> AES-256-GCM. Holds hosts, secrets, memory, pending actions.
 File format v2: {"v":2,"kdf":{...,"salt"},"nonce","ct"}; the kdf block is authenticated (AAD) so it cannot be downgraded.
 v1 files (lighter scrypt) are still readable and are upgraded on first unlock."""
-import base64, hashlib, json, os, secrets, shutil, subprocess, tempfile, threading, time
+import base64, hashlib, hmac, json, os, secrets, shutil, subprocess, tempfile, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .jobs import Jobs
@@ -104,6 +104,11 @@ class Vault:
         else:
             self._kdf, self._key = blob["kdf"], key
         harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
+
+    def check(self, pw: str):
+        """Is this the passphrase of the open vault?"""
+        with self.lock: kdf, key = self._kdf, self._key
+        return key is not None and hmac.compare_digest(key, _derive(pw, base64.b64decode(kdf["salt"]), kdf["n"], kdf["r"], kdf["p"]))
 
     def lock_now(self):
         """Forget the key and the decrypted data (auto-lock). Python cannot wipe memory, but nothing references it afterwards."""

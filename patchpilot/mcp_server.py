@@ -4,7 +4,7 @@ machines, with permissions the owner sets in the app. Token, scope and permissio
 a change or a revoke takes effect at once. The server listens on this PC only unless the owner opens it to the local network,
 and then only tokens that are allowed to be used from other devices get in. Its address is HTTPS with PatchPilot's own certificate
 (certs.py). A plain HTTP address exists only on this PC, for apps that were connected before, and only while the owner keeps it on."""
-import contextvars, functools, ipaddress, json, logging, socket, ssl, threading, time, urllib.parse, urllib.request
+import asyncio, contextvars, functools, ipaddress, json, logging, os, socket, ssl, struct, threading, time, urllib.parse, urllib.request
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -355,18 +355,70 @@ def _free_port(start):
     raise OSError(f"ports {start}-{start + 10} are all in use")
 
 
-def serve_in_thread(v, port=DEFAULT_PORT, lan=False, tls=False):
+class Gate:
+    """The door of the HTTPS server. It takes connections itself and hands over only those from this PC or from an allowed address; all
+    others are dropped before anything is sent, so they never see the certificate or a refusal."""
+    def __init__(self, v, host, port, allow):
+        self.v, self.allow, self.told, self.open = v, [ipaddress.ip_network(a) for a in allow], {}, True
+        self.sock = socket.socket()
+        if os.name != "nt": self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try: self.sock.bind((host, port)); self.sock.listen(128); self.sock.settimeout(0.5)
+        except OSError: self.sock.close(); raise
+
+    def welcome(self, conn, ip):
+        a = ipaddress.ip_address(ip)
+        return a.is_loopback or ip == conn.getsockname()[0] or any(a in n for n in self.allow)      # same address on both ends: this PC
+
+    def start(self, loop, protocol, ctx):
+        async def take(conn):
+            try: await loop.connect_accepted_socket(protocol, conn, ssl=ctx, ssl_handshake_timeout=10)
+            except Exception as e: log.info("connection not completed: %s", e); conn.close()
+
+        def run():
+            while self.open:
+                try: conn, (ip, _) = self.sock.accept()
+                except TimeoutError: continue
+                except OSError:
+                    if self.open: time.sleep(0.1)
+                    continue
+                try:
+                    if self.welcome(conn, ip):
+                        conn.setblocking(False); asyncio.run_coroutine_threadsafe(take(conn), loop)
+                    else:
+                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0)); conn.close()
+                        if time.time() - self.told.get(ip, 0) > 60:
+                            if len(self.told) > 500: self.told.clear()
+                            self.told[ip] = time.time(); log.warning("dropped a connection from %s: not on the list", ip)
+                            self.v.emit("*", f"ignored a connection from {ip}: not one of the allowed addresses", "warn")
+                except (OSError, RuntimeError): conn.close()
+        threading.Thread(target=run, daemon=True).start()
+
+    def close(self):
+        self.open = False; self.sock.close()
+
+
+def serve_in_thread(v, port=DEFAULT_PORT, lan=False, tls=False, allow=()):
     """Start the server; returns an object with .port, .error and .should_exit. Never raises: failures land in .error.
     tls=True serves HTTPS; the vault must be unlocked, because the certificate is signed with a key kept in it.
-    lan=True also accepts devices on the local network, over HTTPS only; which tokens they may use is checked per request."""
+    lan=True also accepts devices on the local network, over HTTPS only and only from the addresses in allow; which tokens they may use is
+    checked per request."""
     import uvicorn
     class Handle:
         error = None; running = False; thread = None; url = ""; ca = None; ips = (); made = 0
-        should_exit = property(lambda self: self.server.should_exit,
-                               lambda self, val: setattr(self.server, 'should_exit', val))
+        gate = None
+        def _exit(self, val):
+            self.server.should_exit = val
+            if val and self.gate: self.gate.close()
+        should_exit = property(lambda self: self.server.should_exit, _exit)
     if lan and not tls: raise ValueError("other devices may connect over HTTPS only")
     h = Handle(); h.lan = lan
     host = "0.0.0.0" if lan else "127.0.0.1"
+    class Server(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets)
+            if h.gate:
+                c = self.config
+                h.gate.start(asyncio.get_running_loop(), lambda: c.http_protocol_class(config=c, server_state=self.server_state, app_state=self.lifespan.state), c.ssl)
     try:
         h.port = _free_port(port)
         a = app(v, build(v, host=host, port=h.port))
@@ -379,14 +431,15 @@ def serve_in_thread(v, port=DEFAULT_PORT, lan=False, tls=False):
                 cfg.load()                       # reads the files now; they are deleted right after
             cfg.ssl.minimum_version = ssl.TLSVersion.TLSv1_2
             h.ca, h.made = certs.ensure_ca(v)["cert"], time.time()
+            h.gate = Gate(v, host, h.port, allow)
         else: cfg = uvicorn.Config(a, **opts)
-        h.server = uvicorn.Server(cfg)
+        h.server = Server(cfg)
     except Exception as e:
         h.error = f"{type(e).__name__}: {e}"; log.exception("MCP server setup failed"); h.port = port; return h
 
     def run():
         try:
-            h.server.run()
+            h.server.run(sockets=[] if h.gate else None)      # behind a gate the server opens no port of its own
         except BaseException as e:
             h.error = f"{type(e).__name__}: {e}"; log.exception("MCP server crashed")
         h.running = False

@@ -93,7 +93,7 @@ def parse_facts(out):
     d = data(out)
     return {"os": " ".join(str(x) for x in (d["os"].replace("Microsoft ", ""), d.get("version")) if x), "kernel": f"build {d['build']}", "cpus": str(d["cpus"]),
             "mem_mb": d["mem"], "disk_used": d["disk"], "model": d.get("model") or "", "uptime": d["uptime"], "reboot_required": bool(d["reboot"]),
-            "patched": d.get("patched"), "tools": ["service"] + (["winget"] if d.get("winget") else []), "family": "windows",
+            "patched": d.get("patched") or None, "tools": ["service"] + (["winget"] if d.get("winget") else []), "family": "windows",
             "access": {"level": "root" if d["admin"] else "user", "user": d["user"].split("\\")[-1]}}
 
 
