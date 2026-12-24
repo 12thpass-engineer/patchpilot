@@ -12,6 +12,7 @@ class Unavailable(Exception):
 
 
 def folder():
+    """PatchPilot's own folder. PATCHPILOT_DIR gives it another one, for example to try things out beside the real setup."""
     return os.environ.get("PATCHPILOT_DIR") or os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
 
 

@@ -43,6 +43,7 @@
     moreMenuOpen: false,
     modalGuard: null,        // () => warning text when closing the dialog would lose something
     modalReturn: null,       // element that gets focus back when the dialog closes
+    guide: null,             // the welcome guide while it is open: which step, and what was chosen so far
     lastRenderHash: "",
     lastViewKey: "",
     lastActivityPing: 0,
@@ -126,6 +127,17 @@
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
     folder: '<path d="M3 6.500A1.500 1.500 0 0 1 4.500 5h4.300l2.200 2.500h8.500A1.500 1.500 0 0 1 21 9v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18z"/>',
+    check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>',
+    both: '<path d="M4 8.500h16M16.500 5 20 8.500 16.500 12M20 16H4M7.500 12.500 4 16l3.500 3.500"/>',
+    chat: '<path d="M4 5.500h16v11H11l-4.500 3.800V16.500H4z"/><path d="M8 9.500h8M8 12.500h5"/>',
+    search: '<circle cx="10.500" cy="10.500" r="6"/><path d="m15 15 5 5"/>',
+    alert: '<path d="M12 4 2.800 19.500h18.400z"/><path d="M12 10v4.500M12 17h.01"/>',
+    download: '<path d="M12 4v11M7.500 10.500 12 15l4.500-4.500M4.500 19.500h15"/>',
+    undo: '<path d="M4 9.500h10.500a5 5 0 0 1 0 10H9"/><path d="M8 5.500 4 9.500l4 4"/>',
+    terminal: '<rect x="3" y="4.500" width="18" height="15" rx="2"/><path d="m7 9.500 3 2.500-3 2.500M12.500 15H17"/>',
+    box: '<path d="M4 8.500 6 4h12l2 4.500V20H4z"/><path d="M4 8.500h16M12 12v4.500M9.800 14.500 12 16.700l2.200-2.200"/>',
+    eye: '<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.800"/>',
+    eyeOff: '<path d="M4 4l16 16M9.500 5.800A9.500 9.500 0 0 1 12 5.500c6 0 9.500 6.500 9.500 6.500a17 17 0 0 1-2.900 3.600M6.200 7.700A16.500 16.500 0 0 0 2.500 12S6 18.500 12 18.500a9.600 9.600 0 0 0 4-.9"/>',
   };
   // Generic drawings on purpose, no brand logos
   const MACHINE_ICONS = {
@@ -526,6 +538,12 @@
   }
 
   function go(view, hostName = null, topLevel = false) {
+    if (ui.guide && !ui.state.locked) {          // for example "Review" in a message while the guide is open
+      if (!ui.guide.read) { ui.state.onboarded = true; api("POST", "/api/settings", { onboarded: true }).catch(() => {}); }
+      ui.guide = null;
+      $("authLayer").dataset.mode = "";
+      $("authLayer").innerHTML = "";
+    }
     if (topLevel) ui.stack = [];
     else if (view !== ui.view || hostName !== ui.selectedHost) {
       ui.stack.push({ view: ui.view, host: ui.selectedHost, tab: ui.detailTab, scroll: $("main").scrollTop });
@@ -552,7 +570,7 @@
     if (!st) return;
     const authLayer = $("authLayer");
     const appShell = $("appShell");
-    const outside = st.locked || !st.onboarded;
+    const outside = Boolean(st.locked || !st.onboarded || ui.guide);
     authLayer.classList.toggle("hidden", !outside);
     appShell.classList.toggle("hidden", outside);
     $("skipLink").classList.toggle("hidden", outside);
@@ -645,15 +663,20 @@
   function renderScreen(force = false) {
     const st = ui.state;
     if (!st) return;
-    if (st.locked) { renderAuthScreen(); return; }
-    if (!st.onboarded) { renderOnboardingScreen(); return; }
+    if (!st.vault_exists) { if (st.vault_missing && !ui.guide) renderMissingScreen(); else renderGuide(); return; }
+    if (st.locked) {
+      if (ui.guide && !ui.guide.read && guideAt(ui.guide.step) < guideAt("connect")) ui.guide = null;      // a vault was opened or came back
+      renderAuthScreen();
+      return;
+    }
+    if (!st.onboarded || ui.guide) { renderGuide(); return; }
 
     const steady = (st.pending || []).map(({ expires_in, expAt, ...p }) => p);   // countdowns tick on their own
     const hash = JSON.stringify([
       ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts], [...ui.closedSections],
       [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
       [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
-      steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp_keep, st.mcp, st.busy,
+      steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp_keep, st.mcp, st.busy, st.folders, st.vault_path, st.log_path,
     ]);
     if (!force && hash === ui.lastRenderHash) return;
     ui.lastRenderHash = hash;
@@ -672,14 +695,13 @@
     root.querySelectorAll("[data-some]").forEach((el) => { el.indeterminate = el.dataset.some === "1"; });
   }
 
-  // ---------- Auth (Unlock / Create Vault) ----------
+  // ---------- Lock screen ----------
   function renderAuthScreen() {
     const el = $("authLayer");
-    const mode = !ui.state.vault_exists ? "create" : ui.state.mcp_open ? "unlock-mcp" : "unlock";
+    const mode = ui.state.mcp_open ? "unlock-mcp" : "unlock";
     if (el.dataset.mode === mode) return;
     el.dataset.mode = mode;
-    const create = mode === "create";
-    const idleLock = !create && el.dataset.wasOpen === "1" && !ui.lockedByUser && ui.state.autolock > 0;
+    const idleLock = el.dataset.wasOpen === "1" && !ui.lockedByUser && ui.state.autolock > 0;
     ui.lockedByUser = false;
 
     el.innerHTML = `
@@ -687,9 +709,7 @@
         <div class="auth-brand">
           <div class="brand-mark" aria-hidden="true">PP</div>
           <h1 class="h1">PatchPilot</h1>
-          <p class="sub">${create
-            ? "Create a master passphrase to encrypt your local vault."
-            : idleLock
+          <p class="sub">${idleLock
             ? `Locked after ${ui.state.autolock} minutes without activity. Enter your master passphrase to continue.`
             : "Enter your master passphrase to unlock the vault."}</p>
         </div>
@@ -698,41 +718,21 @@
           <div>
             <label class="field-label" for="pw1">Master passphrase</label>
             <input id="pw1" type="password" class="input" autocomplete="off" />
-            ${create ? `<div id="pw1_hint" class="field-hint">Use at least 12 characters. A few unrelated words work well.</div>` : ""}
           </div>
-          ${create ? `
-            <div>
-              <label class="field-label" for="pw2">Repeat passphrase</label>
-              <input id="pw2" type="password" class="input" autocomplete="off" />
-            </div>
-            <div class="caution-box">Write it down somewhere safe. If you forget it, nobody can recover the vault.</div>
-            <p class="row-sub">Encrypted with AES-256-GCM on this PC only. AI tools never see your passwords or SSH keys.</p>
-          ` : `
-            <p class="row-sub">${mode === "unlock-mcp"
-              ? `Only this window is locked. AI apps can keep using the MCP server ${ui.state.mcp_until ? `until ${fmtDateTime(ui.state.mcp_until)}` : "until PatchPilot is closed"}.`
-              : "While the vault is locked, AI tools cannot scan or patch anything."}</p>
-          `}
+          <p class="row-sub">${mode === "unlock-mcp"
+            ? `Only this window is locked. AI apps can keep using the MCP server ${ui.state.mcp_until ? `until ${fmtDateTime(ui.state.mcp_until)}` : "until PatchPilot is closed"}.`
+            : "While the vault is locked, AI tools cannot scan or patch anything."}</p>
           <div id="authErr" class="err-text" role="alert"></div>
-          <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">
-            ${create ? "Create vault and continue" : mode === "unlock-mcp" ? "Unlock" : "Unlock vault"}
-          </button>
-          ${create ? `<button id="authRestore" type="button" class="ghost-btn" style="width:100%;">Restore from a backup file</button>` : ""}
+          <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">${mode === "unlock-mcp" ? "Unlock" : "Unlock vault"}</button>
           ${mode === "unlock-mcp" ? `<button id="authLockMcp" type="button" class="ghost-btn" style="width:100%;">Lock the MCP server too</button>` : ""}
         </form>
       </div>
     `;
 
-    $("authRestore")?.addEventListener("click", () => openImport(true));
     $("authLockMcp")?.addEventListener("click", (e) => attempt(() => withBusy(e.currentTarget, "Locking…", () => api("POST", "/api/vault/lock", { everything: true }))));
     const pw1El = $("pw1");
     const err = $("authErr");
     pw1El.focus();
-    if (create) {
-      pw1El.addEventListener("input", () => {
-        const n = pw1El.value.length;
-        $("pw1_hint").textContent = n === 0 ? "Use at least 12 characters. A few unrelated words work well." : n < 12 ? `${n} of 12 characters` : "Long enough";
-      });
-    }
     const caps = (e) => {
       if (!e.getModifierState) return;
       const on = e.getModifierState("CapsLock");
@@ -747,16 +747,10 @@
       err.className = "err-text";
       err.textContent = "";
       if (!pw1) { fieldError("pw1", "Enter your master passphrase."); pw1El.focus(); return; }
-      if (create) {
-        if (pw1.length < 12) { fieldError("pw1", `That is ${pw1.length} characters. Use at least 12.`); pw1El.focus(); return; }
-        if (pw1 !== $("pw2").value) { fieldError("pw2", "The two passphrases do not match."); $("pw2").focus(); return; }
-      }
       try {
-        await withBusy($("authSubmit"), create ? "Creating vault…" : "Unlocking…", () =>
-          api("POST", create ? "/api/vault/create" : "/api/vault/unlock", { passphrase: pw1 }));
+        await withBusy($("authSubmit"), "Unlocking…", () => api("POST", "/api/vault/unlock", { passphrase: pw1 }));
         el.dataset.wasOpen = "1";
-        if (el.dataset.mode === mode) el.dataset.mode = "";
-        if (ui.state.onboarded) { el.innerHTML = ""; $("main").focus({ preventScroll: true }); }
+        if (el.dataset.mode === mode) { el.dataset.mode = ""; el.innerHTML = ""; $("main").focus({ preventScroll: true }); }
       } catch (ex) {
         err.textContent = /wrong passphrase/i.test(ex.message)
           ? "That passphrase did not open the vault. Check Caps Lock and keyboard layout, then try again."
@@ -767,45 +761,555 @@
     });
   }
 
-  // ---------- First-Time Onboarding: Connect AI App ----------
-  function renderOnboardingScreen() {
-    const el = $("authLayer");
-    if (el.dataset.mode === "onboard") return;
-    el.dataset.mode = "onboard";
-    el.dataset.wasOpen = "1";
+  // ---------- Folder fields (used by the guide and by Settings) ----------
+  const PLACES = [
+    ["vault", "Vault", "The encrypted file with your machines and logins."],
+    ["backups", "Backups", "New backup files are saved here."],
+    ["log", "Log file", "What PatchPilot did, for finding mistakes. It holds no passwords."],
+  ];
+  const PLACE_NOTES = {
+    cloud: { vault: "This folder is synced to the cloud. That is safe, because the vault is encrypted. Do not open it on two PCs at the same time." },
+    network: { vault: "A network folder: PatchPilot can open the vault only while it is connected.", backups: "A network folder: it has to be connected when you export." },
+    removable: { vault: "A removable drive: PatchPilot can open the vault only while it is plugged in.", backups: "A removable drive: it has to be plugged in when you export.", log: "A removable drive: without it, the log goes to the standard folder." },
+  };
 
+  // One folder: a field, a Browse button of its own fixed width, and below it what is wrong or worth knowing
+  function placeField(id, label, value, note, placeholder = "") {
+    const browse = ui.state.can_browse;
+    return `
+      <div class="place">
+        <label class="field-label" for="${id}">${label}</label>
+        <div class="place-row ${browse ? "" : "solo"}">
+          <input id="${id}" class="input mono" value="${esc(value || "")}" placeholder="${esc(placeholder)}" spellcheck="false" autocomplete="off" />
+          ${browse ? `<button type="button" class="btn" data-browse="${id}" aria-label="Browse: ${esc(label)}">Browse</button>` : ""}
+        </div>
+        <div id="${id}_err" class="field-err hidden" role="alert"></div>
+        <div id="${id}_note" class="field-hint">${note}</div>
+      </div>`;
+  }
+  const placeFields = (prefix, values) => PLACES.map(([id, label, note]) => placeField(`${prefix}_${id}`, label, values[id], note)).join("");
+
+  function wireBrowse(root) {
+    root.querySelectorAll("[data-browse]").forEach((b) => b.addEventListener("click", () => attempt(async () => {
+      const inp = $(b.dataset.browse);
+      const r = await withBusy(b, "Open", () => api("POST", "/api/folders/browse", { start: inp.value }));
+      if (!r.path || !inp.isConnected) return;
+      inp.value = r.path;
+      ["input", "change"].forEach((ev) => inp.dispatchEvent(new Event(ev, { bubbles: true })));
+      inp.focus();
+    })));
+  }
+
+  // Ask about one folder, and say under its field what is wrong or worth knowing. Gives the full path, or null.
+  async function checkPlace(prefix, id) {
+    const field = `${prefix}_${id}`;
+    const path = $(field).value.trim();
+    if (!path) { fieldError(field, "Enter a folder."); return null; }
+    try {
+      const { result: r } = await api("POST", "/api/folders/look", { what: id, path });
+      if (!$(field) || $(field).value.trim() !== path) return null;                  // edited meanwhile
+      fieldError(field, r.taken ? "There is already a vault in this folder. Choose another one." : "");
+      $(`${field}_note`).textContent = PLACE_NOTES[r.kind]?.[id] || (r.new ? "PatchPilot creates this folder." : PLACES.find((p) => p[0] === id)[2]);
+      return r.taken ? null : r.path;
+    } catch (ex) {
+      if ($(field)) fieldError(field, ex.message);
+      return null;
+    }
+  }
+  const watchPlaces = (prefix) => PLACES.forEach(([id]) => $(`${prefix}_${id}`).addEventListener("change", () => checkPlace(prefix, id)));
+
+  // All three at once: {vault, backups, log} as full paths, or null after moving to the first one that needs a change
+  async function checkPlaces(prefix) {
+    const found = await Promise.all(PLACES.map(([id]) => checkPlace(prefix, id)));
+    const bad = found.indexOf(null);
+    if (bad >= 0) { $(`${prefix}_${PLACES[bad][0]}`)?.focus(); return null; }
+    return Object.fromEntries(PLACES.map(([id], i) => [id, found[i]]));
+  }
+  const usePlaces = (prefix, values) => PLACES.forEach(([id, , note]) => { $(`${prefix}_${id}`).value = values[id]; fieldError(`${prefix}_${id}`, ""); $(`${prefix}_${id}_note`).textContent = note; });
+
+  // ---------- Welcome guide ----------
+  // Opens by itself on a PC without a vault: four pages explain PatchPilot, four set it up. The first four can be read again from Settings.
+  const GUIDE = [
+    { id: "welcome", name: "Welcome", learn: true },
+    { id: "how", name: "How it works", learn: true },
+    { id: "features", name: "What it can do", learn: true },
+    { id: "apps", name: "AI apps", learn: true },
+    { id: "start", name: "New or import" },
+    { id: "protect", name: "Passphrase" },
+    { id: "connect", name: "First AI app" },
+    { id: "ready", name: "Ready" },
+  ];
+  const guideAt = (id) => GUIDE.findIndex((s) => s.id === id);
+  const newGuide = (step, read = false) => ({
+    step, read, far: guideAt(step), back: false,
+    start: "new", custom: false, places: null, openFrom: "", file: "", fileName: "", filePw: "", backup: null,
+  });
+  // Pages that are over: once there is a vault, it cannot be created again
+  const guideOver = (id) => ui.state.vault_exists && ["start", "protect"].includes(id);
+  const guideReach = (id) => {
+    const g = ui.guide, s = GUIDE[guideAt(id)];
+    if (g.read) return Boolean(s.learn);
+    return !guideOver(id) && (s.learn || (id === "start" && !ui.state.vault_exists) || guideAt(id) <= g.far);
+  };
+  const guideBeside = (dir) => {
+    for (let i = guideAt(ui.guide.step) + dir; GUIDE[i]; i += dir) if (!guideOver(GUIDE[i].id) && (!ui.guide.read || GUIDE[i].learn)) return GUIDE[i].id;
+    return null;
+  };
+
+  function guideGo(id, force = false) {
+    const g = ui.guide;
+    if (!id || (!force && GUIDE_PAGES[g.step].leave && !GUIDE_PAGES[g.step].leave())) return;
+    g.back = guideAt(id) < guideAt(g.step);
+    g.step = id;
+    g.far = Math.max(g.far, guideAt(id));
+    if (id === "ready") api("POST", "/api/settings", { onboarded: true }).catch(() => {});      // closing the window here counts as done
+    renderGuide();
+  }
+
+  function closeGuide(then) {
+    const el = $("authLayer");
+    ui.guide = null;
+    el.dataset.mode = "";
+    el.innerHTML = "";
+    (then || (() => { renderChrome(); renderScreen(true); $("btnOpenGuide")?.focus(); }))();
+  }
+
+  const tile = (pic, title, text) => `
+    <div class="tile"><span class="host-tile" aria-hidden="true">${icon(pic, 20)}</span><div class="row-text"><div class="row-title">${title}</div><div class="row-sub">${text}</div></div></div>`;
+  const facts = (rows) => `<dl class="card facts">${rows.map(([k, v]) => `<div class="fact"><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>`;
+  const guideBlock = (label, html) => `<section class="section"><h2 class="section-label">${label}</h2>${html}</section>`;
+  const pwField = (id, label, hint = "", eye = false) => `
+    <div>
+      <label class="field-label" for="${id}">${label}</label>
+      <div class="pw">
+        <input id="${id}" type="password" class="input" autocomplete="off" />
+        ${eye ? `<button type="button" class="icon-btn" data-eye aria-pressed="false" aria-label="Show what you type">${icon("eye", 17)}</button>` : ""}
+      </div>
+      <div id="${id}_err" class="field-err hidden" role="alert"></div>
+      ${hint ? `<div id="${id}_hint" class="field-hint">${hint}</div>` : ""}
+    </div>`;
+  // One eye shows or hides every password field of the page
+  function wireEye(root) {
+    root.querySelector("[data-eye]")?.addEventListener("click", (e) => {
+      const b = e.currentTarget, show = b.getAttribute("aria-pressed") !== "true";
+      root.querySelectorAll(".pw input").forEach((i) => { i.type = show ? "text" : "password"; });
+      b.setAttribute("aria-pressed", String(show));
+      b.setAttribute("aria-label", show ? "Hide what you type" : "Show what you type");
+      b.innerHTML = icon(show ? "eyeOff" : "eye", 17);
+    });
+  }
+  const readFile = (f) => new Promise((ok, no) => {
+    const r = new FileReader();
+    r.onload = () => ok(String(r.result).split(",")[1] || "");
+    r.onerror = () => no(new Error("The file could not be read"));
+    r.readAsDataURL(f);
+  });
+  const backupSummary = (s) => `
+    <div class="info-box">
+      <div class="strong" style="color:inherit;">Made ${fmtDateTime(s.made)}${s.pc ? ` on ${esc(s.pc)}` : ""}</div>
+      <div>${plural(s.hosts.length, "machine")}, ${plural(s.folders, "folder")}, ${plural(s.notes, "note")}</div>
+      <div>AI apps: ${s.apps.length ? esc(s.apps.join(", ")) : "none"}</div>
+    </div>`;
+
+  const GUIDE_PAGES = {
+    welcome: {
+      title: "Welcome to PatchPilot",
+      lead: "PatchPilot finds updates for the machines in your home lab and installs them when you say so. Your AI apps can help, without ever seeing a password.",
+      body: () => `
+        <div class="tiles three">
+          ${tile("server", "All machines in one place", "Linux, Windows, Proxmox, Docker and routers, with their updates, security problems and restarts that are due.")}
+          ${tile("chat", "Ask in plain words", "Connect Claude, Antigravity or another AI app, and ask it to check or update a machine.")}
+          ${tile("shield", "You decide", "Each app may do only what you allow. Your logins stay in an encrypted vault.")}
+        </div>
+        ${guideBlock("Things you can ask", `
+          <ul class="asks">
+            <li>Which machines need security updates?</li>
+            <li>Update nextcloud and check it.</li>
+            <li>Which containers have no snapshot?</li>
+          </ul>`)}
+        ${ui.guide.read || ui.state.vault_exists ? "" : `
+          <div class="card list-row wrap">
+            <div class="row-text" style="flex:1 1 280px;">
+              <div class="row-title">Already using PatchPilot on another PC?</div>
+              <div class="row-sub">Bring your machines, logins and settings with you from a backup file.</div>
+            </div>
+            <button type="button" id="gd_import" class="btn">Import a configuration</button>
+          </div>`}`,
+      wire() { $("gd_import")?.addEventListener("click", () => { ui.guide.start = "import"; guideGo("start"); }); },
+    },
+    how: {
+      title: "How it works",
+      lead: "MCP (Model Context Protocol) is the common language AI apps use to work with other programs. PatchPilot speaks it, and only PatchPilot logs in to your machines.",
+      body: () => `
+        <div class="flow" role="img" aria-label="Your AI app talks to PatchPilot over MCP, with a token. PatchPilot talks to your machines over SSH or WinRM, with the login from the vault.">
+          <div class="flow-node"><span class="host-tile">${icon("chat", 20)}</span><div class="row-title">Your AI app</div><div class="row-sub">Claude, Antigravity or another one</div></div>
+          <div class="flow-link"><span>MCP</span>${icon("both", 26)}<span>token</span></div>
+          <div class="flow-node us"><span class="host-tile">${icon("shield", 20)}</span><div class="row-title">PatchPilot</div><div class="row-sub">Checks, asks you, keeps the logins</div></div>
+          <div class="flow-link"><span>SSH, WinRM</span>${icon("both", 26)}<span>login</span></div>
+          <div class="flow-node"><span class="host-tile">${icon("server", 20)}</span><div class="row-title">Your machines</div><div class="row-sub">Servers, PCs and routers</div></div>
+        </div>
+        ${guideBlock("What happens when you ask", `
+          <ol class="tiles two moves">
+            ${[["You ask", "You write to your AI app: \u201cUpdate nextcloud.\u201d"],
+              ["The app calls PatchPilot", "It uses PatchPilot's MCP server, with its own token."],
+              ["PatchPilot checks", "May this app do that? If you chose \u201cAsk me\u201d, you see the command here and approve it first."],
+              ["PatchPilot does the work", "It logs in, installs the updates and reports back to the app."]]
+              .map(([t, d], i) => `<li class="tile"><span class="guide-num" aria-hidden="true">${i + 1}</span><div class="row-text"><div class="row-title">${t}</div><div class="row-sub">${d}</div></div></li>`).join("")}
+          </ol>`)}
+        <p class="row-sub guide-note">${icon("lock", 15)}<span>The AI app sees names, versions and results. It never sees your passwords or keys.</span></p>`,
+    },
+    features: {
+      title: "What it can do",
+      lead: "You can do all of this in this window. Most of it also works from your AI app, as far as you allow it.",
+      body: () => `
+        <div class="tiles two">
+          ${tile("search", "Finds updates", "For the system, containers, apps and firmware, with the date each one came out.")}
+          ${tile("alert", "Shows what is urgent", "Security updates, known vulnerabilities and restarts that are still due.")}
+          ${tile("download", "Installs when you say so", "One machine or many, at once or after your approval.")}
+          ${tile("undo", "Leaves a way back", "Proxmox containers get a snapshot before an update.")}
+          ${tile("hypervisor", "Knows many systems", "Linux, Windows, Proxmox, Docker, OpenWrt, OPNsense, MikroTik and more.")}
+          ${tile("terminal", "Shows the work live", "Who does what on which machine, simple or as a terminal.")}
+          ${tile("lock", "Guards your logins", "An encrypted vault, with separate locks for this window and the MCP server.")}
+          ${tile("box", "Moves with you", "One encrypted backup file takes everything to another PC.")}
+        </div>`,
+    },
+    apps: {
+      title: "Working with AI apps",
+      lead: "Any app that supports MCP can use PatchPilot. Each one gets its own token, which you can limit or revoke at any time.",
+      body: () => `
+        ${guideBlock("How to connect one", facts([
+          ["Claude Code", "Paste one command into a terminal."],
+          ["Claude desktop app", "Paste a few lines into its settings."],
+          ["Antigravity", "Paste a few lines into its settings."],
+          ["Another MCP client", "Give it PatchPilot's address and the token."],
+          ["Claude on phone or web", "Not possible: it connects from the internet, and PatchPilot is only in your network."],
+        ]))}
+        ${guideBlock("What it may do is up to you", `
+          <div class="tiles three plain">
+            ${[["Look only", "Sees machines, updates and snapshots. Changes nothing."],
+              ["Ask me", "Updates and restarts wait until you approve them. This is the standard."],
+              ["Automatic updates", "Installs updates and restarts machines without asking."]]
+              .map(([t, d]) => `<div class="tile"><div class="row-text"><div class="row-title">${t}</div><div class="row-sub">${d}</div></div></div>`).join("")}
+          </div>
+          <p class="row-sub">Running commands and using admin rights are extra permissions. They stay off until you turn them on.</p>`)}`,
+    },
+    start: {
+      title: "Set up PatchPilot",
+      lead: "There is no PatchPilot vault on this PC yet. The vault is the encrypted file that holds your machines and logins.",
+      form: true,
+      body() {
+        const g = ui.guide, st = ui.state;
+        const std = st.standard_folders || {};
+        const choice = (id, title, text, more = "") => `
+          <div class="choice">
+            <label><input type="radio" name="gd_start" value="${id}" ${g.start === id ? "checked" : ""} /><span class="row-text"><span class="row-title">${title}</span><span class="row-sub">${text}</span></span></label>
+            ${more ? `<div class="choice-more ${g.start === id ? "" : "hidden"}" data-for="${id}">${more}</div>` : ""}
+          </div>`;
+        return `
+          <fieldset class="choices">
+            <legend class="section-label">Would you like to import a configuration?</legend>
+            ${choice("new", "No, start fresh", "With an empty vault. You add your machines afterwards.")}
+            ${choice("import", "Yes, from a backup file", "A .ppbackup file that PatchPilot exported, with its password.", `
+              <div class="form-grid">
+                <div>
+                  <label class="field-label" for="gd_file">Backup file</label>
+                  <input id="gd_file" type="file" accept=".ppbackup" class="input" />
+                  <div id="gd_file_err" class="field-err hidden" role="alert"></div>
+                  <div id="gd_file_hint" class="field-hint ${g.fileName ? "" : "hidden"}">Chosen: ${esc(g.fileName)}</div>
+                </div>
+                ${pwField("gd_filepw", "Password of this file")}
+              </div>`)}
+            ${choice("open", "Yes, a vault I already have", "For example on a USB drive, or in a folder you copied from another PC.", placeField("gd_open", "Folder with the file vault.pp", g.openFrom, "PatchPilot uses the vault where it is, and asks for its passphrase next.", "D:\\PatchPilot"))}
+          </fieldset>
+          <section id="gd_places" class="card ${g.start === "open" ? "hidden" : ""}">
+            <div class="list-row">
+              <div class="row-text">
+                <h2 class="row-title" id="gd_customLabel">Customize folders</h2>
+                <div class="row-sub">Choose where the vault, the backups and the log file are kept.</div>
+              </div>
+              <button type="button" id="gd_custom" class="switch" role="switch" aria-checked="${g.custom}" aria-labelledby="gd_customLabel" aria-controls="gd_placeBox"><span class="track" aria-hidden="true"></span><span class="switch-word">${g.custom ? "On" : "Off"}</span></button>
+            </div>
+            <div id="gd_placeBox" class="card-more form-stack ${g.custom ? "" : "hidden"}">
+              ${placeFields("gd", g.places || std)}
+              <div><button type="button" id="gd_std" class="btn sm">Use the standard folders</button></div>
+            </div>
+            <div id="gd_placeStd" class="card-more row-sub ${g.custom ? "hidden" : ""}">Standard: <span class="mono">${esc(std.vault || "")}</span>, and your Downloads folder for backups.</div>
+          </section>`;
+      },
+      wire(page) {
+        const g = ui.guide;
+        $("gd_filepw").value = g.filePw;
+        page.querySelectorAll("input[name=gd_start]").forEach((r) => r.addEventListener("change", () => {
+          g.start = r.value;
+          $("gd_err").textContent = "";
+          page.querySelectorAll(".choice-more").forEach((m) => m.classList.toggle("hidden", m.dataset.for !== g.start));
+          $("gd_places").classList.toggle("hidden", g.start === "open");
+        }));
+        $("gd_file").addEventListener("change", () => { g.file = ""; g.fileName = ""; $("gd_file_hint").classList.add("hidden"); fieldError("gd_file", ""); });
+        $("gd_custom").addEventListener("click", (e) => {
+          g.custom = !g.custom;
+          e.currentTarget.setAttribute("aria-checked", String(g.custom));
+          e.currentTarget.querySelector(".switch-word").textContent = g.custom ? "On" : "Off";
+          $("gd_placeBox").classList.toggle("hidden", !g.custom);
+          $("gd_placeStd").classList.toggle("hidden", g.custom);
+          if (g.custom) $("gd_vault").focus();
+        });
+        $("gd_std").addEventListener("click", () => usePlaces("gd", ui.state.standard_folders));
+        wireBrowse(page);
+        watchPlaces("gd");
+      },
+      // What was typed is kept while going back and forth
+      leave() {
+        const g = ui.guide;
+        g.filePw = $("gd_filepw").value;
+        g.openFrom = $("gd_open").value;
+        g.places = Object.fromEntries(PLACES.map(([id]) => [id, $(`gd_${id}`).value]));
+        return true;
+      },
+      async submit(btn) {
+        const g = ui.guide;
+        this.leave();
+        if (g.start === "open") {
+          if (!g.openFrom.trim()) { fieldError("gd_open", "Enter the folder with your vault."); $("gd_open").focus(); return; }
+          try { await withBusy(btn, "Opening…", () => api("POST", "/api/vault/open", { folder: g.openFrom })); } catch (ex) { fieldError("gd_open", ex.message); $("gd_open").focus(); }
+          return;                                                // the lock screen takes over and asks for the passphrase
+        }
+        if (g.start === "import") {
+          const f = $("gd_file").files[0];
+          if (!f && !g.file) { fieldError("gd_file", "Choose a backup file."); $("gd_file").focus(); return; }
+          if (f && f.size > 30e6) { fieldError("gd_file", "This is too large to be a PatchPilot backup."); $("gd_file").focus(); return; }
+          if (!g.filePw) { fieldError("gd_filepw", "Enter the password of this file."); $("gd_filepw").focus(); return; }
+          if (f) { g.file = await readFile(f); g.fileName = f.name; }
+          try { g.backup = (await withBusy(btn, "Opening…", () => api("POST", "/api/backup/inspect", { file: g.file, password: g.filePw }))).result; }
+          catch (ex) { const at = /password/i.test(ex.message) ? "gd_filepw" : "gd_file"; fieldError(at, ex.message); $(at).focus(); return; }
+        }
+        if (g.custom) {
+          const full = await withBusy(btn, "Checking…", () => checkPlaces("gd"));
+          if (!full) return;
+          usePlaces("gd", full);
+        }
+        guideGo("protect");
+      },
+    },
+    protect: {
+      title: "Choose your master passphrase",
+      get lead() {
+        return `It encrypts the vault${ui.guide.start === "import" ? " on this PC, and may differ from the one on your other PC" : ""}. PatchPilot asks for it when it starts and after it locks.`;
+      },
+      form: true,
+      next: () => (ui.guide.start === "import" ? "Import and create vault" : "Create vault"),
+      body() {
+        const g = ui.guide, folder = (g.custom && g.places?.vault) || ui.state.standard_folders?.vault || "";
+        return `
+          ${g.start === "import" && g.backup ? backupSummary(g.backup) : ""}
+          <div class="form-grid">
+            ${pwField("gd_pw1", "Master passphrase", "At least 12 characters. A few unrelated words work well.", true)}
+            ${pwField("gd_pw2", "Repeat it")}
+          </div>
+          <div class="caution-box">Write it down somewhere safe. If you forget it, nobody can open the vault.</div>
+          ${facts([["Vault file", `<span class="mono">${esc(`${folder.replace(/[\\/]+$/, "")}\\vault.pp`)}</span>`], ["Encryption", "AES-256-GCM. The key is made from your passphrase and is never stored."]])}`;
+      },
+      wire(page) {
+        wireEye(page);
+        const inp = $("gd_pw1"), hint = $("gd_pw1_hint"), text = hint.textContent;
+        inp.addEventListener("input", () => { const n = inp.value.length; hint.textContent = n === 0 ? text : n < 12 ? `${n} of 12 characters` : "Long enough"; });
+        page.addEventListener("keyup", (e) => {
+          const on = e.getModifierState?.("CapsLock"), err = $("gd_err");
+          if (on && !err.textContent) err.textContent = "Caps Lock is on.";
+          else if (!on && err.textContent === "Caps Lock is on.") err.textContent = "";
+        });
+      },
+      focus: "gd_pw1",
+      async submit(btn) {
+        const g = ui.guide, pw = $("gd_pw1").value;
+        const errors = !pw ? [["gd_pw1", "Enter a passphrase."]]
+          : pw.length < 12 ? [["gd_pw1", `That is ${plural(pw.length, "character")}. Use at least 12.`]]
+          : pw !== $("gd_pw2").value ? [["gd_pw2", "The two passphrases do not match."]] : [];
+        if (!showFieldErrors(errors)) return;
+        const folders = g.custom ? g.places : { vault: "", backups: "", log: "" };
+        const imported = g.start === "import";
+        await withBusy(btn, imported ? "Importing…" : "Creating the vault…", () => (imported
+          ? api("POST", "/api/backup/import", { file: g.file, password: g.filePw, mode: "replace", new_master: pw, folders })
+          : api("POST", "/api/vault/create", { passphrase: pw, folders })));
+        Object.assign(g, { file: "", filePw: "" });
+        $("authLayer").dataset.wasOpen = "1";
+        guideGo("connect");
+      },
+    },
+    connect: {
+      title: "Connect your first AI app",
+      lead: "Choose the app and what it may do, then paste the result into the app. You can also do this later under AI Access.",
+      next: () => "Skip for now",
+      quiet: true,
+      body: () => `
+        <div class="card card-pad form-stack">${tokenFormHtml("guide")}</div>
+        <div id="gd_guard" class="caution-box hidden" role="alert">You have not copied the config yet, and it is shown only once.</div>`,
+      wire() {
+        const next = $("gd_next");
+        let warned = false;
+        const form = wireTokenForm("guide", () => {
+          next.textContent = "Continue";
+          next.className = form.copied() ? "btn-acc" : "btn";
+          if (form.copied()) $("gd_guard").classList.add("hidden");
+        });
+        this.leave = () => {
+          if (!form.created() || form.copied() || warned) return true;
+          warned = true;
+          $("gd_guard").classList.remove("hidden");
+          $("gd_guard").scrollIntoView({ block: "nearest" });
+          next.textContent = "Continue without copying";
+          return false;
+        };
+      },
+      focus: "guide_tool",
+    },
+    ready: {
+      title: "PatchPilot is ready",
+      get lead() {
+        return (ui.state.hosts || []).length
+          ? "Your machines are here. Scan them to see what is new since the backup was made."
+          : "Add your first machine. PatchPilot scans it right away and shows what needs updating.";
+      },
+      next: () => ((ui.state.hosts || []).length ? "Scan all machines" : "Add a machine"),
+      other: "Go to Home",
+      facts() {
+        const st = ui.state, mcp = st.mcp || {}, n = (st.hosts || []).length;
+        const apps = (st.agents || []).filter((a) => !a.expired).map((a) => a.name);
+        return facts([
+          ["Vault", `<span class="mono">${esc(st.vault_path)}</span>`],
+          ["MCP server", mcp.error ? `Did not start: ${esc(mcp.error)}` : mcp.running ? `Running at <span class="mono">${esc(mcp.url)}</span>` : "Starting…"],
+          ["AI apps", apps.length ? `${esc(apps.join(", "))}${ui.guide.backup?.apps.length ? ". Those from your backup have to be connected again on this PC." : ""}` : "None yet. Connect one under AI Access."],
+          ["Machines", n ? `${n} from your backup` : "None yet"],
+        ]);
+      },
+      body() {
+        const lock = ui.state.autolock;
+        return `
+          <div id="gd_facts">${this.facts()}</div>
+          ${guideBlock("Good to know", `
+            <ul class="plain-list row-sub">
+              <li>Keep PatchPilot open while AI apps should be able to use it.</li>
+              <li>${lock ? `It locks after ${lock} minutes without use, and the MCP server locks with it. You can change both in Settings.` : "It does not lock by itself. You can change that in Settings."}</li>
+              <li>This guide is in Settings if you want to read it again.</li>
+            </ul>`)}`;
+      },
+      refresh() { const t = document.createElement("template"); t.innerHTML = this.facts(); patchChildren($("gd_facts"), t.content); },
+    },
+  };
+
+  const finishGuide = (then) => attempt(async () => {
+    await api("POST", "/api/settings", { onboarded: true });
+    closeGuide(() => { go("home", null, true); then?.(); });
+  });
+
+  function renderGuide() {
+    const el = $("authLayer"), st = ui.state;
+    ui.guide ??= newGuide(st.vault_exists ? "connect" : "welcome");
+    const g = ui.guide, p = GUIDE_PAGES[g.step], key = `guide:${g.read ? "read" : "setup"}:${g.step}`;
+    const light = st.theme === "light";
+    if (el.dataset.mode === key) {
+      p.refresh?.();
+      if ($("gd_theme").dataset.now !== st.theme) { $("gd_theme").dataset.now = st.theme; $("gd_theme").textContent = light ? "Dark theme" : "Light theme"; }
+      return;
+    }
+    el.dataset.mode = key;
+    if (!st.locked) el.dataset.wasOpen = "1";
+    const steps = GUIDE.filter((s) => !g.read || s.learn), at = steps.findIndex((s) => s.id === g.step);
+    const group = (label, list) => `
+      <div class="guide-group">
+        <div class="section-label">${label}</div>
+        <ol>${list.map((s) => {
+          const now = s.id === g.step, done = !now && (guideAt(s.id) < g.far || guideOver(s.id));
+          return `<li><button type="button" class="guide-step ${now ? "now" : done ? "done" : ""}" data-step="${s.id}" ${now ? 'aria-current="step"' : guideReach(s.id) ? "" : "disabled"}><span class="guide-num" aria-hidden="true">${done ? icon("check", 13) : steps.indexOf(s) + 1}</span><span>${s.name}</span></button></li>`;
+        }).join("")}</ol>
+      </div>`;
+    const last = at === steps.length - 1;
+    const next = p.next ? p.next() : g.read ? (last ? "Close" : "Continue") : g.step === "apps" ? "Set it up" : "Continue";
+    const other = p.other || (g.read ? (last ? "" : "Close") : GUIDE[guideAt(g.step)].learn && g.step !== "apps" ? (st.vault_exists ? "Back to setup" : "Skip to setup") : "");
+    const page = `
+      <div class="guide-page ${g.back ? "back" : ""}">
+        <header class="guide-head">
+          <p class="guide-count">Step ${at + 1} of ${steps.length}</p>
+          <h1 class="guide-title" tabindex="-1">${p.title}</h1>
+          <p class="guide-lead">${p.lead}</p>
+        </header>
+        ${p.body()}
+        <div id="gd_err" class="err-text" role="alert"></div>
+      </div>`;
+    el.innerHTML = `
+      <div class="guide">
+        <aside class="guide-rail" aria-label="Steps">
+          <div class="guide-brand"><span class="brand-mark" aria-hidden="true">PP</span><span class="row-text"><span class="brand-name">PatchPilot</span><span class="small muted">Welcome guide</span></span></div>
+          ${group("Get to know it", steps.filter((s) => s.learn))}
+          ${g.read ? "" : group("Set it up", steps.filter((s) => !s.learn))}
+          <button type="button" id="gd_theme" class="ghost-btn" data-now="${esc(st.theme)}">${light ? "Dark theme" : "Light theme"}</button>
+        </aside>
+        <div class="guide-main">
+          ${p.form ? `<form id="gd_form" class="guide-body" novalidate>${page}</form>` : `<div class="guide-body">${page}</div>`}
+          <footer class="guide-foot">
+            ${guideBeside(-1) ? `<button type="button" id="gd_back" class="btn">Back</button>` : "<span></span>"}
+            <div class="btn-row">
+              ${other ? `<button type="button" id="gd_other" class="${p.other ? "btn" : "ghost-btn"}">${other}</button>` : ""}
+              <button id="gd_next" ${p.form ? 'type="submit" form="gd_form"' : 'type="button"'} class="${p.quiet ? "btn" : "btn-acc"}">${next}</button>
+            </div>
+          </footer>
+        </div>
+      </div>`;
+
+    const body = el.querySelector(".guide-body"), btn = $("gd_next");
+    const forward = async () => {
+      if (btn.disabled) return;
+      if (p.submit) {
+        $("gd_err").textContent = "";
+        try { await p.submit(btn); } catch (ex) { if ($("gd_err")) { $("gd_err").textContent = ex.message; $("gd_err").scrollIntoView({ block: "nearest" }); } }
+      } else if (g.step === "ready") finishGuide(() => ((ui.state.hosts || []).length ? window.PP.scanAll() : openAddMachine()));
+      else if (g.read && last) closeGuide();
+      else guideGo(guideBeside(1));
+    };
+    if (p.form) body.addEventListener("submit", (e) => { e.preventDefault(); forward(); });
+    else btn.addEventListener("click", forward);
+    $("gd_back")?.addEventListener("click", () => guideGo(guideBeside(-1)));
+    $("gd_other")?.addEventListener("click", () => (g.step === "ready" ? finishGuide() : g.read ? closeGuide() : guideGo(st.vault_exists ? GUIDE[Math.max(g.far, guideAt("connect"))].id : "start")));
+    $("gd_theme").addEventListener("click", () => window.PP.toggleTheme());
+    el.querySelectorAll("[data-step]").forEach((b) => b.addEventListener("click", () => { if (b.dataset.step !== g.step) guideGo(b.dataset.step); }));
+    // Enter goes on while nothing else is selected
+    el.querySelector(".guide-title").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); forward(); } });
+    p.wire?.(body);
+    ((p.focus && $(p.focus)) || el.querySelector(".guide-title")).focus({ preventScroll: true });
+  }
+
+  // The vault was in a folder of its own choice, and that folder is not there: never mistake this for a new PC
+  function renderMissingScreen() {
+    const el = $("authLayer");
+    if (el.dataset.mode === "missing") return;
+    el.dataset.mode = "missing";
     el.innerHTML = `
       <div class="auth-box wide">
-        <div>
-          <h1 class="h1">Connect your AI app</h1>
-          <p class="sub">PatchPilot runs a private MCP server on this PC only. Create a token for Claude, Antigravity or another MCP client. You can also skip this and do it later under AI Access.</p>
+        <div class="auth-brand">
+          <div class="brand-mark" aria-hidden="true">PP</div>
+          <h1 class="h1" tabindex="-1">Your vault is not there</h1>
+          <p class="sub">Is it on a USB drive or in a network folder? Connect that, and PatchPilot notices by itself.</p>
         </div>
-        <div class="card card-pad form-stack">${tokenFormHtml("onboard")}</div>
-        <div id="onboardGuard" class="caution-box hidden" role="alert">You have not copied the config yet, and it is shown only once.</div>
-        <div class="btn-row" style="justify-content:flex-end;">
-          <button id="btnFinishOnboard" class="btn">Skip for now</button>
-        </div>
-      </div>
-    `;
-    const finish = $("btnFinishOnboard");
-    let warned = false;
-    const form = wireTokenForm("onboard", () => {
-      finish.textContent = "Continue to Home";
-      if (form.copied()) $("onboardGuard").classList.add("hidden");
+        <form id="ms_form" class="card card-pad form-stack" novalidate>
+          <div><div class="field-label">PatchPilot looked for</div><div class="mono" style="overflow-wrap:anywhere;">${esc(ui.state.vault_path)}</div></div>
+          ${placeField("ms_open", "Is it in another folder now?", "", "The folder with the file vault.pp.")}
+          <div class="btn-row" style="justify-content:space-between;">
+            <button type="button" id="ms_new" class="ghost-btn flush">Set up as new</button>
+            <button id="ms_go" type="submit" class="btn-acc">Open it there</button>
+          </div>
+        </form>
+      </div>`;
+    wireBrowse(el);
+    $("ms_form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const folder = $("ms_open").value.trim();
+      if (!folder) { fieldError("ms_open", "Enter the folder with your vault."); $("ms_open").focus(); return; }
+      try { await withBusy($("ms_go"), "Opening…", () => api("POST", "/api/vault/open", { folder })); } catch (ex) { if ($("ms_open")) { fieldError("ms_open", ex.message); $("ms_open").focus(); } }
     });
-    $("onboard_tool").focus();
-    finish.addEventListener("click", () => attempt(async () => {
-      if (form.created() && !form.copied() && !warned) {
-        warned = true;
-        $("onboardGuard").classList.remove("hidden");
-        finish.textContent = "Continue without copying";
-        return;
-      }
-      await api("POST", "/api/settings", { onboarded: true });
-      el.dataset.mode = "";
-      el.innerHTML = "";
-      go("home", null, true);
-    }));
+    $("ms_new").addEventListener("click", () => openConfirm("Set up PatchPilot as new?",
+      "PatchPilot then makes a new, empty vault and no longer looks for the old one. The old vault is not deleted.",
+      "Set up as new", false, () => { ui.guide = newGuide("start"); renderScreen(true); }));
+    el.querySelector(".h1").focus({ preventScroll: true });
   }
 
   // ---------- 1. HOME (Calm, Minimalist Overview) ----------
@@ -1844,12 +2348,12 @@
           <div><label class="field-label" for="bx_pw2">Repeat it</label>
             <input id="bx_pw2" type="password" class="input" autocomplete="off" /></div>
         </div>
-        <div><label class="field-label" for="bx_dir">Save in folder</label>
-          <input id="bx_dir" class="input mono" value="${esc(ui.state.backup_dir || "")}" spellcheck="false" /></div>
+        ${placeField("bx_dir", "Save in folder", ui.state.backup_dir, "The usual folder for this is in Settings under Folders.")}
         <div class="caution-box">Without this password nobody can open the file, not even you. Use at least 12 characters.</div>
         <div id="bx_err" class="err-text" role="alert"></div>
         <div class="btn-row" style="justify-content:flex-end;"><button id="bx_go" type="submit" class="btn-acc">Export</button></div>
       </form>`);
+    wireBrowse($("bxForm"));
     $("bxForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const v = (id) => $(id).value;
@@ -1869,10 +2373,10 @@
     });
   }
 
-  // fresh: there is no vault yet, so this creates one with a new master passphrase
-  function openImport(fresh = false) {
+  // Into the vault that is open. On a new PC the welcome guide does this.
+  function openImport() {
     let file = "", seen = null;
-    openModal(fresh ? "Restore from a backup" : "Import a backup", "Choose a .ppbackup file that PatchPilot exported.", `
+    openModal("Import a backup", "Choose a .ppbackup file that PatchPilot exported.", `
       <form id="biForm" class="form-stack" novalidate>
         <div><label class="field-label" for="bi_file">Backup file</label><input id="bi_file" type="file" accept=".ppbackup" class="input" /></div>
         <div><label class="field-label" for="bi_pw">Password of this file</label><input id="bi_pw" type="password" class="input" autocomplete="off" /></div>
@@ -1883,12 +2387,6 @@
     const again = () => { seen = null; $("bi_more").classList.add("hidden"); $("bi_go").textContent = "Open backup"; $("bi_err").textContent = ""; };
     $("bi_pw").addEventListener("input", again);
     $("bi_file").addEventListener("change", again);
-    const read = (f) => new Promise((ok, no) => {
-      const r = new FileReader();
-      r.onload = () => ok(String(r.result).split(",")[1] || "");
-      r.onerror = () => no(new Error("The file could not be read"));
-      r.readAsDataURL(f);
-    });
     $("biForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const stop = (id, msg) => { fieldError(id, msg); $(id).focus(); };
@@ -1900,42 +2398,25 @@
           if (!f) return stop("bi_file", "Choose a backup file.");
           if (f.size > 30e6) return stop("bi_file", "This is too large to be a PatchPilot backup.");
           if (!password) return stop("bi_pw", "Enter the password of this file.");
-          file = await read(f);
+          file = await readFile(f);
           seen = (await withBusy($("bi_go"), "Opening…", () => api("POST", "/api/backup/inspect", { file, password }))).result;
           const s = seen;
           $("bi_more").innerHTML = `
-            <div class="info-box">
-              <div class="strong" style="color:inherit;">Made ${fmtDateTime(s.made)}${s.pc ? ` on ${esc(s.pc)}` : ""}</div>
-              <div>${plural(s.hosts.length, "machine")}, ${plural(s.folders, "folder")}, ${plural(s.notes, "note")}</div>
-              <div>AI apps: ${s.apps.length ? esc(s.apps.join(", ")) : "none"}</div>
-            </div>
-            ${fresh ? `
-              <div class="form-grid">
-                <div><label class="field-label" for="bi_m1">New master passphrase</label><input id="bi_m1" type="password" class="input" autocomplete="off" /></div>
-                <div><label class="field-label" for="bi_m2">Repeat it</label><input id="bi_m2" type="password" class="input" autocomplete="off" /></div>
-              </div>
-              <p class="row-sub" style="margin:0;">For the vault on this PC. At least 12 characters; it may differ from the old one.</p>
-            ` : `
-              <fieldset class="fieldset">
-                <legend class="field-label">How to import</legend>
-                <label class="checkbox-label"><input type="radio" name="bi_mode" value="add" checked /><span>Add what is missing here: machines, folders and notes. Nothing here changes.</span></label>
-                <label class="checkbox-label"><input type="radio" name="bi_mode" value="replace" /><span>Replace everything here with the backup, also AI apps and settings. Your master passphrase stays.</span></label>
-              </fieldset>
-            `}
+            ${backupSummary(s)}
+            <fieldset class="fieldset">
+              <legend class="field-label">How to import</legend>
+              <label class="checkbox-label"><input type="radio" name="bi_mode" value="add" checked /><span>Add what is missing here: machines, folders and notes. Nothing here changes.</span></label>
+              <label class="checkbox-label"><input type="radio" name="bi_mode" value="replace" /><span>Replace everything here with the backup, also AI apps and settings. Your master passphrase stays.</span></label>
+            </fieldset>
             ${s.apps.length ? `<p class="row-sub" style="margin:0;">AI apps on another PC have to be connected again there.</p>` : ""}`;
           $("bi_more").classList.remove("hidden");
-          $("bi_go").textContent = fresh ? "Restore" : "Import";
-          ($("bi_m1") || $("bi_go")).focus();
+          $("bi_go").textContent = "Import";
+          $("bi_go").focus();
           return undefined;
         }
-        const body = { file, password, mode: "replace" };
-        if (fresh) {
-          if ($("bi_m1").value.length < 12) return stop("bi_m1", "Use at least 12 characters.");
-          if ($("bi_m1").value !== $("bi_m2").value) return stop("bi_m2", "The two passphrases do not match.");
-          body.new_master = $("bi_m1").value;
-        } else body.mode = document.querySelector("input[name=bi_mode]:checked").value;
+        const body = { file, password, mode: document.querySelector("input[name=bi_mode]:checked").value };
         const n = (ui.state.hosts || []).length;
-        if (!fresh && body.mode === "replace" && $("bi_go").dataset.sure !== "1") {
+        if (body.mode === "replace" && $("bi_go").dataset.sure !== "1") {
           $("bi_go").dataset.sure = "1";
           $("bi_go").textContent = "Yes, replace everything";
           $("bi_err").textContent = `This removes the ${plural(n, "machine")} stored here now. A copy of the vault is kept beside it.`;
@@ -1943,12 +2424,44 @@
         }
         const r = (await withBusy($("bi_go"), "Importing…", () => api("POST", "/api/backup/import", body))).result;
         closeModal();
-        if (fresh) { const el = $("authLayer"); el.dataset.mode = ""; el.innerHTML = ""; }
         toast(`${plural(r.added, "machine")} imported${r.skipped.length ? `, ${r.skipped.length} already here` : ""}`);
       } catch (ex) { if ($("bi_err")) $("bi_err").textContent = ex.message; else toast(ex.message, "bad"); }
       return undefined;
     });
     $("biForm").addEventListener("change", (e) => { if (e.target.name === "bi_mode") { delete $("bi_go").dataset.sure; $("bi_go").textContent = "Import"; $("bi_err").textContent = ""; } });
+  }
+
+  // Moves the vault, and chooses where new backups and the log go
+  function openFolders() {
+    openModal("Change folders", "The vault moves to its new folder. The old file is removed only after the new one has been checked.", `
+      <form id="flForm" class="form-stack" novalidate>
+        ${placeFields("fl", ui.state.folders)}
+        <div id="fl_err" class="err-text" role="alert"></div>
+        <div class="btn-row" style="justify-content:space-between;">
+          <button type="button" id="fl_std" class="ghost-btn flush">Use the standard folders</button>
+          <button id="fl_go" type="submit" class="btn-acc">Save</button>
+        </div>
+      </form>`, dirtyGuard("flForm"));
+    trackDirty("flForm");
+    wireBrowse($("flForm"));
+    watchPlaces("fl");
+    $("fl_std").addEventListener("click", () => { usePlaces("fl", ui.state.standard_folders); $("flForm").dataset.dirty = "1"; });
+    $("flForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("fl_err").textContent = "";
+      try {
+        const r = await withBusy($("fl_go"), "Saving…", async () => {
+          const full = await checkPlaces("fl");
+          if (!full) return null;
+          const changed = Object.fromEntries(Object.entries(full).filter(([id, path]) => path !== ui.state.folders[id]));
+          return Object.keys(changed).length ? api("POST", "/api/folders", changed) : {};
+        });
+        if (!r) return;
+        closeModal();
+        if (r.left?.length) toast(`Saved, but the old vault file is still there: ${r.left.join(", ")}. Delete it yourself.`, "bad");
+        else toast("Folders saved");
+      } catch (ex) { if ($("fl_err")) $("fl_err").textContent = ex.message; else toast(ex.message, "bad"); }
+    });
   }
 
   // Which devices may reach the MCP server; also turns the access on
@@ -2039,18 +2552,26 @@
           </div>
           <div class="list-row">
             <div class="row-text">
-              <div class="row-title">Encrypted vault</div>
-              <div class="row-sub mono">${esc(st.vault_path)}</div>
+              <div class="row-title">Lock now</div>
+              <div class="row-sub">Ctrl+L does the same.</div>
             </div>
-            <button class="btn sm" onclick="PP.lockVault()">Lock now</button>
+            <button class="btn sm" onclick="PP.lockVault()">Lock</button>
           </div>
+        </div>
+        <div class="card" data-key="folders">
           <div class="list-row">
             <div class="row-text">
-              <div class="row-title">Log file</div>
-              <div class="row-sub mono">${esc(st.log_path)}</div>
+              <div class="row-title">Folders</div>
+              <div class="row-sub">Where PatchPilot keeps the vault, new backups and the log.</div>
             </div>
-            <button class="btn sm" onclick="PP.openLogFile()">Open</button>
+            <div class="row-right">
+              <button class="btn sm" onclick="PP.openLogFile()">Open log</button>
+              <button class="btn sm" onclick="PP.changeFolders()">Change</button>
+            </div>
           </div>
+          <dl class="facts">
+            ${[["Vault", st.vault_path], ["Backups", st.folders?.backups], ["Log file", st.log_path]].map(([k, v]) => `<div class="fact"><dt>${k}</dt><dd class="mono">${esc(v)}</dd></div>`).join("")}
+          </dl>
         </div>
         <div class="card" data-key="backup">
           <div class="list-row wrap">
@@ -2062,6 +2583,15 @@
               <button class="btn sm" onclick="PP.exportBackup()">Export</button>
               <button class="btn sm" onclick="PP.importBackup()">Import</button>
             </div>
+          </div>
+        </div>
+        <div class="card" data-key="guide">
+          <div class="list-row">
+            <div class="row-text">
+              <div class="row-title">Welcome guide</div>
+              <div class="row-sub">How PatchPilot works with AI apps, what it can do and what you can ask.</div>
+            </div>
+            <button id="btnOpenGuide" class="btn sm" onclick="PP.openGuide()">Open</button>
           </div>
         </div>
         <div class="card card-pad" data-key="keys">
@@ -2148,7 +2678,7 @@
     `;
   }
 
-  // ---------- Token Form Component (used in Onboarding + Connect AI Modal) ----------
+  // ---------- Token form (used by the welcome guide and by Connect AI app) ----------
 
   function tokenFormHtml(prefix) {
     const hosts = ui.state?.hosts || [];
@@ -2203,6 +2733,13 @@
       </div>
       <div id="${prefix}_result" class="hidden form-stack">
         <div id="${prefix}_status"></div>
+        <div id="${prefix}_trust" class="card list-row wrap hidden">
+          <div class="row-text" style="flex:1 1 240px;">
+            <div class="row-title">First, trust PatchPilot's certificate</div>
+            <div class="row-sub">This app checks it, and this PC does not know it yet. Windows asks you to confirm; its window can open behind this one.</div>
+          </div>
+          <button id="${prefix}_trustgo" type="button" class="btn">Trust on this PC</button>
+        </div>
         <div id="${prefix}_hint" class="row-sub"></div>
         <pre id="${prefix}_code" class="code-box" tabindex="0"></pre>
         <div class="caution-box">This is shown only once. Copy it now.</div>
@@ -2257,6 +2794,7 @@
         f("status").innerHTML = test.ok
           ? `<div class="info-box">Token created. The connection test passed.</div>`
           : `<div class="caution-box">Token created, but the connection test failed: ${esc(test.detail || "see the live log")}</div>`;
+        f("trust").classList.toggle("hidden", perms.network || ui.state.mcp?.trusted || !["Claude Code", "Other / generic"].includes(f("tool").value));
         f("form").classList.add("hidden");
         f("result").classList.remove("hidden");
         f("copy").focus();
@@ -2265,6 +2803,11 @@
         fail(ex.message);
       }
     });
+    f("trustgo").addEventListener("click", () => attempt(async () => {
+      await withBusy(f("trustgo"), "Answer Windows…", () => api("POST", "/api/mcp/trust", { enabled: true }));
+      f("trust")?.classList.add("hidden");
+      toast("This PC now trusts PatchPilot's certificate");
+    }));
     f("copy").addEventListener("click", async () => {
       if (!(await copyText(f("code").textContent, "Config copied"))) return;
       copied = true;
@@ -2286,8 +2829,7 @@
     ui.modalGuard = guard;
     back.classList.remove("hidden");
     // Everything behind the dialog is out of reach for mouse, Tab and screen readers.
-    $("appShell").inert = true;
-    $("logDrawer").inert = true;
+    ["appShell", "logDrawer", "authLayer"].forEach((x) => { $(x).inert = true; });
     const first = $("modalBody").querySelector("[data-autofocus]") || $("modalBody").querySelector("input, select, textarea, button");
     (first || $("btnModalClose")).focus();
   }
@@ -2297,8 +2839,7 @@
     $("modalBackdrop").classList.add("hidden");
     $("modalBody").innerHTML = "";
     ui.modalGuard = null;
-    $("appShell").inert = false;
-    $("logDrawer").inert = false;
+    ["appShell", "logDrawer", "authLayer"].forEach((x) => { $(x).inert = false; });
     const ret = ui.modalReturn;
     ui.modalReturn = null;
     if (ret && ret !== document.body && ret.isConnected) ret.focus({ preventScroll: true });
@@ -2531,7 +3072,7 @@
           ${(ui.state.groups || []).length ? `<div>${folderSelect("ah_group", "")}</div>` : ""}
           <div id="ah_msg" role="status"></div>
           <div class="btn-row" style="justify-content:space-between; padding-top:4px;">
-            <button type="button" id="ah_back" class="ghost-btn">${icon("left", 13)} Back</button>
+            <button type="button" id="ah_back" class="ghost-btn flush">${icon("left", 13)} Back</button>
             <div class="btn-row">
               <button type="button" id="ah_test" class="btn">Test connection</button>
               <button type="submit" id="ah_save" class="btn-acc">Save and scan</button>
@@ -3205,6 +3746,8 @@
       return undefined;
     },
     editNetwork() { openNetwork(); },
+    changeFolders() { openFolders(); },
+    openGuide() { ui.guide = newGuide("welcome", true); renderChrome(); renderScreen(true); },
     exportBackup() { openExport(); },
     importBackup() { openImport(); },
     showBackup() { return attempt(() => api("POST", "/api/backup/show")); },
@@ -3436,12 +3979,16 @@
   document.addEventListener("pointerdown", pingActivity, { passive: true });
   document.addEventListener("wheel", pingActivity, { passive: true });
   document.addEventListener("mouseup", (e) => {
-    if (e.button === 3 && ui.state && !ui.state.locked && !modalOpen()) { e.preventDefault(); back(); }
+    if (e.button !== 3 || !ui.state || ui.state.locked || modalOpen()) return;
+    e.preventDefault();
+    if (ui.guide) $("gd_back")?.click();
+    else back();
   });
   document.addEventListener("keydown", (e) => {
     pingActivity();
     if (e.key === "Escape") {
       if (modalOpen()) requestCloseModal();
+      else if (ui.guide?.read) closeGuide();
       else closeMoreMenu(true);
       return;
     }
@@ -3453,7 +4000,7 @@
       window.PP.lockVault();
       return;
     }
-    if (modalOpen()) return;
+    if (modalOpen() || ui.guide) return;
     if (ctrl && e.key === "`") {
       e.preventDefault();
       toggleLogDrawer();

@@ -1,5 +1,6 @@
 """Palettes taken from the Ronin app (dark = 'RoninStyle' tokens.css; light = warm paper, Multi-Engine app.css)."""
 import json, os
+from .vault import put
 
 PALETTES = {
     "dark": dict(bg="#0b0c0e", elev="#111317", card="#16181d", card2="#1d2026", hover="#242830", border="#232529",
@@ -68,10 +69,15 @@ def apply(root, name):
 
 
 def load_settings(appdir):
-    try: return json.load(open(os.path.join(appdir, "settings.json")))
-    except Exception: return {}
+    try:
+        with open(os.path.join(appdir, "settings.json")) as f: st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError): return {}
 
 
 def save_settings(appdir, st):
+    """Written in one step: this file also knows where the vault is, so it must never be left half written."""
     os.makedirs(appdir, exist_ok=True)
-    json.dump(st, open(os.path.join(appdir, "settings.json"), "w"))
+    file = os.path.join(appdir, "settings.json")
+    with open(file + ".tmp", "w") as f: json.dump(st, f)
+    put(file + ".tmp", file)

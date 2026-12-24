@@ -9,13 +9,11 @@ Security guarantees:
 import asyncio, base64, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, backup, certs, engine, firewall, mcp_server, scan, ssh, theme
+from . import __version__, backup, certs, engine, firewall, folders, link, mcp_server, scan, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
-APPDIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
-VAULT_PATH = os.path.join(APPDIR, "vault.pp")
-LOG_PATH = os.path.join(APPDIR, "patchpilot.log")
+APPDIR = link.folder()
 MCP_KEEP = (0, 30, 60, 240, 480, 1440, 10080, -1)     # minutes the MCP server stays after the app locks; 0 = locks with it, -1 = until closed
 APPROVAL_TTL = 900
 AUTO_SCAN_HOURS = 6
@@ -73,11 +71,12 @@ def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
     """Ready-to-paste client configuration snippets for each AI tool. remote: the app runs on another device."""
     hdr = f"Bearer {tok}"
     exe, args = link_command()
-    link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": {"PATCHPILOT_TOKEN": tok}}}}, indent=2)
+    env = {"PATCHPILOT_TOKEN": tok, **{k: os.environ[k] for k in ("PATCHPILOT_DIR",) if os.environ.get(k)}}
+    link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": env}}}, indent=2)
     keep = " It starts PatchPilot.exe from where it is now, so do not move or rename that file."
     antigravity = "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers."
     cert = (f"First copy {certs.CA_FILE} to that device and let it trust the file (AI Access > Certificate > Show file). " if remote else
-            "" if trusted else "First let this PC trust PatchPilot's certificate (AI Access > Certificate > Trust on this PC). ")
+            "" if trusted else "First let this PC trust PatchPilot's certificate (Trust on this PC, here or under AI Access > Certificate). ")
     out = {
         "Antigravity": {
             "hint": cert + antigravity if remote else antigravity + keep,
@@ -124,10 +123,12 @@ class AppController:
     def __init__(self, vault_path=None, appdir=None, smoke=False, enable_timers=True):
         self.smoke = smoke
         self.appdir = appdir or APPDIR
-        self.vault_path = vault_path or os.path.join(self.appdir, "vault.pp")
-        self.log_path = os.path.join(self.appdir, "patchpilot.log")
         self.settings = {"theme": "dark", "onboarded": True} if smoke else theme.load_settings(self.appdir)
+        self.vault_path = vault_path or os.path.join(self.settings.get("vault_dir") or self.appdir, folders.VAULT)
         self.v = Vault(self.vault_path)
+        self.v.private = folders.same(os.path.dirname(self.vault_path), self.appdir)
+        self._seen = [0, False]                  # (when looked up, whether the vault file is there), for a vault in a chosen folder
+        self.pick_folder = None                  # set by the desktop window: Windows' own folder dialog
         self.srv = None                          # the MCP server (HTTPS)
         self.http = None                         # the same over plain HTTP, this PC only, for apps connected before v0.13
         self._fw = (0, "")                       # (when looked up, state of the Windows Firewall rules)
@@ -161,6 +162,116 @@ class AppController:
         if not self._lh:
             self.v.listeners.append(self.add_log)
             self._lh = True
+
+    # ---------- Folders (see folders.py)
+    @property
+    def log_path(self):
+        return folders.log_file() or os.path.join(self.settings.get("log_dir") or self.appdir, folders.LOG)
+
+    def backup_dir(self):
+        return self.settings.get("backup_dir") or downloads_dir()
+
+    def standard_folders(self):
+        return {"vault": self.appdir, "backups": downloads_dir(), "log": self.appdir}
+
+    def vault_there(self):
+        """Is the vault file where it should be? A network folder that is gone can take half a minute to say so, therefore a chosen folder is
+        looked at in a thread and the last answer is used meanwhile. Only the very first look is waited for, and not for long."""
+        if not self.v.locked: return True
+        if not self.settings.get("vault_dir"): return os.path.exists(self.vault_path)
+        when, _ = self._seen
+        if time.time() - when > 2:
+            self._seen[0] = time.time()
+
+            def find(path=self.vault_path):
+                there = os.path.exists(path)
+                if path == self.vault_path: self._seen[1] = there
+            t = threading.Thread(target=find, daemon=True); t.start()
+            if not when: t.join(3)
+        return self._seen[1]
+
+    def _vault_at(self, folder):
+        """Look for the vault in this folder from now on. "" is PatchPilot's own folder."""
+        if folder: self.settings["vault_dir"] = folder
+        else: self.settings.pop("vault_dir", None)
+        self.vault_path = self.v.path = os.path.join(folder or self.appdir, folders.VAULT)
+        self.v.private = not folder
+        self._seen = [0, False]
+
+    def _chosen(self, given):
+        """Folders the owner entered, checked and created: {"vault", "backups", "log"} -> path, or "" for the standard one."""
+        out = {}
+        for key, standard in self.standard_folders().items():
+            if key not in given: continue
+            text = str(given[key] or "").strip()
+            p = folders.look(text, key)["path"] if text else standard
+            out[key] = "" if folders.same(p, standard) else folders.prepare(p)
+        return out
+
+    def _remember(self):
+        try: self.save_settings()
+        except OSError as e: raise VaultError(f"PatchPilot could not save its settings in {self.appdir} ({e.strerror or e})") from None
+
+    def _use(self, chosen):
+        for key, name in (("backups", "backup_dir"), ("log", "log_dir")):
+            if key not in chosen: continue
+            if chosen[key]: self.settings[name] = chosen[key]
+            else: self.settings.pop(name, None)
+        if "log" in chosen and not self.smoke: folders.log_to(chosen["log"] or self.appdir, self.appdir)
+
+    def set_folders(self, given):
+        """Use other folders from now on. The vault moves along: the old file is removed only when the new one is in use."""
+        self.require_unlocked()
+        chosen, left = self._chosen(given), []
+        with self.v.lock:
+            new = chosen.get("vault")
+            if new is not None and not folders.same(new or self.appdir, os.path.dirname(self.vault_path)):
+                old, was = self.vault_path, self.settings.get("vault_dir", "")
+                self.v.move(os.path.join(new or self.appdir, folders.VAULT), private=not new)
+                moved = self.v.path
+                self._vault_at(new)
+                try: self._remember()
+                except VaultError as e:
+                    self._vault_at(was); self.vault_path = self.v.path = old
+                    try: os.remove(moved)
+                    except OSError: pass
+                    raise VaultError(f"{e}, so the vault stays where it was") from None
+                left = folders.follow(old, moved)
+                self._seen = [time.time(), True]
+        self._use(chosen)
+        self._remember()
+        self.v.log(f"folders: vault in {os.path.dirname(self.vault_path)}, backups in {self.backup_dir()}, log in {os.path.dirname(self.log_path)}")
+        for f in left: self.add_log("*", "warn", f"the old vault file could not be removed, delete it yourself: {f}")
+        return left
+
+    def open_vault(self, text):
+        """Use a vault that already exists in another folder. Only while there is none here: nobody may swap the vault of a locked app."""
+        if self.vault_there(): raise VaultError("This PC already has a vault")
+        p = folders.clean(text)
+        d = folders.find_vault(p)
+        if not d: raise VaultError(f"There is no vault ({folders.VAULT}) in {p}")
+        self._vault_at("" if folders.same(d, self.appdir) else d)
+        self._seen = [time.time(), True]
+        self._remember()
+
+    def may_choose_folders(self):
+        """Somebody who has opened the vault may look at folders, and so may somebody who has none yet."""
+        if self.v.locked and self.vault_there(): raise VaultError("PatchPilot is locked")
+
+    def look_at_folder(self, text, what):
+        self.may_choose_folders()
+        if what not in self.standard_folders(): raise VaultError("Unknown kind of folder")
+        r = folders.look(text, what)
+        if not self.v.locked and folders.same(r["path"], os.path.dirname(self.vault_path)): r["taken"] = False       # its own vault
+        return r
+
+    def browse(self, start):
+        """Windows' folder dialog. Returns "" when it was cancelled."""
+        self.may_choose_folders()
+        if self.pick_folder is None: raise VaultError("Type the folder instead")
+        start = os.path.expandvars(str(start or "").strip().strip('"'))
+        while start and not os.path.isdir(start) and os.path.dirname(start) != start: start = os.path.dirname(start)
+        return self.pick_folder(start if os.path.isdir(start) else os.path.expanduser("~")) or ""
 
     def touch(self):
         self.last_active = time.time()
@@ -420,9 +531,25 @@ class AppController:
                     pass
 
     # ---------- Vault lifecycle
-    def create_vault(self, pw: str):
-        os.makedirs(os.path.dirname(os.path.abspath(self.vault_path)), exist_ok=True)
-        self.v.create(pw)
+    def create_vault(self, pw: str, given=None):
+        """given: folders to use, as in _chosen(). Never while there is a vault: a locked app must not get another one behind its owner's back."""
+        if self.vault_there(): raise VaultError("This PC already has a vault")
+        chosen, made = self._chosen(given or {}), False
+        before, path, private = dict(self.settings), self.vault_path, self.v.private
+        if "vault" in chosen: self._vault_at(chosen["vault"])
+        try:
+            self.v.create(pw); made = True
+            self._use(chosen)
+            if given: self._remember()
+        except BaseException:                    # nothing half done: no vault whose place is forgotten, and no place without a vault
+            if made:
+                self.v.lock_now()
+                try: os.remove(self.v.path)
+                except OSError: pass
+            self.settings.clear(); self.settings.update(before)
+            self.vault_path = self.v.path = path; self.v.private = private; self._seen = [0, False]
+            raise
+        self._seen = [time.time(), True]
         self.touch()
         self.start_mcp()
         self.add_log("*", "info", "vault created and unlocked")
@@ -435,6 +562,7 @@ class AppController:
             self.add_log("*", "info", "app unlocked")
             return
         self.v.unlock(pw)
+        self._seen = [time.time(), True]
         engine.fail_interrupted(self.v)
         self.touch()
         self.start_mcp()
@@ -464,7 +592,7 @@ class AppController:
         """Write an encrypted backup. It holds every stored login, so the master passphrase is asked for again."""
         self.require_unlocked()
         if not self.v.check(master): raise VaultError("That is not your master passphrase")
-        folder = os.path.abspath(os.path.expandvars((folder or "").strip() or downloads_dir()))
+        folder = folders.clean((folder or "").strip() or self.backup_dir())
         if not os.path.isdir(folder): raise VaultError(f"There is no folder {folder}")
         blob = backup.pack(self.v, self.settings, pw, certs.pc_name(), __version__)
         path = os.path.join(folder, f"PatchPilot-{certs.pc_name()}-{time.strftime('%Y-%m-%d-%H%M%S')}.ppbackup")
@@ -478,11 +606,11 @@ class AppController:
     def show_backup(self):
         if self.last_backup and os.name == "nt": subprocess.Popen(f'explorer /select,"{self.last_backup}"')
 
-    def import_backup(self, blob, pw, mode, new_master=""):
-        """mode "replace" or "add". Without a vault (a new PC) this creates one, protected by new_master."""
+    def import_backup(self, blob, pw, mode, new_master="", given=None):
+        """mode "replace" or "add". Without a vault (a new PC) this creates one in the folders given, protected by new_master."""
         b = backup.unpack(blob, pw)
-        fresh = not os.path.exists(self.vault_path)
-        if fresh: self.create_vault(new_master); mode = "replace"
+        fresh = not self.vault_there()
+        if fresh: self.create_vault(new_master, given); mode = "replace"
         self.require_unlocked()
         if self.running_requests(): raise VaultError("Wait until the running patch, reboot or command has finished")
         if mode not in ("replace", "add"): raise VaultError("Choose how to import")
@@ -564,14 +692,19 @@ class AppController:
         if self.locked:                          # nothing about machines or work for somebody without the passphrase; it follows after unlocking
             logs, log_seq, busy_list = [], since_log_seq, []
 
+        there = self.vault_there()
         base = {
             "version": __version__,
             "locked": self.locked,
             "mcp_open": self.app_locked,         # locked window, MCP server still available
             "mcp_until": (self.app_locked_at + self._keep() * 60 if self._keep() > 0 else 0) if self.app_locked else 0,
             "mcp_keep": int(self.settings.get("mcp_keep", 0)),
-            "backup_dir": downloads_dir(),
-            "vault_exists": os.path.exists(self.vault_path),
+            "backup_dir": self.backup_dir(),
+            "vault_exists": there,
+            "vault_missing": not there and bool(self.settings.get("vault_dir")),       # it was in a chosen folder, which is not there now
+            "folders": {"vault": os.path.dirname(self.vault_path), "backups": self.backup_dir(), "log": os.path.dirname(self.log_path)},
+            "standard_folders": self.standard_folders(),
+            "can_browse": self.pick_folder is not None,
             "onboarded": bool(self.settings.get("onboarded", False)),
             "theme": self.settings.get("theme", "dark"),
             "group_by": self.settings.get("group_by", "folder"),
@@ -1301,12 +1434,31 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 if path.endswith("inspect"):
                     res = backup.summary(await asyncio.to_thread(backup.unpack, blob, pw))
                 else:
-                    res = await asyncio.to_thread(ctrl.import_backup, blob, pw, str(body.get("mode") or ""), str(body.get("new_master") or ""))
+                    given = body.get("folders") if isinstance(body.get("folders"), dict) else None
+                    res = await asyncio.to_thread(ctrl.import_backup, blob, pw, str(body.get("mode") or ""), str(body.get("new_master") or ""), given)
                 await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
                 return
 
+            # Folders. Looking and browsing also works before there is a vault, never on a locked screen
+            if method == "POST" and path == "/api/folders/look":
+                res = await asyncio.to_thread(ctrl.look_at_folder, str(body.get("path") or ""), str(body.get("what") or "vault"))
+                await send_json(send, 200, {"ok": True, "result": res})
+                return
+            if method == "POST" and path == "/api/folders/browse":
+                await send_json(send, 200, {"ok": True, "path": await asyncio.to_thread(ctrl.browse, str(body.get("start") or ""))})
+                return
+            if method == "POST" and path == "/api/folders":
+                left = await asyncio.to_thread(ctrl.set_folders, {k: body[k] for k in ("vault", "backups", "log") if k in body})
+                await send_json(send, 200, {"ok": True, "left": left, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/vault/open":
+                await asyncio.to_thread(ctrl.open_vault, str(body.get("folder") or ""))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+
             if method == "POST" and path == "/api/vault/create":
-                await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")))
+                given = body.get("folders") if isinstance(body.get("folders"), dict) else None
+                await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")), given)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/vault/unlock":

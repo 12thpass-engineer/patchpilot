@@ -1,7 +1,7 @@
 """Encrypted vault: scrypt (128 MiB) -> AES-256-GCM. Holds hosts, secrets, memory, pending actions.
 File format v2: {"v":2,"kdf":{...,"salt"},"nonce","ct"}; the kdf block is authenticated (AAD) so it cannot be downgraded.
 v1 files (lighter scrypt) are still readable and are upgraded on first unlock."""
-import base64, hashlib, hmac, json, os, secrets, shutil, subprocess, tempfile, threading, time
+import base64, hashlib, hmac, json, os, secrets, shutil, subprocess, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .jobs import Jobs
@@ -21,6 +21,15 @@ def _derive(pw: str, salt: bytes, n=KDF_N, r=KDF_R, p=KDF_P) -> bytes:
 
 def _aad(kdf: dict) -> bytes:
     return b"patchpilot-v2|" + json.dumps({k: kdf[k] for k in ("name", "n", "r", "p", "salt")}, sort_keys=True).encode()
+
+
+def put(tmp, path):
+    """Let a finished file take the place of the old one, in one step. A virus scanner or a cloud program may be reading the old one for a moment."""
+    for wait in (0.05, 0.1, 0.2, 0.4, 0.8, 0):
+        try: return os.replace(tmp, path)
+        except PermissionError:
+            if not wait: raise
+            time.sleep(wait)
 
 
 def _icacls(path, grant):
@@ -49,6 +58,7 @@ def harden_dir(path):
 class Vault:
     def __init__(self, path):
         self.path, self.data, self._key, self._kdf = os.fspath(path), None, None, None
+        self.private = False                         # True in PatchPilot's own folder: only there may it change access rights (folders.py)
         self.lock = threading.RLock()
         self.jobs = Jobs()                           # running and recent work, for the activity window
         self.listeners = []                          # callables(host, level, text): live log feed for the UI (never persisted)
@@ -71,19 +81,27 @@ class Vault:
 
     def create(self, pw: str):
         if os.path.exists(self.path):
-            raise VaultError("vault already exists")
+            raise VaultError(f"There is already a vault in {os.path.dirname(os.path.abspath(self.path))}")
         if len(pw) < 12:
             raise VaultError("master passphrase must be at least 12 characters")
-        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        d = os.path.dirname(os.path.abspath(self.path))
+        try: os.makedirs(d, exist_ok=True)
+        except OSError as e: raise VaultError(f"The folder {d} cannot be used: {e.strerror or e}") from None
         self._kdf = self._new_kdf()
         self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
         self.data = self.empty()
-        self.save()
-        harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
+        try: self.save()
+        except VaultError: self.data, self._key = None, None; raise
+        self._protect()
+
+    def _protect(self):
+        """Owner-only access to the vault and its folder, if that folder is PatchPilot's own."""
+        if self.private: harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
 
     def unlock(self, pw: str):
+        if not os.path.exists(self.path): raise VaultError(f"The vault file is not there: {self.path}")
         try:
-            blob = json.load(open(self.path))
+            with open(self.path) as f: blob = json.load(f)
             nonce, ct = base64.b64decode(blob["nonce"]), base64.b64decode(blob["ct"])
             if blob.get("v") == 2:
                 kdf = blob["kdf"]; salt = base64.b64decode(kdf["salt"])
@@ -103,7 +121,7 @@ class Vault:
             self.save()                              # upgrade to the stronger KDF
         else:
             self._kdf, self._key = blob["kdf"], key
-        harden_dir(os.path.dirname(os.path.abspath(self.path))); harden_file(self.path)
+        self._protect()
 
     def check(self, pw: str):
         """Is this the passphrase of the open vault?"""
@@ -125,14 +143,38 @@ class Vault:
         nonce = secrets.token_bytes(12)
         ct = AESGCM(self._key).encrypt(nonce, json.dumps(self.data).encode(), _aad(self._kdf))
         blob = {"v": 2, "kdf": self._kdf, "nonce": base64.b64encode(nonce).decode(), "ct": base64.b64encode(ct).decode()}
-        d = os.path.dirname(os.path.abspath(self.path))
-        fd, tmp = tempfile.mkstemp(dir=d)
-        with os.fdopen(fd, "w") as f:
-            json.dump(blob, f)
-        if os.path.exists(self.path):
-            try: shutil.copy2(self.path, self.path + ".bak")   # one rolling backup of the last good file
+        tmp = f"{self.path}.{secrets.token_hex(4)}.tmp"
+        try:
+            with os.fdopen(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600), "w") as f:
+                json.dump(blob, f)
+                if not self.private: f.flush(); os.fsync(f.fileno())    # a USB drive may be pulled out at any time
+            if os.path.exists(self.path):
+                try: shutil.copy2(self.path, self.path + ".bak")   # one rolling backup of the last good file
+                except OSError: pass
+            put(tmp, self.path)                                    # the file inherits the rights of its folder
+        except OSError as e:
+            try: os.remove(tmp)
             except OSError: pass
-        os.replace(tmp, self.path)                              # atomic; the file inherits the owner-only folder ACL
+            d = os.path.dirname(os.path.abspath(self.path))
+            raise VaultError(f"The vault could not be saved in {d}: {e.strerror or e}" + ("" if os.path.isdir(d) else ". Is the drive connected?")) from None
+
+    def move(self, path, private):
+        """Write the open vault to another place and read it back before anything relies on it. The old file stays; the caller removes it."""
+        with self.lock:
+            if self.data is None: raise VaultError("vault is locked")
+            if os.path.exists(path): raise VaultError(f"There is already a vault in {os.path.dirname(path)}")
+            old = self.path, self.private
+            self.path, self.private = path, private
+            try:
+                self._save()
+                with open(path) as f: blob = json.load(f)
+                AESGCM(self._key).decrypt(base64.b64decode(blob["nonce"]), base64.b64decode(blob["ct"]), _aad(blob["kdf"]))   # also proves that nothing was altered
+            except Exception as e:
+                self.path, self.private = old
+                try: os.remove(path)
+                except OSError: pass
+                raise e if isinstance(e, VaultError) else VaultError("The vault could not be read back from the new folder, so it stays where it was") from None
+            self._protect()
 
     # hosts: meta (safe to show AI) + secret (never leaves vault)
     _UNSET = object()

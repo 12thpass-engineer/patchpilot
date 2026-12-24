@@ -264,7 +264,7 @@ button, input, select, textarea {
 .row-main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
 .row-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .row-title { font-size: 14px; overflow-wrap: anywhere; font-weight: 600; color: var(--ink); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.row-sub { margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.row-sub { margin: 0; font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; text-wrap: pretty; }
 .row-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 
 .empty-state {
@@ -293,6 +293,7 @@ button, input, select, textarea {
 .btn-danger:hover:not(:disabled) { background: var(--bad-soft); border-color: var(--bad); }
 .ghost-btn { background: transparent; color: var(--muted); border: none; padding: 6px 9px; }
 .ghost-btn:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.ghost-btn.flush { margin-left: -9px; }      /* its text, not its invisible edge, lines up with what is above it */
 .ghost-btn.danger { color: var(--bad-text); }
 .ghost-btn.danger:hover:not(:disabled) { background: var(--bad-soft); color: var(--bad-text); }
 .icon-btn { background: transparent; color: var(--muted); border: none; padding: 0; width: 30px; min-height: 30px; border-radius: 6px; flex-shrink: 0; }
@@ -320,6 +321,13 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
   border: 1px solid var(--control); border-radius: 8px;
   padding: 7px 11px; min-height: 36px; font-size: 13.5px; width: 100%;
 }
+/* An arrow of our own: the built-in one moves the text 4px to the right, out of line with the other fields */
+.select {
+  appearance: none; padding-right: 34px; cursor: pointer; text-overflow: ellipsis;
+  background-image: var(--select-arrow); background-repeat: no-repeat; background-position: right 10px center; background-size: 16px 16px;
+}
+:root[data-theme="dark"] { --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
+:root[data-theme="light"] { --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%235d5a52' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E"); }
 .input::placeholder, .textarea::placeholder { color: var(--faint); opacity: 1; }
 .input:focus-visible, .select:focus-visible, .textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 0; border-color: var(--focus); }
 .input[aria-invalid="true"] { border-color: var(--bad); }
@@ -453,6 +461,127 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--acc-btn); widt
 }
 .err-text { color: var(--bad-text); font-size: 13px; min-height: 20px; }
 .err-text.busy { color: var(--muted); }
+
+/* Welcome guide: the steps on the left, one page at a time on the right, the buttons always in the same place.
+   --edge is the distance from the page's text to the edge; body and footer share it, so both line up. */
+.auth-layer[data-mode^="guide"] { height: 100vh; min-height: 0; }
+.guide {
+  --edge: 44px;
+  display: grid; grid-template-columns: 232px minmax(0, 1fr); width: 100%; max-width: 1080px; height: 100%; max-height: 740px;
+  background: var(--card); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
+}
+.guide-rail {
+  display: flex; flex-direction: column; gap: 24px; min-height: 0; overflow-y: auto; padding: 24px 14px 14px;
+  background: var(--elev); border-right: 1px solid var(--border); user-select: none;
+}
+.guide-brand { display: flex; align-items: center; gap: 12px; padding: 0 10px; }
+.guide-brand .brand-mark { width: 36px; height: 36px; border-radius: 10px; font-size: 13.5px; flex-shrink: 0; }
+.guide-brand .row-text { gap: 0; }
+.guide-group { display: flex; flex-direction: column; gap: 8px; }
+.guide-group .section-label { padding: 0 10px; }
+.guide-group ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
+.guide-step {
+  display: flex; align-items: center; gap: 12px; width: 100%; min-height: 38px; padding: 0 10px; border: none; border-radius: 8px;
+  background: transparent; color: var(--muted); font-size: 13.5px; text-align: left; cursor: pointer; transition: background 120ms ease, color 120ms ease;
+}
+.guide-step:hover:not(:disabled) { background: var(--hover); color: var(--ink); }
+.guide-step:disabled { opacity: 1; color: var(--faint); cursor: default; }
+.guide-step.now, .guide-step.now:hover { background: var(--card2); color: var(--ink); font-weight: 600; cursor: default; }
+.guide-num {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 24px; height: 24px; border-radius: 50%;
+  border: 1px solid var(--control); font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums;
+}
+.guide-num .icon { vertical-align: 0; }
+.guide-step.now .guide-num { background: var(--acc-btn); border-color: var(--acc-btn); color: var(--acc-text); }
+.guide-step.done .guide-num { background: var(--ok-soft); border-color: transparent; color: var(--ok-text); }
+.guide-rail > .ghost-btn { margin-top: auto; justify-content: flex-start; padding: 0 10px; }
+
+.guide-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+/* The scrollbar gets a place of its own (10px), taken out of the padding, so nothing moves when it appears */
+.guide-body { flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable; padding: 32px calc(var(--edge) - 10px) 20px var(--edge); }
+.guide-page { display: flex; flex-direction: column; gap: 22px; animation: guideNext 170ms ease-out; }
+.guide-page.back { animation-name: guideBack; }
+@keyframes guideNext { from { opacity: 0; transform: translateX(10px); } to { opacity: 1; transform: none; } }
+@keyframes guideBack { from { opacity: 0; transform: translateX(-10px); } to { opacity: 1; transform: none; } }
+.guide-head { display: flex; flex-direction: column; gap: 6px; }
+.guide-count { margin: 0; font-size: 12.5px; font-weight: 500; color: var(--faint); font-variant-numeric: tabular-nums; }
+.guide-title { margin: 0; font-size: 24px; line-height: 1.25; font-weight: 650; letter-spacing: -0.02em; text-wrap: balance; }
+.guide-title:focus, .guide-title:focus-visible, .auth-box .h1:focus { outline: none; }
+.guide-lead { margin: 0; max-width: 72ch; font-size: 14px; color: var(--muted); text-wrap: pretty; }
+.guide-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px var(--edge);
+  border-top: 1px solid var(--border);
+}
+.guide-foot .btn, .guide-foot .btn-acc { min-height: 36px; min-width: 96px; }
+.guide-page > .err-text:empty { display: none; }
+.guide-note { display: flex; align-items: flex-start; gap: 9px; }
+.guide-note .icon { margin-top: 2px; }
+
+/* Tiles: equal columns, equal heights in a row */
+.tiles { display: grid; gap: 12px; list-style: none; margin: 0; padding: 0; }
+.tiles.two { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tiles.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tile { display: flex; align-items: flex-start; gap: 13px; padding: 14px 16px; border: 1px solid var(--border); border-radius: 10px; }
+.tiles.three .tile { flex-direction: column; }
+.tile .row-text { gap: 3px; }
+.tile .row-sub { line-height: 1.55; }
+
+/* AI app <-> PatchPilot <-> machines */
+.flow { display: grid; grid-template-columns: minmax(0, 1fr) 92px minmax(0, 1fr) 92px minmax(0, 1fr); }
+.flow-node {
+  display: flex; flex-direction: column; align-items: center; gap: 3px; padding: 16px 14px; text-align: center;
+  border: 1px solid var(--border); border-radius: 12px;
+}
+.flow-node .row-sub { text-wrap: balance; }
+.flow-node .host-tile { margin-bottom: 8px; }
+.flow-node .row-title { justify-content: center; }
+.flow-node.us { border-color: var(--focus); background: var(--acc-soft); }
+.flow-node.us .host-tile { background: var(--acc-btn); color: var(--acc-text); }
+.flow-link { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.flow-link .icon { color: var(--faint); }
+
+/* Name on the left, fact on the right, in one straight line down the card */
+.facts { margin: 0; }
+.fact { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 16px; padding: 9px 16px; border-bottom: 1px solid var(--border); font-size: 13px; }
+.fact:last-child { border-bottom: none; }
+.fact dt { font-weight: 600; }
+.fact dd { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.fact .mono, .fact dd.mono { font-size: 12.5px; }
+.asks { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; margin: 0; padding: 0; }
+.asks li { padding: 6px 12px; border-radius: 999px; background: var(--card2); font-size: 13px; }
+
+/* One of several ways to go on; what it needs opens inside its card, in line with its text */
+.choices { border: none; margin: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.choices legend { padding: 0; margin-bottom: 10px; }
+.choice { border: 1px solid var(--border); border-radius: 10px; transition: border-color 120ms ease, background 120ms ease; }
+.choice > label { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 12px; padding: 12px 16px; border-radius: 9px; cursor: pointer; }
+.choice > label:hover { background: var(--hover); }
+.choice:has(> label input:checked) { border-color: var(--focus); background: var(--acc-soft); }
+.choice:has(> label input:checked) > label:hover { background: transparent; }
+.choice:has(> label input:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
+.choice > label input:focus-visible { outline: none; }
+.choice-more { padding: 2px 16px 16px 44px; }
+h2.row-title { margin: 0; line-height: 1.5; }
+.card-more { padding: 14px 16px 16px; border-top: 1px solid var(--border); }
+.list-row:has(+ .card-more) { border-bottom: none; }
+.list-row + .facts { border-top: 1px solid var(--border); }
+.list-row:has(+ .facts) { border-bottom: none; }
+
+/* A folder: field and button of the same height, and the button always as wide as the others */
+.place-row { display: grid; grid-template-columns: minmax(0, 1fr) 92px; gap: 8px; }
+.place-row.solo { grid-template-columns: minmax(0, 1fr); }
+.place-row .btn { min-height: 36px; padding: 0; }
+.place-row .input { font-size: 12.5px; }
+.pw { position: relative; }
+.pw .input { padding-right: 40px; }
+.pw .input::-ms-reveal { display: none; }
+.pw .icon-btn { position: absolute; right: 3px; top: 3px; }
+input[type="file"].input { padding: 4px 11px 4px 5px; line-height: 26px; }
+input[type="file"].input::file-selector-button {
+  height: 26px; margin: 0 10px 0 0; padding: 0 10px; border: 1px solid var(--control); border-radius: 6px;
+  background: transparent; color: var(--ink); font: inherit; font-size: 12.5px; cursor: pointer;
+}
+input[type="file"].input::file-selector-button:hover { background: var(--hover); }
 
 /* Live Log Slide-Up Drawer */
 .app-shell.log-open { width: 50vw; }
@@ -625,6 +754,8 @@ button.host-tile:hover { color: var(--ink); background: var(--hover); }
   display: flex; flex-direction: column; gap: 8px; align-items: flex-end;
 }
 .toasts.beside-log { right: calc(50vw + 14px); max-width: calc(50vw - 90px); }
+/* On the guide the last button sits in that corner, so messages appear above it */
+.auth-layer[data-mode^="guide"]:not(.hidden) ~ .toasts { right: calc(max(28px, (100vw - 1080px) / 2) + 45px); bottom: calc(max(16px, (100vh - 740px) / 2) + 82px); }
 .toast {
   background: var(--card); color: var(--ink); border: 1px solid var(--control); border-radius: 10px;
   padding: 9px 9px 9px 14px; font-size: 13px; box-shadow: var(--shadow);
@@ -651,6 +782,30 @@ kbd {
 }
 @media (max-width: 640px) {
   .form-grid, .type-grid { grid-template-columns: 1fr; }
+}
+@media (max-height: 760px) {
+  .auth-layer[data-mode^="guide"] { padding-top: 16px; padding-bottom: 16px; }
+}
+/* Small windows: the guide fills them completely */
+@media (max-width: 960px), (max-height: 640px) {
+  .auth-layer[data-mode^="guide"] { padding: 0; }
+  .auth-layer[data-mode^="guide"]:not(.hidden) ~ .toasts { right: 32px; bottom: 76px; }
+  .guide { --edge: 32px; grid-template-columns: 204px minmax(0, 1fr); max-width: none; max-height: none; border: none; border-radius: 0; }
+  .guide-body { padding-top: 26px; }
+  .guide-page { gap: 20px; }
+  .flow { grid-template-columns: minmax(0, 1fr) 80px minmax(0, 1fr) 80px minmax(0, 1fr); }
+  .flow-node { padding: 14px 8px; }
+}
+@media (max-height: 640px) {
+  .guide-rail { gap: 16px; padding-top: 18px; padding-bottom: 8px; }
+  .guide-step { min-height: 34px; }
+  .guide-foot { padding-top: 11px; padding-bottom: 11px; }
+}
+@media (max-width: 720px) {
+  .guide { grid-template-columns: minmax(0, 1fr); }
+  .guide-rail { display: none; }
+  .tiles.two, .tiles.three, .flow { grid-template-columns: minmax(0, 1fr); }
+  .flow-link { padding: 8px 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; animation-iteration-count: 1 !important; transition-duration: 0.01ms !important; }

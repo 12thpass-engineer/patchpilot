@@ -8,7 +8,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization as ser
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
-from .vault import VaultError
+from .vault import VaultError, put
 
 CA_FILE, LINK_FILE = "patchpilot-ca.crt", "link.json"
 SUFFIXES = ("local", "lan", "home", "home.arpa", "localdomain", "fritz.box")
@@ -103,7 +103,7 @@ def publish(appdir, url, ca):
     for name, text in ((CA_FILE, ca), (LINK_FILE, json.dumps({"url": url, "ca": ca}))):
         tmp = os.path.join(appdir, name + ".tmp")
         with open(tmp, "w", encoding="ascii", newline="\n") as f: f.write(text)
-        os.replace(tmp, os.path.join(appdir, name))
+        put(tmp, os.path.join(appdir, name))
 
 
 # ---- trust on this PC (Windows certificate store of the signed-in user; Windows itself asks the user to confirm)

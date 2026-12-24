@@ -4,11 +4,9 @@ Falls back cleanly to Microsoft Edge / Chrome --app mode (or system browser) if 
 Secrets never leave the encrypted vault and are never returned to the UI or to AI tools.
 """
 import json, logging, logging.handlers, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
-from . import engine, mcp_server, theme, ui_server
+from . import engine, folders, mcp_server, theme, ui_server
 
 APPDIR = ui_server.APPDIR
-VAULT = ui_server.VAULT_PATH
-LOG = ui_server.LOG_PATH
 
 
 def setup_logging():
@@ -16,12 +14,10 @@ def setup_logging():
     for s in ("stdout", "stderr"):          # frozen --noconsole exe has no std streams
         if getattr(sys, s) is None:
             setattr(sys, s, open(os.devnull, "w"))
-    h = logging.handlers.RotatingFileHandler(LOG, maxBytes=500_000, backupCount=2, encoding="utf-8")
-    h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     if not root.handlers:
-        root.addHandler(h)
+        folders.log_to(theme.load_settings(APPDIR).get("log_dir") or APPDIR, APPDIR)
     logging.getLogger("patchpilot").info("PatchPilot starting")
 
 
@@ -103,6 +99,16 @@ class CloseGuard:
         self.win.destroy()
 
 
+def folder_picker(win):
+    """Windows' own folder dialog, in front of our window. Gives "" when it was cancelled."""
+    def pick(start):
+        import webview
+        kind = webview.FileDialog.FOLDER if hasattr(webview, "FileDialog") else webview.FOLDER_DIALOG
+        got = win.create_file_dialog(kind, directory=start)
+        return str(got[0]) if got else ""
+    return pick
+
+
 def _run_fallback_wait_window(url, ctrl):
     """Small minimal control window keeping the local MCP + UI servers alive when using browser fallback."""
     import tkinter as tk
@@ -150,9 +156,11 @@ def run_desktop():
                 background_color=bg,
             )
             CloseGuard(ctrl, win)
+            ctrl.pick_folder = folder_picker(win)
             webview.start()
         except Exception as e:
             logging.getLogger("patchpilot").warning("pywebview unavailable (%s); using browser fallback", e)
+            ctrl.pick_folder = None              # a browser cannot show it, so folders are typed there
             _run_fallback_wait_window(ui_srv.url, ctrl)
     finally:
         ui_srv.should_exit = True
@@ -197,12 +205,89 @@ PAGE_CHECK = """(function () {
   check("export", function () { PP.closeModal(); PP.exportBackup(); }, "#bx_pw2");
   check("import", function () { PP.importBackup(); }, "#bi_file");
   check("allowed devices", function () { PP.setNetwork(true); }, "#nw_list");
+  check("change folders", function () { PP.closeModal(); PP.changeFolders(); }, "[data-browse=fl_vault]");
+  check("guide from settings", function () { PP.closeModal(); PP.openGuide(); if (document.querySelectorAll(".guide-step").length !== 4) throw new Error("steps"); }, ".guide-title");
+  document.getElementById("gd_other").click();
   check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
   check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");
   check("permissions", function () { PP.closeModal(); PP.go("ai"); document.querySelector("[aria-label='Permissions of demo-app']").click(); }, "#permBox [data-perm=command]");
   PP.closeModal();
   return bad.length ? bad.join(", ") : "ok";
 })()"""
+
+
+def _first_start_check(win, ctrl, folder):
+    """A new PC: walk through the whole guide in the real window, make a vault in a folder of its own and end at Home. "ok" or what went wrong."""
+    now = "(function () { var t = document.querySelector('.guide-title'); return t && !document.getElementById('gd_next').disabled ? t.textContent : ''; })()"
+
+    def at(title, timeout=10):
+        end = time.time() + timeout
+        while time.time() < end:
+            if win.evaluate_js(now) == title:
+                return
+            time.sleep(0.1)
+        raise AssertionError(f"'{title}' did not appear; on screen: {win.evaluate_js('document.body.innerText.slice(0, 250)')!r}")
+
+    def click(id):
+        win.evaluate_js(f"document.getElementById('{id}').click()")
+    try:
+        for title in ("Welcome to PatchPilot", "How it works", "What it can do", "Working with AI apps"):
+            at(title)
+            click("gd_next")
+        at("Set up PatchPilot")
+        click("gd_custom")
+        win.evaluate_js(f"document.getElementById('gd_vault').value = {json.dumps(folder)}")
+        click("gd_next")
+        at("Choose your master passphrase")
+        win.evaluate_js("document.getElementById('gd_pw1').value = document.getElementById('gd_pw2').value = 'smoke-test-passphrase'")
+        click("gd_next")
+        at("Connect your first AI app", 20)
+        click("gd_next")
+        at("PatchPilot is ready")
+        if ctrl.v.locked or not os.path.isfile(os.path.join(folder, folders.VAULT)):
+            return "the vault is not in the chosen folder"
+        got = _folder_dialog_check(ctrl, folder)
+        if got != "ok":
+            return got
+        click("gd_other")
+        end = time.time() + 6
+        while time.time() < end:
+            if win.evaluate_js("!document.getElementById('appShell').classList.contains('hidden') && Boolean(document.querySelector('#viewRoot h1'))") is True:
+                return "ok"
+            time.sleep(0.1)
+        return "Home did not open after the guide"
+    except AssertionError as e:
+        return str(e)
+
+
+def _folder_dialog_check(ctrl, folder):
+    """Windows' own folder dialog opens at the folder asked for, and its button gives that folder back."""
+    import ctypes
+    from ctypes import wintypes
+    user, got, found = ctypes.windll.user32, [], []
+    t = threading.Thread(target=lambda: got.append(ctrl.browse(folder)), daemon=True)
+    t.start()
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(hwnd, _):
+        pid, name = wintypes.DWORD(), ctypes.create_unicode_buffer(64)
+        user.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        user.GetClassNameW(wintypes.HWND(hwnd), name, 64)
+        if pid.value == os.getpid() and name.value == "#32770" and user.IsWindowVisible(wintypes.HWND(hwnd)):
+            found.append(hwnd)
+        return True
+    opened, end = False, time.time() + 15
+    while t.is_alive() and time.time() < end:
+        found.clear()
+        user.EnumWindows(look, 0)
+        if found:
+            opened = True
+            t.join(0.7)                          # it needs a moment before it listens
+            user.PostMessageW(wintypes.HWND(found[0]), 0x0111, 1, 0)      # its default button
+        t.join(0.5)
+    if got and got[0] and os.path.samefile(got[0], folder):      # Windows may spell it differently (RUNNER~1)
+        return "ok"
+    return f"the folder dialog {'gave ' + repr(got) if opened else 'did not open'}"
 
 
 def _press_x(win):
@@ -248,7 +333,7 @@ def smoke():
         open(out, "w", encoding="utf-8").write("SMOKE FAIL: timed out waiting for desktop smoke test")
         os._exit(1)
 
-    wd = threading.Timer(40.0, watchdog)
+    wd = threading.Timer(100.0, watchdog)
     wd.daemon = True
     wd.start()
 
@@ -302,18 +387,28 @@ def smoke():
         wv_res = {"ok": False, "detail": "not run"}
         import webview
 
-        win = webview.create_window("PatchPilot", ui_srv.url, width=960, height=640)
+        # First as a new user on a PC without a vault, then with the vault from above
+        new = ui_server.AppController(appdir=os.path.join(tmp, "new"), smoke=True, enable_timers=False)
+        new.settings["onboarded"] = False
+        new_srv = ui_server.serve_ui_in_thread(new)
+        ui_server.wait_ui_ready(new_srv, timeout=10)
+        win = webview.create_window("PatchPilot", new_srv.url, width=960, height=640)
         guard = CloseGuard(ctrl, win)
+        new.pick_folder = ctrl.pick_folder = folder_picker(win)
         wv_done = threading.Event()
 
         def check_window(w):
             try:
+                first = _first_start_check(w, new, os.path.join(tmp, "Chosen folder"))
+                new_srv.should_exit = True
+                new.shutdown()
+                w.load_url(ui_srv.url)
                 deadline = time.time() + 20
                 ready = False
                 while time.time() < deadline and not ready:
                     try:
                         ready = w.evaluate_js(
-                            "Boolean(document.title === 'PatchPilot' && window.PP && document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))"
+                            f"Boolean(location.port === '{ui_srv.port}' && document.title === 'PatchPilot' && window.PP && document.getElementById('appShell') && !document.getElementById('appShell').classList.contains('hidden'))"
                         )
                     except Exception as ex:
                         wv_res["detail"] = repr(ex)
@@ -321,8 +416,10 @@ def smoke():
                 if ready:
                     pages = w.evaluate_js(PAGE_CHECK)
                     closing = _close_check(w, ctrl) if pages == "ok" else "not run"
-                    wv_res["ok"] = pages == closing == "ok"
-                    wv_res["detail"] = f"pages: {pages}; closing: {closing}"
+                    wv_res["ok"] = first == pages == closing == "ok"
+                    wv_res["detail"] = f"first start: {first}; pages: {pages}; closing: {closing}"
+                else:
+                    wv_res["detail"] = f"first start: {first}; the app did not load after it. {wv_res['detail']}"
             except Exception as ex:
                 wv_res["detail"] = repr(ex)
             finally:
