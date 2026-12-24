@@ -4,6 +4,7 @@ v1 files (lighter scrypt) are still readable and are upgraded on first unlock.""
 import base64, hashlib, json, os, secrets, shutil, subprocess, tempfile, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+from .scan import KINDS
 
 KDF_N, KDF_R, KDF_P = 2**17, 8, 1          # ~128 MiB, a few tenths of a second
 LEGACY_N = 2**15
@@ -61,7 +62,7 @@ class Vault:
 
     @staticmethod
     def empty():
-        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": [], "chat": []}
+        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": [], "chat": [], "groups": []}
 
     def _new_kdf(self):
         return {"name": "scrypt", "n": KDF_N, "r": KDF_R, "p": KDF_P, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
@@ -93,7 +94,7 @@ class Vault:
         except Exception:
             raise VaultError("wrong passphrase or corrupt vault") from None
         self.data = json.loads(plain)
-        for k, dv in (("agents", {}), ("alerts", []), ("chat", [])): self.data.setdefault(k, dv)
+        for k, dv in (("agents", {}), ("alerts", []), ("chat", []), ("groups", [])): self.data.setdefault(k, dv)
         if legacy or (blob["kdf"]["n"], blob["kdf"]["r"], blob["kdf"]["p"]) != (KDF_N, KDF_R, KDF_P):
             self._kdf = self._new_kdf(); self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
             shutil.copy2(self.path, self.path + ".v1.bak") if legacy else None
@@ -130,8 +131,8 @@ class Vault:
     _UNSET = object()
 
     def add_host(self, name, address, kind, user, port=22, password=None, key_pem=None, notes="", extra=None):
-        if kind not in ("debian", "fedora", "proxmox", "openwrt", "docker", "portainer"):
-            raise VaultError("kind must be debian|fedora|proxmox|openwrt|docker|portainer")
+        if kind not in KINDS:
+            raise VaultError("kind must be " + "|".join(KINDS))
         with self.lock:
           self.data["hosts"][name] = {"address": address, "kind": kind, "user": user, "port": port,
                                     "notes": notes, "password": password, "key_pem": key_pem,
@@ -161,6 +162,54 @@ class Vault:
             if extra:
                 h.setdefault("extra", {}).update(extra)
         self.log(f"host updated: {name}")
+
+    # folders: an ordered list of names; a machine remembers the name of its folder in extra["group"]
+    def _group_name(self, name):
+        name = " ".join(str(name or "").split())
+        if not name or len(name) > 40: raise VaultError("Give the folder a name of up to 40 characters")
+        return name
+
+    def add_group(self, name):
+        name = self._group_name(name)
+        with self.lock:
+            if name.lower() in (g.lower() for g in self.data["groups"]): raise VaultError(f"There is already a folder named '{name}'")
+            self.data["groups"].append(name)
+        self.log(f"folder added: {name}"); return name
+
+    def rename_group(self, old, new):
+        new = self._group_name(new)
+        with self.lock:
+            if old not in self.data["groups"]: raise VaultError("Unknown folder")
+            if new.lower() in (g.lower() for g in self.data["groups"] if g != old): raise VaultError(f"There is already a folder named '{new}'")
+            self.data["groups"][self.data["groups"].index(old)] = new
+            for h in self.data["hosts"].values():
+                if h.get("extra", {}).get("group") == old: h["extra"]["group"] = new
+        self.log(f"folder renamed: {old} -> {new}")
+
+    def delete_group(self, name):
+        """The folder goes, its machines stay."""
+        with self.lock:
+            if name not in self.data["groups"]: raise VaultError("Unknown folder")
+            self.data["groups"].remove(name)
+            for h in self.data["hosts"].values():
+                if h.get("extra", {}).get("group") == name: h["extra"].pop("group")
+        self.log(f"folder removed: {name}")
+
+    def move_group(self, name, step):
+        with self.lock:
+            g = self.data["groups"]
+            if name not in g: raise VaultError("Unknown folder")
+            i = g.index(name); g.insert(max(0, min(len(g) - 1, i + (1 if step > 0 else -1))), g.pop(i))
+            self.save()
+
+    def move_hosts(self, names, group):
+        with self.lock:
+            if group and group not in self.data["groups"]: raise VaultError("Unknown folder")
+            for n in names:
+                ex = self.host(n).setdefault("extra", {})
+                if group: ex["group"] = group
+                else: ex.pop("group", None)
+        self.log(f"moved to {group or 'no folder'}: {', '.join(names)[:200]}")
 
     def add_memory(self, note: str):
         text = (note or "").strip()

@@ -184,7 +184,11 @@ PAGE_CHECK = """(function () {
     check("settings/" + t, function () { PP.go("settings"); PP.setSettingsTab(t); }, "#viewRoot [data-key=" + t + "]");
   });
   check("machine", function () { PP.go("machine-detail", "demo"); }, "#viewRoot #moreMenuBtn");
+  check("machine/installed", function () { PP.setDetailTab("installed"); }, "#viewRoot [data-key=inst-none]");
+  check("machine/checks", function () { PP.setDetailTab("checks"); }, "#viewRoot [data-key=checks] .switch");
   check("machine/safety", function () { PP.setDetailTab("safety"); }, "#hostNotesInput");
+  check("folder", function () { PP.go("machines"); PP.newFolder(); }, "#folderName");
+  check("add machine types", function () { PP.closeModal(); PP.openAddMachine(); document.querySelector("[data-cat=windows]").click(); }, "[data-type=windows-pc]");
   check("add machine", function () { PP.openAddMachineStep2("debian"); }, "#addHostForm");
   check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
   check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");

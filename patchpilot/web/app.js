@@ -7,12 +7,14 @@
     state: null,
     view: "home",            // home | machines | machine-detail | approvals | ai | snapshots | settings
     selectedHost: null,
-    detailTab: "updates",    // updates | safety
+    detailTab: "updates",    // updates | installed | checks | safety
     stack: [],               // where "Back" goes: [{view, host, tab, scroll}]
     machineFilter: "all",    // all | attention
     machineSearch: "",
     visibleNames: [],        // machines currently listed (for "select all")
     expandedParents: new Set(),
+    closedSections: new Set(), // folders the user has folded up
+    addCategory: "linux",
     selectedHosts: new Set(),
     expandedCmds: new Set(),
     expandedOutputs: new Set(),
@@ -116,9 +118,34 @@
     left: '<path d="m15 6-6 6 6 6"/>',
     close: '<path d="M6 6l12 12M18 6 6 18"/>',
     lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    folder: '<path d="M3 6.500A1.500 1.500 0 0 1 4.500 5h4.300l2.200 2.500h8.500A1.500 1.500 0 0 1 21 9v9a1.500 1.500 0 0 1-1.500 1.500h-15A1.500 1.500 0 0 1 3 18z"/>',
   };
+  // Generic drawings on purpose, no brand logos
+  const MACHINE_ICONS = {
+    server: ["Server", '<rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01M11 7.5h6M11 16.5h6"/>'],
+    desktop: ["Desktop PC", '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>'],
+    laptop: ["Laptop", '<rect x="5" y="5" width="14" height="10" rx="1.5"/><path d="M2.5 19h19l-2-4h-15z"/>'],
+    hypervisor: ["Virtualization", '<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 12.5 9 5 9-5"/><path d="m3 17 9 5 9-5" opacity=".5"/>'],
+    container: ["Container", '<path d="m12 3 8 4.5v9L12 21l-8-4.5v-9z"/><path d="m4 7.5 8 4.5 8-4.5M12 12v9"/>'],
+    router: ["Router", '<rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 16.5h.01M10.5 16.5h.01M17 13V9M13.5 6.5a5 5 0 0 1 7 0"/>'],
+    wifi: ["Access point", '<path d="M2.5 9.5a14 14 0 0 1 19 0M5.5 13a9.500 9.500 0 0 1 13 0M8.500 16.500a5 5 0 0 1 7 0"/><path d="M12 20h.01"/>'],
+    network: ["Switch", '<rect x="2.5" y="8" width="19" height="8" rx="1.500"/><path d="M6 12h2M10 12h2M14 12h2M18 12h.500"/>'],
+    shield: ["Firewall or filter", '<path d="M12 21.500s8-3.500 8-10V5.500l-8-3-8 3v6c0 6.500 8 10 8 10z"/><path d="m9 11.500 2 2 4-4"/>'],
+    storage: ["Storage", '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 7h8M8 11h8M8 17h.01M12 17h4"/>'],
+    database: ["Database", '<ellipse cx="12" cy="5.500" rx="8" ry="3"/><path d="M4 5.500v13c0 1.700 3.600 3 8 3s8-1.300 8-3v-13M4 12c0 1.700 3.600 3 8 3s8-1.300 8-3"/>'],
+    board: ["Single-board computer", '<rect x="6" y="6" width="12" height="12" rx="1.500"/><rect x="10" y="10" width="4" height="4"/><path d="M9 6V3M15 6V3M9 21v-3M15 21v-3M6 9H3M6 15H3M21 9h-3M21 15h-3"/>'],
+    cloud: ["Cloud server", '<path d="M7 18.500h10a4.500 4.500 0 0 0 .6-8.960A6 6 0 0 0 6.100 10.600 4 4 0 0 0 7 18.500z"/>'],
+    globe: ["Website", '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.700 2.700 3.500 6 3.500 9s-.8 6.300-3.500 9c-2.700-2.700-3.500-6-3.500-9S9.300 5.700 12 3z"/>'],
+    home: ["Smart home", '<path d="M3 11 12 4l9 7"/><path d="M5.500 9.500V20h13V9.500"/><path d="M12 13.500a1.800 1.800 0 0 1 1.800 1.800c0 1.400-1.800 2.700-1.800 2.700s-1.800-1.300-1.800-2.700a1.800 1.800 0 0 1 1.800-1.800z"/>'],
+    media: ["Media", '<rect x="3" y="5" width="18" height="12" rx="1.500"/><path d="m10.500 8.500 4 2.500-4 2.500zM8 20.500h8"/>'],
+    camera: ["Camera", '<path d="M3 8.500h3.500L8 6h8l1.500 2.500H21V19H3z"/><circle cx="12" cy="13.500" r="3.200"/>'],
+    lab: ["Test machine", '<path d="M9.500 3h5M10.500 3v6L5 18.500A1.700 1.700 0 0 0 6.500 21h11a1.700 1.700 0 0 0 1.500-2.500L13.500 9V3M8 15h8"/>'],
+  };
+  const machineIcon = (h) => (MACHINE_ICONS[h.icon] ? h.icon : MACHINE_ICONS[h.auto_icon] ? h.auto_icon : "server");
+  // The machine's picture with its state as a small dot. Decorative: the state is also written out in every row.
+  const hostTile = (h, dotCls) => `<span class="host-tile" aria-hidden="true">${icon(machineIcon(h), 20)}${dotCls ? `<span class="dot ${dotCls}"></span>` : ""}</span>`;
   const icon = (name, size = 14) =>
-    `<svg class="icon" aria-hidden="true" focusable="false" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
+    `<svg class="icon" aria-hidden="true" focusable="false" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || MACHINE_ICONS[name][1]}</svg>`;
   const SPIN = '<span class="spin" aria-hidden="true"></span>';
   const dotHtml = (cls) => `<span class="dot ${cls}" aria-hidden="true"></span>`;
 
@@ -257,10 +284,36 @@
   const requestTitle = (p) => ({ patch: "Patch", reboot: "Reboot", command: "Run a command on" }[p.action] || p.action) + ` ${p.host}`;
   const requestPhrase = (p) => requestTitle(p).replace(/^./, (c) => c.toLowerCase());
 
+  // Problems with the system's own update check: then "no updates" would be a guess
+  const unsure = (h) => (h.last_scan?.problems || []).some((p) => p.src === "system");
   const needsAttention = (h) => {
     const c = hostCounts(h);
-    return Boolean(c.sec || c.reboot || h.scan_error);
+    return Boolean(c.sec || c.reboot || h.scan_error || unsure(h));
   };
+
+  // What a failed update check usually means, in front of the machine's own words
+  function explainProblem(msg) {
+    if (/enterprise\.proxmox\.com|enterprise\.proxmox/.test(msg)) return "This Proxmox uses the subscription package source without a subscription. Switch it to the no-subscription source to get all updates.";
+    if (/resolv|timed out|unable to connect|could not connect|Operation not permitted|unexpected end of file|Failed to (download|send)|unreachable/i.test(msg)) return "This machine could not reach its update server.";
+    if (/not signed|NO_PUBKEY|expired/i.test(msg)) return "A package source on this machine has a missing or expired signing key.";
+    if (/neither apk nor opkg/.test(msg)) return "This router has no package manager, so only its firmware can be checked.";
+    return "";
+  }
+
+  const SOURCES = {
+    firmware: "Firmware", system: "System updates", docker: "Docker containers", podman: "Podman containers", apps: "Self-hosted apps", snap: "Snap apps",
+    flatpak: "Flatpak apps", winget: "Windows apps", fwupd: "Device firmware", npm: "Global npm packages", pip: "Python packages",
+  };
+  const srcOf = (u) => u.src || "system";
+  const patchable = (h) => (h.last_scan?.updates || []).filter((u) => (h.patch_parts || []).includes(srcOf(u)));
+  const typeTitle = (label) => (ui.state?.types || []).find((t) => t.id === label)?.title || String(label || "").replace(/^./, (c) => c.toUpperCase());
+
+  // When software on the machine was last updated: by PatchPilot, or as the machine itself remembers it
+  function lastPatched(h) {
+    const mine = h.last_patch?.t || 0, own = h.last_scan?.patched || 0;
+    const t = Math.max(mine, own);
+    return t ? { t, by: mine && own - mine < 900 ? "through PatchPilot" : "" } : null;
+  }
 
   function describeHost(h) {
     const c = hostCounts(h);
@@ -269,6 +322,7 @@
     if (c.sec) parts.push(plural(c.sec, "security update"));
     if (c.vulns) parts.push(plural(c.vulns, "known vulnerability", "known vulnerabilities"));
     if (c.reboot) parts.push("Reboot needed");
+    if (unsure(h)) parts.push("Updates could not be checked fully");
     return parts.join(" · ");
   }
 
@@ -287,6 +341,7 @@
     if (sec) pills.push(`<span class="pill pill-bad">${sec} security</span>`);
     if (pills.length) return { dot: "dot-bad", html: pills.join("") };
     if (reboot) return { dot: "dot-warn", html: `<span class="pill pill-warn">Reboot needed</span>` };
+    if (list.some(unsure)) return { dot: "dot-warn", html: `<span class="pill pill-warn">Check incomplete</span>` };
     if (upd) return { dot: "dot-warn", html: text(plural(upd, "update")) };
     if (unscanned) return { dot: "dot-muted", html: text(list.length > 1 ? `${unscanned} not scanned` : "Not scanned") };
     return { dot: "dot-ok", html: text("Up to date") };
@@ -502,8 +557,8 @@
 
     // MCP pill
     const mcp = st.mcp || {};
-    $("mcpDot").className = `dot ${mcp.error ? "dot-bad" : mcp.running ? "dot-ok" : "dot-warn"}`;
-    $("mcpText").textContent = mcp.error ? "MCP server failed" : mcp.running ? "MCP active · local" : "MCP starting…";
+    $("mcpDot").className = `dot ${mcp.enabled === false ? "dot-muted" : mcp.error ? "dot-bad" : mcp.running ? "dot-ok" : "dot-warn"}`;
+    $("mcpText").textContent = mcp.enabled === false ? "MCP turned off" : mcp.error ? "MCP server failed" : mcp.running ? "MCP active · local" : "MCP starting…";
 
     // Active nav
     const navTarget = ui.view === "machine-detail" ? "machines" : ui.view;
@@ -548,10 +603,10 @@
 
     const steady = (st.pending || []).map(({ expires_in, expAt, ...p }) => p);   // countdowns tick on their own
     const hash = JSON.stringify([
-      ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts],
+      ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts], [...ui.closedSections],
       [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
       [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
-      steady, st.hosts, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
+      steady, st.hosts, st.groups, st.group_by, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
     ]);
     if (!force && hash === ui.lastRenderHash) return;
     ui.lastRenderHash = hash;
@@ -793,7 +848,7 @@
             ${shown.map((h) => `
               <div class="list-row row-link" data-key="h:${esc(h.name)}">
                 <div class="row-main">
-                  ${dotHtml(statusOf([h]).dot)}
+                  ${hostTile(h, statusOf([h]).dot)}
                   <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
                     <span class="row-title">${esc(h.name)}</span>
                     <span class="row-sub">${esc(describeHost(h))}</span>
@@ -835,10 +890,10 @@
               return `
                 <div class="list-row row-link" data-key="${esc(h.name)}">
                   <div class="row-main">
-                    ${dotHtml(s.dot)}
+                    ${hostTile(h, s.dot)}
                     <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
                       <span class="row-title">${esc(h.name)}${kids.length ? ` <span class="small muted" style="font-weight:400;">+ ${plural(kids.length, "container")}</span>` : ""}</span>
-                      <span class="row-sub">${esc(h.label)} · ${esc(h.address)}</span>
+                      <span class="row-sub">${esc(typeTitle(h.label))} · ${esc(h.address)}</span>
                     </button>
                   </div>
                   <div class="row-right">${s.html}<span class="faint">${icon("right")}</span></div>
@@ -851,40 +906,83 @@
     `;
   }
 
-  // ---------- 2. MACHINES (Clean Airy List -> Click to Drill Down) ----------
+  // ---------- 2. MACHINES (folders -> list -> click to drill down) ----------
+  const CATEGORY_OF = (h) => ({ windows: "windows", openwrt: "network", proxmox: "virtual", docker: "virtual", portainer: "virtual" }[h.kind] || "linux");
+  // A container lives in its host's folder unless it was put in one of its own
+  const groupOf = (h) => h.group || (h.parent && hostByName(h.parent)?.group) || "";
+
+  function machineSections(matches, filtering) {
+    const st = ui.state, hosts = st.hosts || [], by = st.group_by || "folder";
+    const keyOfHost = by === "type" ? CATEGORY_OF : by === "folder" ? groupOf : () => "";
+    const defs = by === "type" ? (st.categories || []).map((c) => ({ id: c.id, title: c.title }))
+      : by === "folder" && (st.groups || []).length ? [...st.groups.map((g) => ({ id: g, title: g, folder: true })), { id: "", title: "No folder" }]
+      : [{ id: "", title: "", plain: true }];
+    return defs.map((d) => {
+      const mine = d.plain ? hosts : hosts.filter((h) => keyOfHost(h) === d.id);
+      const names = new Set(mine.map((h) => h.name));
+      const rows = [];
+      mine.filter((h) => !h.parent || !names.has(h.parent)).forEach((p) => {
+        const kids = mine.filter((c) => c.parent === p.name);
+        const visKids = kids.filter(matches);
+        if (!matches(p) && !visKids.length) return;
+        const open = filtering ? visKids.length > 0 : ui.expandedParents.has(p.name);
+        rows.push({ h: p, kids: kids.length, open, isChild: false });
+        if (open) visKids.forEach((k) => rows.push({ h: k, kids: 0, isChild: true }));
+      });
+      return { ...d, mine, rows, open: filtering || !ui.closedSections.has(`${by}:${d.id}`), key: `${by}:${d.id}` };
+    }).filter((s) => s.plain || s.rows.length || (s.folder && !filtering));
+  }
+
+  function machineRow({ h, kids, open, isChild }) {
+    const s = statusOf([h]);
+    const patched = lastPatched(h);
+    return `
+      <div class="list-row row-link ${isChild ? "indented" : ""}" data-key="${esc(h.name)}">
+        <div class="row-main">
+          <label class="check above"><input type="checkbox" aria-label="Select ${esc(h.name)}" ${ui.selectedHosts.has(h.name) ? "checked" : ""}
+            onchange="PP.toggleHostSel(${jsArg(h.name)}, this.checked)" /></label>
+          ${hostTile(h, s.dot)}
+          <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+            <span class="row-title">${esc(h.name)}${h.vmid ? ` <span class="small faint" style="font-weight:400;">CT ${esc(h.vmid)}</span>` : ""}</span>
+            <span class="row-sub">${esc(typeTitle(h.label))} · ${esc(h.address)}${patched ? ` · last patched ${relSpan(patched.t)}` : ""}</span>
+          </button>
+          ${kids ? `
+            <button class="chip-btn above" aria-expanded="${open}" onclick="PP.toggleParent(${jsArg(h.name)})">
+              ${plural(kids, "container")} ${icon(open ? "down" : "right", 12)}
+            </button>
+          ` : ""}
+        </div>
+        <div class="row-right">${s.html}<span class="faint">${icon("right")}</span></div>
+      </div>
+    `;
+  }
+
   function viewMachines() {
     const hosts = ui.state.hosts || [];
     const q = ui.machineSearch.trim().toLowerCase();
     const filtering = Boolean(q) || ui.machineFilter === "attention";
+    const by = ui.state.group_by || "folder";
 
     const matches = (h) => {
       if (ui.machineFilter === "attention" && !(needsAttention(h) || hostCounts(h).updates > 0)) return false;
-      return !q || `${h.name} ${h.address} ${h.label} ${h.kind} ${h.notes}`.toLowerCase().includes(q);
+      return !q || `${h.name} ${h.address} ${h.label} ${typeTitle(h.label)} ${h.notes} ${groupOf(h)}`.toLowerCase().includes(q);
     };
 
-    const rows = [];
-    hosts.filter((h) => !h.parent || !hostByName(h.parent)).forEach((p) => {
-      const kids = hosts.filter((c) => c.parent === p.name);
-      const visKids = kids.filter(matches);
-      if (!matches(p) && !visKids.length) return;
-      const open = filtering ? visKids.length > 0 : ui.expandedParents.has(p.name);
-      rows.push({ h: p, kids: kids.length, open, isChild: false });
-      if (open) visKids.forEach((k) => rows.push({ h: k, kids: 0, isChild: true }));
-    });
-
-    const names = rows.map((r) => r.h.name);
+    const secs = machineSections(matches, filtering);
+    const names = secs.filter((s) => s.open).flatMap((s) => s.rows.map((r) => r.h.name));
     ui.visibleNames = names;
     const selected = [...ui.selectedHosts];
     const selN = selected.length;
     const hiddenSel = selected.filter((n) => !names.includes(n)).length;
     const visSel = selN - hiddenSel;
     const hasGuests = selected.some((n) => hostByName(n)?.parent);
+    const nothing = hosts.length && !secs.some((s) => s.rows.length) && filtering;
 
     return `
       <div class="page-head">
         <div>
           <h1 class="h2">Machines</h1>
-          <p class="sub">Open a machine to see its updates, known vulnerabilities, snapshots and login.</p>
+          <p class="sub">Open a machine to see its updates, what is installed on it, and its login.</p>
         </div>
         ${hosts.length ? `
           <div class="btn-row">
@@ -903,10 +1001,21 @@
             <button class="${ui.machineFilter === "attention" ? "active" : ""}" aria-pressed="${ui.machineFilter === "attention"}" onclick="PP.setMachineFilter('attention')">With updates or problems</button>
           </div>
         </div>
+        <div class="toolbar" data-key="arrange" style="margin-top:-12px;">
+          <label class="checkbox-label muted" style="align-items:center; padding-left:8px;"><input type="checkbox" style="margin:0;" data-some="${visSel > 0 && visSel < names.length ? 1 : 0}"
+            ${names.length && visSel === names.length ? "checked" : ""} onchange="PP.selectListed(this.checked)" /><span class="muted">${selN ? `${selN} selected` : `Select all (${names.length})`}</span></label>
+          <div class="btn-row">
+            <label class="small muted" for="groupBy">Arrange by</label>
+            <select id="groupBy" class="select" style="width:auto; min-height:30px; padding:3px 8px;" onchange="PP.setGroupBy(this.value)">
+              ${[["folder", "Folder"], ["type", "Type"], ["none", "Name only"]].map(([id, lbl]) => `<option value="${id}" ${by === id ? "selected" : ""}>${lbl}</option>`).join("")}
+            </select>
+            <button class="btn sm" onclick="PP.newFolder()">${icon("folder")} New folder</button>
+          </div>
+        </div>
       ` : ""}
 
-      <div class="card" data-key="list">
-        ${rows.length === 0 ? `
+      ${!hosts.length || nothing ? `
+        <div class="card" data-key="empty">
           <div class="empty-state">
             <div class="empty-title">${!hosts.length ? "No machines yet" : q ? "No machine matches" : "No updates or problems"}</div>
             <div class="empty-sub">${!hosts.length ? "Add your first machine and PatchPilot checks it for updates right away." : q ? `Nothing found for "${esc(ui.machineSearch.trim())}".` : "Every scanned machine is up to date."}</div>
@@ -914,38 +1023,25 @@
               ${hosts.length ? `<button class="btn" onclick="PP.clearFilters()">Show all machines</button>` : `<button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button>`}
             </div>
           </div>
-        ` : `
-          <div class="list-row list-head" data-key="head">
-            <div class="row-main">
-              <label class="check"><input type="checkbox" aria-label="Select all listed machines" data-some="${visSel > 0 && visSel < names.length ? 1 : 0}"
-                ${visSel === names.length ? "checked" : ""} onchange="PP.selectListed(this.checked)" /></label>
-              <span>${selN ? `${selN} selected` : `${plural(rows.length, "machine")} listed`}</span>
-            </div>
-          </div>
-          ${rows.map(({ h, kids, open, isChild }) => {
-            const s = statusOf([h]);
-            return `
-              <div class="list-row row-link ${isChild ? "indented" : ""}" data-key="${esc(h.name)}">
-                <div class="row-main">
-                  <label class="check above"><input type="checkbox" aria-label="Select ${esc(h.name)}" ${ui.selectedHosts.has(h.name) ? "checked" : ""}
-                    onchange="PP.toggleHostSel(${jsArg(h.name)}, this.checked)" /></label>
-                  ${dotHtml(s.dot)}
-                  <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
-                    <span class="row-title">${esc(h.name)}${h.vmid ? ` <span class="small faint" style="font-weight:400;">CT ${esc(h.vmid)}</span>` : ""}</span>
-                    <span class="row-sub">${esc(h.label)} · ${esc(h.address)}${h.last_scan?.t ? ` · scanned ${relSpan(h.last_scan.t)}` : ""}</span>
-                  </button>
-                  ${kids ? `
-                    <button class="chip-btn above" aria-expanded="${open}" ${filtering ? "disabled" : ""} onclick="PP.toggleParent(${jsArg(h.name)})">
-                      ${plural(kids, "container")} ${icon(open ? "down" : "right", 12)}
-                    </button>
-                  ` : ""}
-                </div>
-                <div class="row-right">${s.html}<span class="faint">${icon("right")}</span></div>
+        </div>
+      ` : secs.map((s) => `
+        <section class="card" data-key="sec:${esc(s.key)}" ${s.plain ? "" : `aria-label="${esc(s.title)}"`}>
+          ${s.plain ? "" : `
+            <div class="folder-head" data-key="head">
+              <button class="folder-toggle" aria-expanded="${s.open}" onclick="PP.toggleSection(${jsArg(s.key)})">
+                ${icon(s.open ? "down" : "right", 13)}${s.folder ? icon("folder", 16) : ""}
+                <span class="strong">${esc(s.title)}</span><span class="small faint num">${s.mine.length}</span>
+              </button>
+              <div class="row-right">
+                ${s.mine.length && !s.open ? statusOf(s.mine).html : ""}
+                ${s.mine.length ? `<button class="ghost-btn sm" aria-label="Scan ${esc(s.title)}" onclick="PP.scanHosts(${jsArg(s.mine.map((h) => h.name))})">Scan</button>` : ""}
+                ${s.folder ? `<button class="ghost-btn sm" aria-label="Edit folder ${esc(s.title)}" onclick="PP.editFolder(${jsArg(s.id)})">Edit</button>` : ""}
               </div>
-            `;
-          }).join("")}
-        `}
-      </div>
+            </div>
+          `}
+          ${!s.open ? "" : s.rows.length ? s.rows.map(machineRow).join("") : `<div class="list-head" data-key="none">Nothing in this folder yet. Select machines and choose Move to folder.</div>`}
+        </section>
+      `).join("")}
 
       ${selN > 0 ? `
         <div class="bulk-bar" data-key="bulk" role="region" aria-label="Actions for selected machines">
@@ -957,6 +1053,7 @@
             <button class="btn sm" onclick="PP.bulkAction('scan')">Scan</button>
             <button class="btn-acc sm" onclick="PP.bulkAction('patch')">Queue patch</button>
             <button class="btn sm" onclick="PP.bulkAction('reboot')">Queue reboot</button>
+            <button class="btn sm" onclick="PP.moveToFolder(${jsArg(selected)})">Move to folder</button>
             ${hasGuests ? `<button class="btn sm" onclick="PP.bulkAction('snap-on')">Snapshots on</button><button class="btn sm" onclick="PP.bulkAction('snap-off')">Snapshots off</button>` : ""}
             <button class="btn-danger sm" onclick="PP.bulkAction('remove')">Remove</button>
           </div>
@@ -964,7 +1061,6 @@
       ` : ""}
     `;
   }
-
   // ---------- 2b. MACHINE DETAIL PAGE ----------
   function viewMachineDetail() {
     const h = hostByName(ui.selectedHost);
@@ -977,21 +1073,27 @@
     const c = hostCounts(h);
     const job = hostJob(h);
     const kids = (ui.state.hosts || []).filter((x) => x.parent === h.name);
-    const patchable = h.kind !== "portainer";
+    const canPatch = (h.patch_parts || []).length > 0;
     const patchReq = requestFor(h.name, "patch");
     const specs = [];
     if (osRelease(s)) specs.push(osRelease(s));
-    if (s?.docker) specs.push(`Docker ${s.docker}`);
-    if (s?.kernel) specs.push(`kernel ${s.kernel}`);
+    if (s?.model) specs.push(s.model);
+    if (s?.kernel) specs.push(/^build/.test(s.kernel) ? s.kernel : `kernel ${s.kernel}`);
     if (s?.cpus) specs.push(plural(Number(s.cpus) || 0, "core"));
-    const mem = String(s?.mem_mb || "").match(/Mem:\s+(\d+)/);
-    if (mem) specs.push(`${Math.max(1, Math.round(Number(mem[1]) / 1024))} GB memory`);
-    if (s?.disk) { const used = s.disk.split(/\s+/).find((x) => /^\d+%$/.test(x)); if (used) specs.push(`disk ${used} full`); }
+    // scans from before v0.10 kept the raw lines of `free` and `df`
+    const mem = Number(s?.mem_mb) || Number(String(s?.mem_mb || "").match(/Mem:\s+(\d+)/)?.[1]);
+    if (mem) specs.push(mem < 1000 ? `${mem} MB memory` : `${Math.round(mem / 1024)} GB memory`);
+    const disk = s?.disk_used ?? String(s?.disk || "").match(/(\d+)%/)?.[1];
+    if (disk) specs.push(`disk ${disk}% full`);
+    const patched = lastPatched(h);
 
     const vulns = s?.vulns || {};
-    const updates = [...(s?.updates || [])].sort((a, b) => Number(Boolean(b.security)) - Number(Boolean(a.security)));
+    const updates = [...(s?.updates || [])].sort((a, b) => Number(Boolean(b.security)) - Number(Boolean(a.security)) || (b.released || 0) - (a.released || 0));
+    const bySource = Object.keys(SOURCES).map((src) => [src, updates.filter((u) => srcOf(u) === src)]).filter(([, l]) => l.length);
+    const apps = s?.apps || [], services = s?.services || [], containers = s?.containers || [];
     const scanFirst = !s || Boolean(h.scan_error);
-    const patchFirst = !scanFirst && c.updates > 0;
+    const patchFirst = !scanFirst && patchable(h).length > 0;
+    const tab = (id, label) => `<button class="${ui.detailTab === id ? "active" : ""}" aria-pressed="${ui.detailTab === id}" onclick="PP.setDetailTab('${id}')">${label}</button>`;
 
     return `
       ${backBtn}
@@ -999,24 +1101,26 @@
       <section class="page-hero" data-key="hero">
         <div style="min-width:0; flex:1 1 280px;">
           <div class="hero-title-row">
+            <button class="host-tile big" title="Change icon" aria-label="Change icon of ${esc(h.name)}" onclick="PP.openEditMachine(${jsArg(h.name)})">${icon(machineIcon(h), 24)}</button>
             <h1 class="h1">${esc(h.name)}</h1>
             ${h.vmid ? `<span class="pill pill-neutral">CT ${esc(h.vmid)}</span>` : ""}
             ${c.reboot ? `<span class="pill pill-warn">Reboot needed</span>` : ""}
           </div>
-          <p class="sub">${esc(h.label)} · ${esc(h.address)}${s?.t ? ` · scanned ${relSpan(s.t)}` : ""}</p>
+          <p class="sub">${esc(typeTitle(h.label))} · ${esc(h.address)}${groupOf(h) ? ` · in ${esc(groupOf(h))}` : ""}${s?.t ? ` · scanned ${relSpan(s.t)}` : ""}</p>
+          ${patched ? `<p class="sub">Last patched <span class="strong">${fmtDate(patched.t)}</span> (${relSpan(patched.t)}${patched.by ? `, ${patched.by}` : ""})</p>` : s ? `<p class="sub">Last patched: not known</p>` : ""}
           ${specs.length ? `<p class="row-sub" style="margin:4px 0 0;">${esc(specs.join(" · "))}</p>` : ""}
         </div>
 
         <div class="btn-row">
           <button class="${scanFirst ? "btn-acc" : "btn"}" ${job ? "disabled" : ""} onclick="PP.scanHosts([${jsArg(h.name)}])">${h.job ? "Scanning…" : "Scan"}</button>
-          ${!patchable ? "" : patchReq?.status === "pending"
+          ${!canPatch ? "" : patchReq?.status === "pending"
             ? `<button class="btn-acc" onclick="PP.go('approvals')">Review waiting patch</button>`
             : `<button class="${patchFirst ? "btn-acc" : "btn"}" ${patchReq ? "disabled" : ""} onclick="PP.requestPatch([${jsArg(h.name)}])">${patchReq ? "Patching…" : "Queue patch"}</button>`}
           <div class="dropdown">
             <button id="moreMenuBtn" class="btn" aria-haspopup="menu" aria-expanded="${ui.moreMenuOpen}" onclick="event.stopPropagation(); PP.toggleMoreMenu()">More ${icon("down", 12)}</button>
             ${ui.moreMenuOpen ? `
               <div id="moreMenu" class="dropdown-menu" role="menu" aria-label="More actions" onclick="event.stopPropagation()">
-                ${patchable && !patchReq ? `<button role="menuitem" onclick="PP.patchNow([${jsArg(h.name)}])">Patch now (skip approval)</button>` : ""}
+                ${canPatch && !patchReq ? `<button role="menuitem" onclick="PP.patchNow([${jsArg(h.name)}])">Patch now (skip approval)</button>` : ""}
                 ${!["portainer", "docker"].includes(h.kind) ? `<button role="menuitem" onclick="PP.requestReboot([${jsArg(h.name)}])">Queue reboot</button>` : ""}
                 ${h.kind === "proxmox" ? `
                   <div class="dd-sep" role="separator"></div>
@@ -1024,7 +1128,8 @@
                   ${kids.length ? `<button role="menuitem" onclick="PP.patchAllGuests(${jsArg(h.name)})">Queue patch for all containers</button>` : ""}
                 ` : ""}
                 <div class="dd-sep" role="separator"></div>
-                <button role="menuitem" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit machine</button>
+                <button role="menuitem" onclick="PP.moveToFolder([${jsArg(h.name)}])">Move to folder</button>
+                <button role="menuitem" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit machine and icon</button>
                 <button role="menuitem" class="danger" onclick="PP.confirmRemove([${jsArg(h.name)}])">Remove machine</button>
               </div>
             ` : ""}
@@ -1047,13 +1152,21 @@
       ${h.access?.level === "user" && !job ? `<div class="caution-box" data-key="no-rights">${accessText(h)}</div>` : ""}
 
       <div class="seg" style="align-self:flex-start;" role="group" aria-label="Machine details" data-key="tabs">
-        <button class="${ui.detailTab === "updates" ? "active" : ""}" aria-pressed="${ui.detailTab === "updates"}" onclick="PP.setDetailTab('updates')">Updates${s ? ` (${updates.length})` : ""}</button>
-        <button class="${ui.detailTab === "safety" ? "active" : ""}" aria-pressed="${ui.detailTab === "safety"}" onclick="PP.setDetailTab('safety')">Safety and login</button>
+        ${tab("updates", `Updates${s ? ` (${updates.length})` : ""}`)}
+        ${tab("installed", "Installed")}
+        ${(h.checks || []).length ? tab("checks", "What to scan") : ""}
+        ${tab("safety", "Safety and login")}
       </div>
 
       ${ui.detailTab === "updates" ? `
         ${s?.vuln_lookup_error ? `
           <div class="caution-box" data-key="vuln-error">Known vulnerabilities could not be checked during the last scan, so none are listed below. Scan again when this PC is online.</div>
+        ` : ""}
+        ${(s?.problems || []).length ? `
+          <div class="caution-box" data-key="problems">
+            <div class="strong" style="color:inherit;">Not everything could be checked, so there may be more updates than shown here.</div>
+            ${s.problems.map((p) => `<div style="margin-top:4px;"><span class="strong" style="color:inherit;">${esc(SOURCES[p.src] || "Check")}:</span> ${esc(explainProblem(p.msg) || p.msg)}${explainProblem(p.msg) ? `<div class="detail mono small">${esc(p.msg)}</div>` : ""}</div>`).join("")}
+          </div>
         ` : ""}
         ${!s ? `
           <div class="card" data-key="updates"><div class="empty-state">
@@ -1062,49 +1175,40 @@
           </div></div>
         ` : updates.length === 0 ? `
           <div class="card" data-key="updates"><div class="empty-state">
-            <div class="empty-title">${patchable ? "Up to date" : "No update check here"}</div>
-            <div class="empty-sub">${patchable ? `The scan found no updates (${relSpan(s.t)}).` : "Portainer is shown for inventory only. Add its Docker host to check for updates."}</div>
+            <div class="empty-title">${h.kind === "portainer" ? "No update check here" : unsure(h) ? "No updates found, but the check was incomplete" : "Up to date"}</div>
+            <div class="empty-sub">${h.kind === "portainer" ? "Portainer is shown for inventory only. Add its Docker host to check for updates." : `The scan found no updates (${relSpan(s.t)}).`}</div>
           </div></div>
-        ` : `
-          <div class="card" data-key="updates">
-            ${updates.map((u) => {
-              const ids = vulns[u.pkg] || [];
-              const all = ui.expandedVulns.has(u.pkg);
-              return `
-                <div class="list-row wrap" data-key="u:${esc(u.pkg)}">
-                  <div class="row-text" style="flex:1 1 240px;">
-                    <div class="row-title"><span class="mono">${esc(u.pkg)}</span>${u.security ? `<span class="pill pill-bad">Security</span>` : ""}</div>
-                    <div class="row-sub mono">${esc(u.old || "?")} → ${esc(u.new || "?")}</div>
-                  </div>
-                  ${ids.length ? `
-                    <div class="btn-row">
-                      ${(all ? ids : ids.slice(0, 3)).map((id) => `<span class="pill pill-bad mono">${esc(id)}</span>`).join("")}
-                      ${ids.length > 3 ? `<button class="chip-btn" aria-expanded="${all}" onclick="PP.toggleVulns(${jsArg(u.pkg)})">${all ? "Show fewer" : `+${ids.length - 3} more`}</button>` : ""}
-                    </div>
-                  ` : ""}
-                </div>
-              `;
-            }).join("")}
-          </div>
-        `}
-
-        ${s?.containers && s.containers.length ? `
-          <section class="section" data-key="docker">
-            <h2 class="section-label">Docker containers (${s.containers.length})</h2>
+        ` : bySource.map(([src, list]) => `
+          <section class="section" data-key="src:${src}">
+            ${bySource.length > 1 || src !== "system" ? `
+              <div class="section-head">
+                <h2 class="section-label">${SOURCES[src]} (${list.length})</h2>
+                ${(h.patch_parts || []).includes(src) ? "" : `<span class="small muted">For information, not installed by PatchPilot</span>`}
+              </div>
+            ` : ""}
             <div class="card">
-              ${s.containers.map((ct) => `
-                <div class="list-row">
-                  <div class="row-text">
-                    <div class="row-title">${esc(ct.name)}</div>
-                    <div class="row-sub mono">${esc(ct.image)}</div>
+              ${list.map((u) => {
+                const ids = vulns[u.pkg] || [];
+                const all = ui.expandedVulns.has(u.pkg);
+                return `
+                  <div class="list-row wrap" data-key="u:${esc(u.pkg)}">
+                    <div class="row-text" style="flex:1 1 240px;">
+                      <div class="row-title"><span class="${src === "system" && h.kind !== "windows" ? "mono" : ""}">${esc(u.pkg)}</span>${u.security ? `<span class="pill pill-bad">Security</span>` : ""}</div>
+                      <div class="row-sub">${src === "docker" || src === "podman" ? "A newer image is available" : u.old ? `<span class="mono">${esc(u.old)} → ${esc(u.new || "?")}</span>` : `<span class="mono">${esc(u.new || "")}</span>`}${u.note ? ` · ${esc(u.note)}` : ""}</div>
+                    </div>
+                    ${ids.length ? `
+                      <div class="btn-row">
+                        ${(all ? ids : ids.slice(0, 3)).map((id) => `<span class="pill pill-bad mono">${esc(id)}</span>`).join("")}
+                        ${ids.length > 3 ? `<button class="chip-btn" aria-expanded="${all}" onclick="PP.toggleVulns(${jsArg(u.pkg)})">${all ? "Show fewer" : `+${ids.length - 3} more`}</button>` : ""}
+                      </div>
+                    ` : ""}
+                    ${u.released ? `<div class="release small" title="${esc(relTime(u.released))}"><span class="faint">Released</span> <span class="num">${fmtDate(u.released)}</span></div>` : ""}
                   </div>
-                  <span class="pill pill-neutral">${esc(ct.status || ct.endpoint || "")}</span>
-                </div>
-              `).join("")}
+                `;
+              }).join("")}
             </div>
           </section>
-        ` : ""}
-
+        `).join("")}
         ${h.kind === "proxmox" ? `
           <section class="section" data-key="lxc">
             <div class="section-head">
@@ -1120,7 +1224,7 @@
               ${kids.length === 0 ? `
                 <div class="empty-state">
                   <div class="empty-title">No containers found yet</div>
-                  <div class="empty-sub">PatchPilot can add this host's Debian and Ubuntu containers and patch them through the host. They need no login of their own.</div>
+                  <div class="empty-sub">PatchPilot can add this host's containers and patch them through the host. They need no login of their own.</div>
                   <div class="btn-row"><button class="btn" onclick="PP.discoverLxc([${jsArg(h.name)}])">Find containers</button></div>
                 </div>
               ` : kids.map((k) => {
@@ -1141,6 +1245,78 @@
             </div>
           </section>
         ` : ""}
+      ` : ui.detailTab === "installed" ? `
+        ${!s ? `<div class="card" data-key="inst-none"><div class="empty-state"><div class="empty-title">Not scanned yet</div><div class="empty-sub">Scan this machine to see its containers, apps and services.</div></div></div>`
+          : !containers.length && !apps.length && !services.length ? `
+          <div class="card" data-key="inst-empty"><div class="empty-state">
+            <div class="empty-title">Nothing listed</div>
+            <div class="empty-sub">No containers or known apps were found. You can switch on more checks, such as running services, under What to scan.</div>
+            <div class="btn-row"><button class="btn" onclick="PP.setDetailTab('checks')">What to scan</button></div>
+          </div></div>` : ""}
+        ${containers.length ? `
+          <section class="section" data-key="inst-containers">
+            <h2 class="section-label">Containers (${containers.length})</h2>
+            <div class="card">
+              ${containers.map((ct) => `
+                <div class="list-row">
+                  <div class="row-main">${icon("container", 18)}
+                    <div class="row-text">
+                      <div class="row-title">${esc(ct.name)}${updates.some((u) => u.pkg === ct.image) ? `<span class="pill pill-warn">New image</span>` : ""}</div>
+                      <div class="row-sub mono">${esc(ct.image)}</div>
+                    </div>
+                  </div>
+                  <span class="small muted">${esc(ct.status || ct.endpoint || "")}</span>
+                </div>
+              `).join("")}
+            </div>
+          </section>
+        ` : ""}
+        ${apps.length ? `
+          <section class="section" data-key="inst-apps">
+            <h2 class="section-label">Known apps (${apps.length})</h2>
+            <div class="card">
+              ${apps.map((a) => {
+                const behind = updates.some((u) => u.src === "apps" && u.pkg === a.label);
+                return `
+                  <div class="list-row">
+                    <div class="row-text">
+                      <div class="row-title">${esc(a.label)}</div>
+                      <div class="row-sub">Version <span class="mono">${esc(a.version)}</span>${behind ? ` · newest <span class="mono">${esc(a.latest)}</span>${a.released ? `, released ${fmtDate(a.released)}` : ""}` : ""}</div>
+                    </div>
+                    ${behind ? `<span class="pill pill-warn">Newer version</span>` : a.latest ? `<span class="small muted">Up to date</span>` : a.managed ? `<span class="small muted">Part of the system updates</span>` : `<span class="small muted">Newest version not known</span>`}
+                  </div>
+                `;
+              }).join("")}
+            </div>
+          </section>
+        ` : ""}
+        ${services.length ? `
+          <section class="section" data-key="inst-services">
+            <h2 class="section-label">Running services (${services.length})</h2>
+            <div class="card card-pad"><div class="btn-row">${services.map((x) => `<span class="pill pill-neutral">${esc(x)}</span>`).join("")}</div></div>
+          </section>
+        ` : ""}
+      ` : ui.detailTab === "checks" ? `
+        <div class="form-stack" data-key="checks">
+          <p class="row-sub">The system itself is always checked. Choose what else to look at on this machine. Changes apply from the next scan.</p>
+          ${[...new Set((h.checks || []).map((k) => k.category))].map((cat) => `
+            <section class="section" data-key="cat:${esc(cat)}">
+              <h2 class="section-label">${esc(cat)}</h2>
+              <div class="card">
+                ${h.checks.filter((k) => k.category === cat).map((k) => `
+                  <div class="list-row" data-key="ck:${k.id}">
+                    <div class="row-text">
+                      <div class="row-title" id="ck_${k.id}">${esc(k.label)}</div>
+                      <div class="row-sub">${esc(k.desc)}${k.there === false ? " · not found on this machine" : ""}</div>
+                    </div>
+                    <button class="switch" role="switch" aria-checked="${k.on && k.there !== false}" aria-labelledby="ck_${k.id}" ${k.there === false ? "disabled" : ""}
+                      onclick="PP.setCheck(${jsArg(h.name)}, '${k.id}', ${!k.on})"><span class="track" aria-hidden="true"></span>${k.on && k.there !== false ? "On" : "Off"}</button>
+                  </div>
+                `).join("")}
+              </div>
+            </section>
+          `).join("")}
+        </div>
       ` : `
         <div class="form-stack" data-key="safety">
           ${h.parent ? `
@@ -1203,7 +1379,7 @@
     return {
       root: `Logs in as ${who}: full admin rights.`,
       sudo: `Logs in as ${who}, which can use sudo without a password.`,
-      user: `Logs in as ${who} without admin rights. Updates, reboots and admin commands need root, or a user that can use sudo without a password.`,
+      user: `Logs in as ${who} without admin rights. Updates, reboots and admin commands need ${h.kind === "windows" ? "an administrator account" : "root, or a user that can use sudo without a password"}.`,
     }[a?.level] || "Admin rights not checked yet. The next scan checks them.";
   }
 
@@ -1348,7 +1524,15 @@
         </div>
       ` : ""}
       <div class="card" data-key="mcp">
-        <div class="list-row wrap">
+        <div class="list-row wrap" data-key="master">
+          <div class="row-text" style="flex:1 1 260px;">
+            <div class="row-title" id="mcpLabel">MCP server</div>
+            <div class="row-sub">${mcp.enabled === false ? "Turned off. No AI app can connect. Your apps and their permissions are kept." : "Lets the AI apps below use PatchPilot."}</div>
+          </div>
+          <button class="switch" role="switch" aria-checked="${mcp.enabled !== false}" aria-labelledby="mcpLabel" onclick="PP.setMcp(${mcp.enabled === false}, this)"><span class="track" aria-hidden="true"></span>${mcp.enabled === false ? "Off" : "On"}</button>
+        </div>
+        ${mcp.enabled === false ? "" : `
+        <div class="list-row wrap" data-key="status">
           <div class="row-main">
             ${dotHtml(mcp.error ? "dot-bad" : mcp.running ? "dot-ok" : "dot-warn")}
             <div class="row-text">
@@ -1381,7 +1565,7 @@
               <li>PatchPilot must be open and unlocked.${ui.state.autolock ? ` It locks after ${ui.state.autolock} minutes without use here, and use from another device does not count.` : ""}</li>
             </ul>
           </div>
-        ` : ""}
+        ` : ""}`}
       </div>
 
       <section class="section" data-key="apps">
@@ -1959,33 +2143,65 @@
     openModal(
       "Add machine",
       "Step 1 of 2: what kind of machine is it?",
-      `
+      `<div id="addTypes" class="form-stack"></div>`
+    );
+    const box = $("addTypes");
+    const draw = () => {
+      const cat = (ui.state.categories || []).find((x) => x.id === ui.addCategory) || ui.state.categories[0];
+      const tpl = document.createElement("template");
+      tpl.innerHTML = `
+        <div class="cat-row" role="group" aria-label="Kind of machine">
+          ${ui.state.categories.map((x) => `<button type="button" class="cat-btn ${x.id === cat.id ? "active" : ""}" aria-pressed="${x.id === cat.id}" data-cat="${x.id}">${icon({ linux: "server", windows: "desktop", network: "router", virtual: "hypervisor" }[x.id] || "server", 22)}<span>${esc(x.title)}</span></button>`).join("")}
+        </div>
+        <p class="row-sub">${esc(cat.desc)}</p>
         <div class="type-grid">
-          ${types.map((t) => `
-            <button class="type-card" onclick="PP.openAddMachineStep2(${jsArg(t.id)})">
-              <span class="type-title">${esc(t.title)}</span>
+          ${types.filter((t) => t.cat === cat.id).map((t) => `
+            <button type="button" class="type-card" data-key="${t.id}" data-type="${t.id}">
+              <span class="type-title">${icon(t.icon, 18)} ${esc(t.title)}</span>
               <span class="type-desc">${esc(t.desc)}</span>
             </button>
           `).join("")}
         </div>
-      `
-    );
+      `;
+      patchChildren(box, tpl.content);
+    };
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (b?.dataset.cat) { ui.addCategory = b.dataset.cat; draw(); }
+      else if (b?.dataset.type) openAddMachineStep2(b.dataset.type);
+    });
+    draw();
+    box.querySelector(".cat-btn.active").focus();
   }
+
+  const WINDOWS_SETUP = "Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0\nSet-Service sshd -StartupType Automatic\nStart-Service sshd";
+  const folderSelect = (id, current) => `
+    <label class="field-label" for="${id}">Folder</label>
+    <select id="${id}" class="select"><option value="">No folder</option>${(ui.state.groups || []).map((g) => `<option value="${esc(g)}" ${g === current ? "selected" : ""}>${esc(g)}</option>`).join("")}</select>`;
 
   function openAddMachineStep2(typeId) {
     const t = (ui.state?.types || []).find((x) => x.id === typeId) || { id: "debian", kind: "debian", title: "Linux", desc: "" };
     const isPortainer = t.kind === "portainer";
+    const isWindows = t.kind === "windows";
     let keyPem = "";
 
     openModal(
-      `Add ${t.title}`,
+      t.id === "linux" ? "Add Linux machine" : `Add ${t.title}`,
       "Step 2 of 2: how to reach it. The login is stored only in your encrypted vault.",
       `
         <form id="addHostForm" class="form-stack" novalidate>
+          ${isWindows ? `
+            <div class="card card-pad form-stack" style="gap:8px;">
+              <div class="strong">Prepare that PC once</div>
+              <div class="row-sub">PatchPilot connects over SSH, which Windows includes but does not switch on. Open PowerShell as administrator on that PC and run:</div>
+              <pre class="code-box" tabindex="0">${esc(WINDOWS_SETUP)}</pre>
+              <div class="btn-row"><button type="button" id="ah_copysetup" class="btn sm">Copy commands</button><span class="row-sub">Use an administrator account and its password. A PIN does not work.</span></div>
+            </div>
+          ` : ""}
           <div class="form-grid">
             <div>
               <label class="field-label" for="ah_name">Name</label>
-              <input id="ah_name" class="input" placeholder="e.g. pve-main" autocomplete="off" />
+              <input id="ah_name" class="input" placeholder="e.g. ${{ windows: "office-pc", openwrt: "router", proxmox: "pve-main" }[t.kind] || "web-server"}" autocomplete="off" />
             </div>
             <div>
               <label class="field-label" for="ah_addr">${isPortainer ? "Portainer address" : "IP address or host name"}</label>
@@ -1995,8 +2211,8 @@
           ${!isPortainer ? `
             <div class="form-grid">
               <div>
-                <label class="field-label" for="ah_user">SSH user</label>
-                <input id="ah_user" class="input" value="root" autocomplete="off" spellcheck="false" />
+                <label class="field-label" for="ah_user">${isWindows ? "Windows user name" : "SSH user"}</label>
+                <input id="ah_user" class="input" value="${isWindows ? "" : "root"}" autocomplete="off" spellcheck="false" />
               </div>
               <div>
                 <label class="field-label" for="ah_port">SSH port</label>
@@ -2005,7 +2221,7 @@
             </div>
           ` : ""}
           <div>
-            <label class="field-label" for="ah_pw">${isPortainer ? "API key" : "SSH password"}</label>
+            <label class="field-label" for="ah_pw">${isPortainer ? "API key" : isWindows ? "Windows password" : "SSH password"}</label>
             <input id="ah_pw" type="password" class="input" autocomplete="off" />
           </div>
           ${!isPortainer ? `
@@ -2027,6 +2243,7 @@
               <span>Allow a self-signed TLS certificate</span>
             </label>
           `}
+          ${(ui.state.groups || []).length ? `<div>${folderSelect("ah_group", "")}</div>` : ""}
           <div id="ah_msg" role="status"></div>
           <div class="btn-row" style="justify-content:space-between; padding-top:4px;">
             <button type="button" id="ah_back" class="ghost-btn">${icon("left", 13)} Back</button>
@@ -2041,6 +2258,7 @@
     );
     trackDirty("addHostForm");
     $("ah_back").addEventListener("click", openAddMachine);
+    $("ah_copysetup")?.addEventListener("click", () => copyText(WINDOWS_SETUP, "Commands copied"));
     wireKeyFile("ah_keyfile", (pem) => {
       keyPem = pem;
       $("ah_adopt_row").classList.toggle("hidden", Boolean(pem));    // a key is already in use, nothing to replace
@@ -2052,7 +2270,8 @@
       kind: t.kind,
       name: $("ah_name").value.trim(),
       address: $("ah_addr").value.trim(),
-      user: $("ah_user")?.value.trim() || "root",
+      user: $("ah_user")?.value.trim() || (isWindows ? "" : "root"),
+      group: $("ah_group")?.value || "",
       port: Number($("ah_port")?.value || 22),
       password: $("ah_pw").value || "",
       key_pem: keyPem || "",
@@ -2067,6 +2286,7 @@
       else if (needName && hostByName(p.name)) errors.push(["ah_name", `You already have a machine named ${p.name}.`]);
       if (!p.address) errors.push(["ah_addr", isPortainer ? "Enter the Portainer address." : "Enter its IP address or host name."]);
       else if (isPortainer && !/^https?:\/\/.+/i.test(p.address)) errors.push(["ah_addr", "Start the address with https:// or http://."]);
+      if (isWindows && !p.user) errors.push(["ah_user", "Enter the name of an administrator on that PC."]);
       if (!isPortainer) errors.push(...portError("ah_port"));
       if (!p.password && !p.key_pem) errors.push(["ah_pw", isPortainer ? "Enter the API key." : "Enter the password, or choose a key file below."]);
       return errors;
@@ -2152,6 +2372,14 @@
               </label>
             `}
           ` : ""}
+          <fieldset class="fieldset">
+            <legend class="field-label">Icon</legend>
+            <div id="eh_icons" class="icon-grid">
+              <button type="button" data-icon="" class="icon-pick ${MACHINE_ICONS[h.icon] ? "" : "active"}" aria-pressed="${!MACHINE_ICONS[h.icon]}">${icon(MACHINE_ICONS[h.auto_icon] ? h.auto_icon : "server", 20)}<span>Automatic</span></button>
+              ${Object.entries(MACHINE_ICONS).map(([id, [label]]) => `<button type="button" data-icon="${id}" class="icon-pick ${h.icon === id ? "active" : ""}" aria-pressed="${h.icon === id}">${icon(id, 20)}<span>${label}</span></button>`).join("")}
+            </div>
+          </fieldset>
+          ${(ui.state.groups || []).length ? `<div>${folderSelect("eh_group", h.group)}</div>` : ""}
           <div>
             <label class="field-label" for="eh_notes">Notes</label>
             <textarea id="eh_notes" class="textarea">${esc(ui.notesDrafts.get(h.name) ?? h.notes)}</textarea>
@@ -2167,10 +2395,18 @@
     );
     trackDirty("editHostForm");
     wireKeyFile("eh_keyfile", (pem) => { keyPem = pem; });
+    let picked = MACHINE_ICONS[h.icon] ? h.icon : "";
+    $("eh_icons").addEventListener("click", (e) => {
+      const b = e.target.closest("[data-icon]");
+      if (!b) return;
+      picked = b.dataset.icon;
+      $("editHostForm").dataset.dirty = "1";
+      $("eh_icons").querySelectorAll("[data-icon]").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-pressed", String(x === b)); });
+    });
 
     $("editHostForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const payload = { notes: $("eh_notes").value };
+      const payload = { notes: $("eh_notes").value, icon: picked };
       if (!isPct) {
         payload.address = $("eh_addr").value.trim();
         const errors = payload.address ? [] : [["eh_addr", "Enter its address."]];
@@ -2186,7 +2422,10 @@
         if (keyPem) { payload.key_pem = keyPem; payload.clear_password = true; }
       }
       try {
-        await withBusy($("eh_save"), "Saving…", () => api("PUT", `/api/hosts/${encodeURIComponent(name)}`, payload));
+        await withBusy($("eh_save"), "Saving…", async () => {
+          await api("PUT", `/api/hosts/${encodeURIComponent(name)}`, payload);
+          if ($("eh_group") && $("eh_group").value !== h.group) await api("POST", "/api/groups/move", { names: [name], name: $("eh_group").value });
+        });
         ui.notesDrafts.delete(name);
         closeModal();
         renderScreen();
@@ -2261,6 +2500,49 @@
     if (errors.length) toast(errors.join("\n"), "bad");
   };
 
+  // When one machine has updates from several places, ask which of them to install.
+  function choosePatch(names, label, run) {
+    const h = names.length === 1 ? hostByName(names[0]) : null;
+    const found = h ? (h.patch_parts || []).filter((p) => patchable(h).some((u) => srcOf(u) === p)) : [];
+    if (!h || !found.length || (found.length === 1 && found[0] === h.patch_parts[0])) return run(null);
+    openModal(`What should be updated on ${h.name}?`, "", `
+      <div class="form-stack">
+        <div class="fieldset">
+          ${found.map((p) => `<label class="checkbox-label"><input type="checkbox" value="${p}" checked /><span>${SOURCES[p]} <span class="muted">(${plural(patchable(h).filter((u) => srcOf(u) === p).length, "update")})</span></span></label>`).join("")}
+        </div>
+        <div id="partErr" class="field-err hidden" role="alert">Choose at least one.</div>
+        <div class="btn-row" style="justify-content:flex-end;"><button id="partCancel" class="btn">Cancel</button><button id="partOk" class="btn-acc">${esc(label)}</button></div>
+      </div>
+    `);
+    $("partCancel").addEventListener("click", closeModal);
+    $("partOk").addEventListener("click", () => {
+      const parts = [...$("modalBody").querySelectorAll("input:checked")].map((x) => x.value);
+      if (!parts.length) { $("partErr").classList.remove("hidden"); return; }
+      closeModal();
+      run(parts);
+    });
+    return undefined;
+  }
+
+  // Folder dialogs: one text field, saved with Enter or the button
+  function askFolderName(title, label, value, extra, save) {
+    openModal(title, "", `
+      <form id="folderForm" class="form-stack" novalidate>
+        <div><label class="field-label" for="folderName">Name</label><input id="folderName" class="input" maxlength="40" value="${esc(value)}" placeholder="e.g. Living room, Production, Media" autocomplete="off" /></div>
+        <div class="btn-row" style="justify-content:space-between;"><div class="btn-row">${extra}</div>
+          <div class="btn-row"><button type="button" id="folderCancel" class="btn">Cancel</button><button type="submit" id="folderSave" class="btn-acc">${label}</button></div></div>
+      </form>
+    `);
+    $("folderCancel").addEventListener("click", closeModal);
+    $("folderForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("folderName").value.trim();
+      if (!name) { fieldError("folderName", "Give the folder a name."); $("folderName").focus(); return; }
+      try { await withBusy($("folderSave"), "Saving…", () => save(name)); closeModal(); }
+      catch (ex) { fieldError("folderName", ex.message); }
+    });
+  }
+
   const toggleIn = (set, key) => { if (set.has(key)) set.delete(key); else set.add(key); renderScreen(); };
 
   // ---------- Public Action Bridge (window.PP) ----------
@@ -2281,6 +2563,62 @@
     openAudit() { ui.settingsTab = "audit"; go("settings"); },
     toggleParent(name) { toggleIn(ui.expandedParents, name); },
     toggleVulns(pkg) { toggleIn(ui.expandedVulns, pkg); },
+    toggleSection(key) { toggleIn(ui.closedSections, key); },
+    setGroupBy(by) { return attempt(() => api("POST", "/api/settings", { group_by: by })); },
+    newFolder(names = []) {
+      askFolderName("New folder", "Create folder", "", "", async (name) => {
+        await api("POST", "/api/groups/add", { name, names });
+        if ((ui.state.group_by || "folder") !== "folder") await api("POST", "/api/settings", { group_by: "folder" });
+        ui.selectedHosts.clear();
+        renderScreen();
+        toast(names.length ? `Moved ${plural(names.length, "machine")} to ${name}` : `Folder ${name} created`);
+      });
+    },
+    editFolder(old) {
+      const i = ui.state.groups.indexOf(old);
+      askFolderName("Edit folder", "Save", old, `
+        <button type="button" id="folderUp" class="btn sm" ${i === 0 ? "disabled" : ""}>Move up</button>
+        <button type="button" id="folderDown" class="btn sm" ${i === ui.state.groups.length - 1 ? "disabled" : ""}>Move down</button>
+        <button type="button" id="folderDelete" class="btn-danger sm">Delete</button>`, async (name) => {
+        if (name !== old) await api("POST", "/api/groups/rename", { name: old, new: name });
+      });
+      const move = (step) => attempt(async () => { await api("POST", "/api/groups/order", { name: old, step }); closeModal(); });
+      $("folderUp").addEventListener("click", () => move(-1));
+      $("folderDown").addEventListener("click", () => move(1));
+      $("folderDelete").addEventListener("click", () => openConfirm(`Delete the folder ${old}?`, "Its machines stay in PatchPilot, outside of any folder.", "Delete folder", true, async () => {
+        await api("POST", "/api/groups/delete", { name: old });
+        toast(`Folder ${old} deleted`);
+      }));
+    },
+    moveToFolder(names) {
+      closeMoreMenu();
+      const groups = ui.state.groups || [];
+      if (!groups.length) { this.newFolder(names); return; }
+      openModal(`Move ${names.length === 1 ? names[0] : plural(names.length, "machine")} to`, "", `
+        <div class="form-stack"><div id="folderList" class="fieldset">
+          ${groups.map((g) => `<button type="button" class="btn" style="justify-content:flex-start;" data-folder="${esc(g)}">${icon("folder", 16)} ${esc(g)}</button>`).join("")}
+          <button type="button" class="ghost-btn" style="justify-content:flex-start;" data-folder="">No folder</button>
+          <button type="button" class="ghost-btn" style="justify-content:flex-start;" data-new="1">New folder…</button>
+        </div></div>`);
+      $("folderList").addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b) return;
+        closeModal();
+        if (b.dataset.new) { this.newFolder(names); return; }
+        attempt(async () => {
+          await api("POST", "/api/groups/move", { names, name: b.dataset.folder });
+          ui.selectedHosts.clear();
+          renderScreen();
+          toast(b.dataset.folder ? `Moved to ${b.dataset.folder}` : "Taken out of the folder");
+        });
+      });
+    },
+    setCheck(name, id, on) {
+      return attempt(async () => {
+        await api("PUT", `/api/hosts/${encodeURIComponent(name)}`, { checks: { [id]: on } });
+        toast(on ? "On from the next scan" : "Off from the next scan", "ok", { label: "Scan now", run: () => window.PP.scanHosts([name]) });
+      });
+    },
     toggleHostSel(name, on) {
       if (on) ui.selectedHosts.add(name);
       else ui.selectedHosts.delete(name);
@@ -2312,7 +2650,7 @@
       });
     },
     requestPatch(names) {
-      return attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names }), "Patch"));
+      return choosePatch(names, "Queue patch", (parts) => attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names, parts }), "Patch")));
     },
     requestReboot(names) {
       closeMoreMenu();
@@ -2322,10 +2660,12 @@
       closeMoreMenu();
       const guests = names.map(hostByName).filter((h) => h?.parent);
       const snap = guests.length ? (guests.every((h) => h.snapshot) ? "\nA safety snapshot is taken first." : "\nSafety snapshots are off, so this cannot be rolled back.") : "";
-      openConfirm("Patch now?", `Install all updates on ${names.join(", ")} right away, without the approval step.${snap}`, "Patch now", false, async () => {
-        await api("POST", "/api/hosts/patch-now", { names });
+      const h = hostByName(names[0]);
+      const router = h?.kind === "openwrt" ? "\nOpenWrt advises against upgrading all packages at once: it can fill a small router's storage or break it." : "";
+      choosePatch(names, "Continue", (parts) => openConfirm("Patch now?", `Install ${parts ? parts.map((p) => SOURCES[p].toLowerCase()).join(" and ") : "all system updates"} on ${names.join(", ")} right away, without the approval step.${snap}${router}`, "Patch now", Boolean(router), async () => {
+        await api("POST", "/api/hosts/patch-now", { names, parts });
         toast(`Patching ${names.join(", ")}…`);
-      });
+      }));
     },
     discoverLxc(names) {
       closeMoreMenu();
@@ -2485,6 +2825,15 @@
           if ($("permMsg")) $("permMsg").innerHTML = resultBox(false, ex.message);
         }
       });
+    },
+    setMcp(on, btn) {
+      const run = async () => {
+        await withBusy(btn, on ? "Turning on…" : "Turning off…", () => api("POST", "/api/mcp/enabled", { enabled: on }));
+        toast(on ? "The MCP server is on" : "The MCP server is off");
+      };
+      if (on) return attempt(run);
+      openConfirm("Turn off the MCP server?", "No AI app can use PatchPilot until you turn it on again. Work that is already running is finished.\n\nPatchPilot itself keeps working, and your apps and their permissions are kept.", "Turn off", false, run);
+      return undefined;
     },
     setNetwork(on, btn) {
       const run = async () => {

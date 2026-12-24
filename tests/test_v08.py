@@ -1,7 +1,7 @@
 """Tests for v0.8: honest scan and patch status, no double runs, safe AI app scoping."""
 import threading, time
 import pytest
-from patchpilot import engine, gui, ssh, ui_server
+from patchpilot import engine, gui, scan, ssh, ui_server
 from patchpilot.vault import Vault, VaultError
 
 APT = "openssl/bookworm-security 3 amd64 [upgradable from: 2]\n"
@@ -47,7 +47,7 @@ def test_failed_scan_is_reported_until_a_scan_works(ctrl, monkeypatch):
 def test_approved_patch_runs_once_shows_running_and_rescans(ctrl, monkeypatch):
     gate, patched, runs = threading.Event(), [], []
     def fake(h, cmd, timeout=120):
-        if "upgrade" in cmd and "apt list" not in cmd:
+        if cmd == scan.PATCH["debian"]:
             runs.append(cmd); gate.wait(5); patched.append(1); return 0, "done", ""
         if "apt list" in cmd: return 0, "" if patched else APT, ""
         return 0, "ok", ""

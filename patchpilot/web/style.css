@@ -526,6 +526,38 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--acc-btn); widt
 .type-title { font-size: 14px; font-weight: 600; color: var(--ink); }
 .type-desc { font-size: 12.5px; color: var(--muted); }
 
+/* Machine pictures, folders, dates */
+.host-tile {
+  position: relative; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 36px; height: 36px; border-radius: 9px; background: var(--card2); color: var(--muted); border: none; padding: 0;
+}
+.host-tile .icon { vertical-align: 0; }
+.host-tile .dot { position: absolute; right: -2px; bottom: -2px; width: 11px; height: 11px; border: 2px solid var(--card); }
+.row-link:hover .host-tile .dot { border-color: var(--hover); }
+button.host-tile { cursor: pointer; }
+button.host-tile:hover { color: var(--ink); background: var(--hover); }
+.host-tile.big { width: 44px; height: 44px; border-radius: 11px; }
+.list-row.indented .host-tile { width: 30px; height: 30px; }
+.folder-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 12px 7px 8px; background: var(--card2); border-bottom: 1px solid var(--border); }
+.folder-head:last-child { border-bottom: none; }
+.folder-toggle {
+  display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; min-height: 32px; padding: 0 6px; border-radius: 7px;
+  background: transparent; border: none; color: var(--muted); font-size: 14px; text-align: left; cursor: pointer;
+}
+.folder-toggle:hover { color: var(--ink); }
+.folder-toggle .strong { overflow-wrap: anywhere; }
+.release { white-space: nowrap; text-align: right; }
+.cat-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.cat-btn, .icon-pick {
+  display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 11px 6px; border-radius: 10px; cursor: pointer;
+  background: transparent; border: 1px solid var(--border); color: var(--muted); font-size: 12.5px; line-height: 1.25; text-align: center;
+}
+.cat-btn:hover, .icon-pick:hover { background: var(--hover); color: var(--ink); }
+.cat-btn.active, .icon-pick.active { border-color: var(--focus); color: var(--ink); background: var(--acc-soft); font-weight: 600; }
+.icon-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
+.icon-pick { font-size: 12px; padding: 9px 4px; }
+.type-title .icon { vertical-align: -4px; margin-right: 3px; color: var(--muted); }
+
 /* Permission editor */
 .perm-editor { border: 1px solid var(--border); border-radius: 10px; }
 .perm-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 14px; padding: 11px 14px; border-bottom: 1px solid var(--border); }

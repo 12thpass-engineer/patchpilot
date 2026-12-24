@@ -20,9 +20,11 @@ def test_parsers():
     assert scan.parse_opkg("busybox - 1.35-1 - 1.35-2")[0]["new"] == "1.35-2"
     assert scan.parse_docker("nc|nextcloud:29|Up 2 days")[0]["name"] == "nc"
 
-def test_docker_digests_and_compose():
-    assert scan.parse_image_digests("nextcloud:29|sha256:aaaaaaaaaaaaaaaaaaaaaaaa|sha256:bbbbbbbbbbbbbbbbbbbbbbbb\nimmich|sha256:c|sha256:c\nx||sha256:d")[0]["pkg"] == "nextcloud:29"
-    assert len(scan.parse_image_digests("nextcloud:29|sha256:aa|sha256:bb\nimmich|sha256:c|sha256:c")) == 1
+def test_docker_digests_and_compose(monkeypatch):
+    from patchpilot import online
+    online._cache.clear(); monkeypatch.setattr(online, "remote_digest", lambda ref: "sha256:bbbb"); monkeypatch.setattr(online, "image_date", lambda ref: None)
+    ups, failed = online.image_updates([("nextcloud:29", ["nextcloud@sha256:aaaa"]), ("immich", ["immich@sha256:bbbb"]), ("local", [])])
+    assert [u["pkg"] for u in ups] == ["nextcloud:29"] and not failed
     cs = scan.parse_docker("nc|nextcloud:29|Up|/srv/nc/docker-compose.yml\nredis|redis|Up|/srv/nc/docker-compose.yml\nw|wp|Up|/srv/it's/c.yml")
     cmd = scan.compose_patch_cmd(cs)
     assert cmd.count("/srv/nc/docker-compose.yml") == 2 and "'\"'\"'" in cmd
@@ -73,7 +75,7 @@ def test_lxc_discovery_and_exec_via_host(tmp_path, monkeypatch):
     def fake(host, cmd, timeout=0):
         log.append((host["address"], cmd))
         if cmd == "pct list": return 0, PCT, ""
-        if "cat /etc/os-release" in cmd and "pct exec 103" in cmd: return 0, "ID=alpine\n", ""
+        if "cat /etc/os-release" in cmd and "pct exec 103" in cmd: return 0, "ID=nixos\n", ""
         if "cat /etc/os-release" in cmd and "pct exec" in cmd: return 0, 'ID=debian\nVERSION_ID="12"\n', ""
         if "apt list" in cmd: return 0, "bash/stable 2 amd64 [upgradable from: 1]\n", ""
         return 0, "ok", ""
@@ -90,6 +92,6 @@ def test_lxc_discovery_and_exec_via_host(tmp_path, monkeypatch):
     log.clear(); aid = [k for k, p in v.data["pending"].items() if p["host"] == "nextcloud"][0]
     p = engine.approve(v, aid)
     assert p["status"] == "done" and log[0][1].startswith("pct snapshot 101") and "pct exec 101" in log[1][1]
-    v.host("web")["extra"]["snapshot"] = False; v.host("web")["last_scan"] = {"updates": [1], "t": 0}
+    v.host("web")["extra"]["snapshot"] = False; v.host("web")["last_scan"] = {"updates": [{"pkg": "bash"}], "t": 0}
     log.clear(); engine.approve(v, engine.request_patch(v, "web"))
     assert len(log) == 1 and "pct exec 104" in log[0][1]

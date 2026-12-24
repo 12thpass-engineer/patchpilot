@@ -1,6 +1,8 @@
-import json, re, shlex, ssl, time, urllib.request, uuid
-from . import ssh, scan, vulns
+import json, logging, re, shlex, ssl, time, urllib.request, uuid
+from . import online, scan, ssh, vulns, windows
 from .vault import VaultError
+
+log = logging.getLogger("patchpilot.scan")
 
 
 def new_ssh_key():
@@ -24,9 +26,10 @@ def adopt_key(v, name):
     ak = "/etc/dropbear/authorized_keys" if h["kind"] == "openwrt" else "~/.ssh/authorized_keys"
     cmd = (f"umask 077; mkdir -p $(dirname {ak}); touch {ak}; grep -qF {shlex.quote(pub)} {ak} || echo {shlex.quote(pub)} >> {ak}; "
            f"chmod 600 {ak}" + ("" if h["kind"] == "openwrt" else "; chmod 700 ~/.ssh"))
+    if h["kind"] == "windows": cmd = windows.adopt_key(pub)
     rc, out, err = ssh.run(h, cmd)
     if rc != 0:
-        raise VaultError("could not install the key: " + (err or out)[-200:])
+        raise VaultError("could not install the key: " + windows.clean(err or out)[-200:])
     test = dict(h, password=None, key_pem=pem)               # key only, no password
     rc, out, err = ssh.run(test, "echo ok")
     if rc != 0 or "ok" not in out:
@@ -56,8 +59,8 @@ def check_access(v, name):
     """Ask the machine itself which rights the stored login has. Returns None if it could not tell."""
     h = v.host(name)
     if h["kind"] == "portainer": return None
-    rc, out, err = run_on(v, h, ACCESS_CMD, 30, admin=None)
-    a = parse_access(out)
+    if h["kind"] == "windows": a = _windows_facts(v, h)["access"]
+    else: a = parse_access(run_on(v, h, ACCESS_CMD, 30, admin=None)[1])
     with v.lock: h["access"] = dict(a, t=int(time.time())) if a else None
     return h["access"]
 
@@ -80,6 +83,13 @@ def run_on(v, h, cmd, timeout=120, admin=True, run=None):
     no separate login or credentials for the container are needed. admin: True = with admin rights, False = without, None = as it is."""
     run = run or ssh.run
     ex = h.get("extra", {})
+    if h["kind"] == "windows":                                     # cmd is a PowerShell script there
+        if admin is False and access_level(h) == "root":
+            raise VaultError("this login is an administrator, and on Windows PatchPilot cannot run a command with fewer rights than its login has")
+        try: line = windows.ps(cmd)
+        except ValueError as e: raise VaultError(str(e)) from None
+        rc, out, err = run(h, line, timeout)
+        return rc, out, windows.clean(err)
     if admin is not None:
         cmd = as_admin(h, cmd) if admin else as_plain(h, cmd)
     if ex.get("via") == "pct":
@@ -111,18 +121,17 @@ def discover_lxc(v, parent_name):
     for vmid, status, name in parse_pct_list(out):
         if (parent_name, vmid) in have:
             result.append({"vmid": vmid, "name": name, "status": status, "result": "already added"}); continue
-        kind, note = "debian", ""
+        kind, note = "linux", ""
         if status == "running":
             rc, osr, _ = ssh.run(p, as_admin(p, f"pct exec {vmid} -- cat /etc/os-release"))
-            kv = dict(l.split("=", 1) for l in osr.splitlines() if "=" in l)
-            osid = kv.get("ID", "").strip('"')
-            if osid not in ("debian", "ubuntu"):
-                result.append({"vmid": vmid, "name": name, "status": status, "result": f"skipped: unsupported OS '{osid or 'unknown'}' (only Debian/Ubuntu containers for now)"}); continue
+            osid, kind = scan.os_release(osr).get("ID", ""), scan.family(osr)
+            if kind is None:
+                result.append({"vmid": vmid, "name": name, "status": status, "result": f"skipped: unsupported OS '{osid or 'unknown'}'"}); continue
         else:
-            note = "stopped when discovered; assumed Debian/Ubuntu, start it before scanning"
+            note = "stopped when discovered; start it before scanning"
         hn = name if name not in v.data["hosts"] else f"{name}-{vmid}"
         v.add_host(hn, f"via {parent_name} (CT {vmid})", kind, "root", notes=note,
-                   extra={"parent": parent_name, "vmid": vmid, "guest_type": "ct", "via": "pct"})
+                   extra={"parent": parent_name, "vmid": vmid, "guest_type": "ct", "via": "pct", **({"label": osid} if status == "running" and osid != kind else {})})
         result.append({"vmid": vmid, "name": hn, "status": status, "result": "added"})
     v.log(f"discover lxc on {parent_name}: {sum(r['result'] == 'added' for r in result)} added")
     return result
@@ -139,7 +148,7 @@ def request_patch_all(v, parent_name, by="", allowed=lambda name: True):
         if not allowed(n):
             out[n] = "skipped: this app may not use this machine"; continue
         s = v.host(n)["last_scan"]
-        if not s or not s["updates"]:
+        if not s or not any(u.get("src", "system") == "system" for u in s["updates"]):
             out[n] = "skipped: no pending updates (scan first)"; continue
         try: out[n] = request_patch(v, n, by)
         except VaultError as e: out[n] = f"error: {e}"
@@ -178,7 +187,6 @@ def scan_host(v, name):
     h = v.host(name)
     prev = (h["last_scan"] or {}).get("updates", []) if h["last_scan"] else None
     v.emit(name, f"scanning {h['address']} ({h['kind']}) ...")
-    check_access(v, name)
     info = _scan(v, h, name)
     info["security_updates"] = sum(u.get("security", False) for u in info["updates"])
     with v.lock:
@@ -199,7 +207,10 @@ def scan_host(v, name):
     h["_pv"] = info.get("vulns", {})
     if info.get("reboot_required"):
         v.alert(name, "medium", "reboot required to finish patching")
+    for p in info.get("problems", []): v.emit(name, f"not fully checked: {p['msg']}", "warn")
     v.emit(name, f"scan finished: {len(info['updates'])} update(s), {info['security_updates']} security", "bad" if info["security_updates"] else "info")
+    log.info("scan %s: %s (%s), %d updates, %d security, not checked: %s", name, info.get("os") or "?", h["kind"], len(info["updates"]),
+             info["security_updates"], "; ".join(f"{p['src']}: {p['msg']}" for p in info.get("problems", [])) or "nothing")
     v.log(f"scan {name}"); v.save()
     return h["last_scan"]
 
@@ -207,49 +218,145 @@ def scan_host(v, name):
 def _scan(v, h, name=""):
     if h["kind"] == "portainer":
         return scan_portainer(h)
-    return _scan_ssh(v, h, name)
+    return _scan_windows(v, h, name) if h["kind"] == "windows" else _scan_unix(v, h, name)
 
 
-def _scan_ssh(v, h, name=""):
-    outs = []
-    for cmd in scan.SCAN[h["kind"]]:
-        v.emit(name, "$ " + cmd[:90].replace("\n", " "), "dim")
-        rc, o, e = run_on(v, h, cmd)
-        outs.append(o)
-    k = h["kind"]
-    if k in ("debian", "proxmox"):
-        up = scan.parse_apt(outs[6])
-        info = {"os": outs[0].splitlines()[0] if k == "debian" else outs[0].strip(),
-                "kernel": outs[1].strip(), "cpus": outs[2].strip(), "mem_mb": outs[3].strip(),
-                "disk": outs[4].strip(), "reboot_required": "REBOOT" in outs[7], "updates": up}
+def _identify(v, h, name, facts):
+    """Use the update method that fits the system that really answered, whatever was picked when it was added."""
+    fam = facts.pop("family", None)
+    if fam and fam != h["kind"]:
+        osid = scan.os_release(facts.get("osrel", "")).get("ID") or fam
+        with v.lock:
+            ex = h.setdefault("extra", {})
+            if h["kind"] == "docker": ex.setdefault("label", "docker"); ex["checks"] = {"docker": True, **(ex.get("checks") or {})}
+            else: ex["label"] = osid
+            v.emit(name, f"recognised as {facts.get('os') or osid}")
+            h["kind"] = fam
+    if h["kind"] == "linux":
+        raise VaultError(f"PatchPilot does not know how to check this system for updates ({facts.get('os') or 'it did not say what it is'})")
+
+
+def _checks(v, h, name, info, extra):
+    """Run the optional checks that are on for this machine. One that fails is reported and does not stop the others."""
+    for check in scan.active_checks(h["kind"], info["tools"], (h.get("extra") or {}).get("checks")):
+        label = scan.CHECKS[check][1]
+        v.emit(name, f"checking: {label}", "dim")
         try:
-            info["vulns"] = vulns.lookup(up, vulns.ecosystem(outs[8]))
+            if check in extra: extra[check](); continue
+            if check == "lxc": discover_lxc(v, name); continue
+            rc, out, err = run_on(v, h, scan.APPS_CMD if check == "apps" else scan.CHECK_CMD[check], 180)
+            failed = []
+            if check in ("docker", "podman"):
+                found, images = scan.parse_containers(out)
+                info["containers"] = info.get("containers", []) + found
+                ups, failed = online.image_updates(images, check)
+            elif check == "apps":
+                info["apps"] = scan.parse_apps(out)
+                ups, failed = online.app_updates(info["apps"])
+            elif check == "services":
+                info["services"] = sorted({l.strip() for l in scan.sections(out).get("services", "").splitlines() if l.strip()}); ups = []
+            else: ups = scan.parse_check(check, out)
+            info["updates"] += ups
+            if failed: info["problems"].append({"src": check, "msg": "The newest version could not be looked up for: " + ", ".join(failed)[:300]})
         except Exception as e:
-            info["vulns"] = {}; info["vuln_lookup_error"] = str(e)[:120]
-    elif k == "fedora":
-        info = {"os": outs[0].splitlines()[0], "kernel": outs[1].strip(), "cpus": outs[2].strip(), "mem_mb": outs[3].strip(),
-                "disk": outs[4].strip(), "reboot_required": "REBOOT" in outs[7], "updates": scan.parse_dnf(outs[5], outs[6])}
-    elif k == "openwrt":
-        info = {"release": outs[0], "kernel": outs[1].strip(), "cpus": outs[2].strip(),
-                "updates": scan.parse_opkg(outs[5])}
-    else:
-        info = {"docker": outs[0].strip(), "containers": scan.parse_docker(outs[1]),
-                "updates": scan.parse_image_digests(outs[2])}
+            info["problems"].append({"src": check, "msg": f"{label}: {e if isinstance(e, (VaultError, ValueError)) else type(e).__name__ + ': ' + str(e)}"[:400]})
+
+
+def _scan_unix(v, h, name=""):
+    check_access(v, name)
+    v.emit(name, "reading system details", "dim")
+    facts = scan.parse_facts(run_on(v, h, scan.FACTS, 90)[1])
+    known = "raw" not in facts
+    _identify(v, h, name, facts)
+    osrel, kind = facts.pop("osrel", facts.pop("raw", "")), h["kind"]
+    info = {**facts, "updates": [], "problems": []}
+    if kind in scan.SYSTEM:
+        v.emit(name, "refreshing package lists and checking for updates", "dim")
+        rc, out, err = run_on(v, h, scan.SYSTEM[kind], 400)
+        info["updates"], problem = scan.parse_system(kind, out)
+        for u in info["updates"]: u.setdefault("src", "system")
+        if known and "end" not in scan.sections(out):
+            problem = problem or "the check stopped early: " + ((err or out).strip()[-200:] or f"code {rc}")
+        if problem: info["problems"].append({"src": "system", "msg": problem})
+        if kind == "openwrt": _openwrt_extras(info, out)
+        if kind in ("debian", "proxmox"):
+            try: info["vulns"] = vulns.lookup(info["updates"], vulns.ecosystem(osrel))
+            except Exception as e: info["vulns"] = {}; info["vuln_lookup_error"] = str(e)[:120]
+    _checks(v, h, name, info, {})
     return info
 
 
-def request_patch(v, name, by=""):
-    """AI may only *request*. A human must approve out-of-band."""
+def _openwrt_extras(info, out):
+    """What the router cannot tell by itself: whether its OpenWrt release is current, and when the new packages came out."""
+    urls = scan.parse_urls(out)
+    if urls:
+        dates = online.openwrt_dates(urls)
+        for u in info["updates"]:
+            if dates.get(u["pkg"]): u["released"] = dates[u["pkg"]]
+    box = info.get("openwrt")
+    if box:
+        try:
+            fw = online.openwrt_firmware(box["release"], box.get("target"))
+            if fw: info["updates"].insert(0, fw)
+        except Exception as e:
+            info["problems"].append({"src": "firmware", "msg": f"The newest OpenWrt release could not be looked up ({type(e).__name__})."})
+
+
+def _windows_facts(v, h):
+    rc, out, err = run_on(v, h, windows.FACTS, 120, admin=None)
+    try: return windows.parse_facts(out)
+    except (ValueError, KeyError): raise VaultError("Windows did not answer as expected: " + (err or out)[-250:]) from None
+
+
+def _scan_windows(v, h, name=""):
+    facts = _windows_facts(v, h)
+    with v.lock: h["access"] = dict(facts.pop("access"), t=int(time.time()))
+    facts.pop("family")
+    info = {**facts, "updates": [], "problems": []}
+    v.emit(name, "asking Windows Update (this can take a few minutes)", "dim")
+    rc, out, err = run_on(v, h, windows.SEARCH, 900, admin=None)
+    try: info["updates"], info["vulns"], problem = windows.parse_updates(out)
+    except ValueError: raise VaultError("Windows Update could not search: " + (err or out)[-300:]) from None
+    if problem: info["problems"].append({"src": "system", "msg": problem})
+
+    def winget():
+        rc, out, err = run_on(v, h, windows.WINGET, 240, admin=None)
+        info["updates"] += windows.parse_winget(out)
+    def services():
+        info["services"] = windows.data(run_on(v, h, windows.SERVICES, 60, admin=None)[1])["services"]
+    _checks(v, h, name, info, {"winget": winget, "services": services})
+    return info
+
+
+def patch_parts(h):
+    """What can be patched on this machine right now: the system, and other sources the last scan found something for."""
+    s = h["last_scan"] or {}
+    parts = ["system"] if h["kind"] in scan.PATCH or h["kind"] == "windows" else []
+    if any(c.get("compose") for c in s.get("containers", [])): parts.append("docker")
+    return parts + [p for p in ("snap", "flatpak", "winget") if any(u.get("src") == p for u in s.get("updates", []))]
+
+def request_patch(v, name, by="", parts=None):
+    """AI may only *request*. A human must approve out-of-band. parts: see patch_parts(); the system alone if nothing is chosen."""
     h = v.host(name)
     if h["kind"] == "portainer":
         raise VaultError("Portainer is inventory-only for now; request the patch on the underlying Docker host")
-    cmd = scan.PATCH[h["kind"]] or scan.compose_patch_cmd((h["last_scan"] or {}).get("containers", []))
-    if not cmd:
-        raise VaultError("no compose projects found; scan the host first")
+    can = patch_parts(h)
+    parts = list(dict.fromkeys(parts or can[:1]))
+    if not parts: raise VaultError("nothing to patch is known yet; scan the machine first")
+    if bad := [p for p in parts if p not in can]:
+        raise VaultError(f"cannot patch {', '.join(map(str, bad))} here; possible: {', '.join(can) or 'nothing, scan first'}")
+    if h["kind"] == "windows":
+        text = {"system": "Windows Update: install all offered updates except optional ones, and accept their licence terms (runs once as SYSTEM)",
+                "winget": windows.WINGET_PATCH.split(";")[0]}
+        cmd = "\n".join(text[p] for p in parts)
+    else:
+        made = {"system": scan.PATCH.get(h["kind"]), "docker": scan.compose_patch_cmd((h["last_scan"] or {}).get("containers", [])), **scan.PART_CMD}
+        cmd = scan.join_parts([made[p] for p in parts])
     aid = uuid.uuid4().hex[:8]
     with v.lock:
-        v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "by": by}
-    v.log(f"patch requested {name} {aid}")
+        v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "by": by, "parts": parts,
+                                  "warn": scan.PATCH_WARN.get(h["kind"], "") if "system" in parts else ""}
+    v.log(f"patch requested {name} {aid} ({', '.join(parts)})")
     return aid
 
 
@@ -261,18 +368,20 @@ def request_reboot(v, name, by=""):
     aid = uuid.uuid4().hex[:8]
     warn = "This will take down ALL containers and VMs on this Proxmox host." if h["kind"] == "proxmox" else ""
     with v.lock:
-        v.data["pending"][aid] = {"host": name, "cmd": scan.REBOOT, "t": int(time.time()), "status": "pending",
+        v.data["pending"][aid] = {"host": name, "cmd": windows.REBOOT if h["kind"] == "windows" else scan.REBOOT, "t": int(time.time()), "status": "pending",
                                   "action": "reboot", "warn": warn, "by": by}
     v.log(f"reboot requested {name} {aid}")
     return aid
 
 
 MAX_CMD, MAX_OUT, KEEP_FINISHED = 8000, 20000, 100
+WIN_EXIT = "\nif($LASTEXITCODE){exit $LASTEXITCODE}"          # hand on the exit code of the last program a PowerShell command started
 
 
 def run_as(h, admin):
     """Who a command runs as, in words for the owner."""
     lvl, user = access_level(h), (h.get("access") or {}).get("user") or h["user"]
+    if h["kind"] == "windows": return f"{user} (administrator)" if lvl == "root" else f"{user} (no admin rights)"
     if lvl == "root": return "root" if admin else "nobody (no admin rights)"
     return f"{user} with sudo" if admin else f"{user} (no admin rights)"
 
@@ -287,6 +396,11 @@ def request_command(v, name, cmd, by="", reason="", admin=False, timeout=120):
     if len(cmd) > MAX_CMD or "\0" in cmd: raise VaultError(f"the command is too long (limit {MAX_CMD} characters) or contains a NUL character")
     if not access_level(h) and not check_access(v, name):
         raise VaultError(f"PatchPilot could not find out which rights its login has on {name}, so it does not run commands there")
+    if h["kind"] == "windows":
+        try: windows.ps(cmd + WIN_EXIT)
+        except ValueError as e: raise VaultError(str(e)) from None
+        if not admin and access_level(h) == "root":
+            raise VaultError(f"the login on {name} is a Windows administrator, so commands there always have admin rights: use admin=True")
     if admin and access_level(h) == "user":
         raise VaultError(f"the login '{h['access']['user']}' on {name} has no admin rights: it is not root and cannot use sudo without a password")
     aid = uuid.uuid4().hex[:8]
@@ -360,14 +474,20 @@ def _run_approved(v, aid, p):
         v.log(f"reboot approved {aid}"); v.save(); return p
     if p.get("action") == "command":
         v.emit(p["host"], f"$ {p['cmd'][:300]}   (as {p['run_as']})", "dim")
-        rc, out, err = run_on(v, h, p["cmd"], p["timeout"], admin=p["admin"], run=ssh.run_limited)
+        rc, out, err = run_on(v, h, p["cmd"] + (WIN_EXIT if h["kind"] == "windows" else ""), p["timeout"], admin=p["admin"], run=ssh.run_limited)
         tail = out.rstrip() + (f"\n[errors]\n{err.rstrip()}" if err.strip() else "")
         p.update(status="done" if rc == 0 else "failed", rc=rc, tail=tail.strip()[-MAX_OUT:])
         v.emit(p["host"], f"command finished, exit code {rc}", "info" if rc == 0 else "warn")
         v.log(f"command finished {aid} rc={rc}"); return p
     v.emit(p["host"], "$ " + p["cmd"][:120], "dim")
-    rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
+    parts = p.get("parts") or ["system"]
+    if h["kind"] == "windows":
+        done = [run_on(v, h, windows.INSTALL if x == "system" else windows.WINGET_PATCH, timeout=1800) for x in parts]
+        rc, out, err = next((d[0] for d in done if d[0]), 0), "\n".join(d[1].strip() for d in done), "\n".join(d[2] for d in done if d[2])
+    else: rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
     v.emit(p["host"], f"patch finished rc={rc}", "info" if rc == 0 else "bad")
+    if rc == 0:
+        with v.lock: h["last_patch"] = {"t": int(time.time()), "by": p.get("by") or "you", "parts": parts}
     p.update(status="done" if rc == 0 else "failed", rc=rc, tail=(out + err)[-1500:])
     v.log(f"patch approved {aid} rc={rc}"); v.save()
     return p

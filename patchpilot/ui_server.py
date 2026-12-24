@@ -6,10 +6,10 @@ Security guarantees:
 - Host and Origin headers are strictly validated against 127.0.0.1:<port> to block DNS rebinding and CSRF.
 - Host passwords and SSH private keys are write-only and NEVER serialized in any API response.
 """
-import asyncio, concurrent.futures, json, logging, mimetypes, os, secrets, socket, sys, threading, time
+import asyncio, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, engine, mcp_server, ssh, theme
+from . import __version__, engine, mcp_server, scan, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
@@ -19,23 +19,31 @@ LOG_PATH = os.path.join(APPDIR, "patchpilot.log")
 APPROVAL_TTL = 900
 AUTO_SCAN_HOURS = 6
 
-TYPES = [
-    {"id": "proxmox", "kind": "proxmox", "title": "Proxmox host",
-     "desc": "Hypervisor. Auto-discover and patch LXC containers through it."},
-    {"id": "openwrt", "kind": "openwrt", "title": "OpenWrt router",
-     "desc": "Routers and access points running OpenWrt (opkg)."},
-    {"id": "debian", "kind": "debian", "title": "Debian",
-     "desc": "Debian server or container (apt + OSV CVE lookup)."},
-    {"id": "ubuntu", "kind": "debian", "title": "Ubuntu",
-     "desc": "Ubuntu server or container (apt + OSV CVE lookup)."},
-    {"id": "fedora", "kind": "fedora", "title": "Fedora",
-     "desc": "Fedora server or workstation (dnf + security advisories)."},
-    {"id": "docker", "kind": "docker", "title": "Docker host",
-     "desc": "Compose stacks and registry image digest update checks."},
-    {"id": "portainer", "kind": "portainer", "title": "Portainer",
-     "desc": "Read-only inventory through the Portainer API."},
+CATEGORIES = [
+    {"id": "linux", "title": "Linux", "desc": "Servers, PCs, virtual machines and single-board computers"},
+    {"id": "windows", "title": "Windows", "desc": "Windows PCs and servers"},
+    {"id": "network", "title": "Routers", "desc": "Routers and access points"},
+    {"id": "virtual", "title": "Virtualization and containers", "desc": "Proxmox, Docker and Portainer"},
 ]
-
+TYPES = [
+    {"id": "linux", "kind": "linux", "cat": "linux", "icon": "server", "title": "Detect automatically", "desc": "Not sure which one? PatchPilot finds out on the first scan."},
+    {"id": "debian", "kind": "debian", "cat": "linux", "icon": "server", "title": "Debian", "desc": "Also Linux Mint and others based on Debian (apt)"},
+    {"id": "ubuntu", "kind": "debian", "cat": "linux", "icon": "server", "title": "Ubuntu", "desc": "Server or desktop (apt)"},
+    {"id": "raspbian", "kind": "debian", "cat": "linux", "icon": "board", "title": "Raspberry Pi OS", "desc": "Raspberry Pi and similar boards (apt)"},
+    {"id": "fedora", "kind": "fedora", "cat": "linux", "icon": "server", "title": "Fedora", "desc": "Server or workstation (dnf)"},
+    {"id": "rhel", "kind": "fedora", "cat": "linux", "icon": "server", "title": "RHEL, Rocky or AlmaLinux", "desc": "Also CentOS Stream and Oracle Linux (dnf)"},
+    {"id": "arch", "kind": "arch", "cat": "linux", "icon": "server", "title": "Arch Linux", "desc": "Also Manjaro and EndeavourOS (pacman)"},
+    {"id": "opensuse", "kind": "suse", "cat": "linux", "icon": "server", "title": "openSUSE", "desc": "Leap or Tumbleweed (zypper)"},
+    {"id": "alpine", "kind": "alpine", "cat": "linux", "icon": "server", "title": "Alpine Linux", "desc": "Small servers and containers (apk)"},
+    {"id": "windows-pc", "kind": "windows", "cat": "windows", "icon": "desktop", "title": "Windows 10 or 11", "desc": "Windows Update and winget apps, over SSH"},
+    {"id": "windows-server", "kind": "windows", "cat": "windows", "icon": "server", "title": "Windows Server", "desc": "2019 or newer, over SSH"},
+    {"id": "openwrt", "kind": "openwrt", "cat": "network", "icon": "router", "title": "OpenWrt router", "desc": "Packages (apk or opkg) and new OpenWrt releases"},
+    {"id": "openwrt-ap", "kind": "openwrt", "cat": "network", "icon": "wifi", "title": "OpenWrt access point", "desc": "Also GL.iNet devices, which run OpenWrt"},
+    {"id": "proxmox", "kind": "proxmox", "cat": "virtual", "icon": "hypervisor", "title": "Proxmox host", "desc": "Finds its containers and patches them through the host"},
+    {"id": "docker", "kind": "docker", "cat": "virtual", "icon": "container", "title": "Docker host", "desc": "The system plus newer images for its containers"},
+    {"id": "portainer", "kind": "portainer", "cat": "virtual", "icon": "container", "title": "Portainer", "desc": "Shows containers through the Portainer API, read-only"},
+]
+KIND_ICON = {"proxmox": "hypervisor", "openwrt": "router", "docker": "container", "portainer": "container", "windows": "desktop"}
 
 def web_dir():
     """Locate bundled web UI assets in both dev/editable installs and PyInstaller --onefile builds."""
@@ -168,7 +176,7 @@ class AppController:
 
     def start_mcp(self):
         self._attach_log_listener()
-        if self.srv is None:
+        if self.srv is None and self.settings.get("mcp", True):
             self.srv = mcp_server.serve_in_thread(self.v, lan=bool(self.settings.get("lan", False)))
             threading.Thread(target=lambda: mcp_server.wait_ready(self.srv), daemon=True).start()
         if not self._auto_started and not self.smoke:
@@ -191,6 +199,21 @@ class AppController:
             raise VaultError(f"The MCP server did not restart: {self.srv.error}")
         self.add_log("*", "warn" if on else "info",
                      "MCP server is open to the local network" if on else "MCP server is reachable from this PC only")
+
+    def set_mcp(self, on: bool):
+        """Turn the whole MCP server on or off. Off means no app can connect at all, not even from this PC. Tokens are kept."""
+        with self._net_lock:
+            self.settings["mcp"] = bool(on)
+            self.save_settings()
+            if on and (self.srv is None or self.srv.error):
+                self.srv = mcp_server.serve_in_thread(self.v, lan=bool(self.settings.get("lan", False)))
+                mcp_server.wait_ready(self.srv)
+            elif not on and self.srv is not None:
+                old, self.srv = self.srv, None
+                mcp_server.stop(old)
+        if on and self.srv.error:
+            raise VaultError(f"The MCP server did not start: {self.srv.error}")
+        self.add_log("*", "info" if on else "warn", "MCP server turned on" if on else "MCP server turned off: no AI app can connect")
 
     def lan_urls(self):
         """Addresses other devices can use, or [] while the server is closed to the network."""
@@ -319,9 +342,11 @@ class AppController:
         return "password"
 
     def get_state(self, since_log_seq=0):
-        mcp_info = {"running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": []}
+        enabled = bool(self.settings.get("mcp", True))
+        mcp_info = {"enabled": enabled, "running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": []}
         if self.srv is not None:
             mcp_info = {
+                "enabled": enabled,
                 "running": bool(self.srv.running),
                 "url": getattr(self.srv, "url", ""),
                 "error": self.srv.error,
@@ -344,11 +369,13 @@ class AppController:
             "vault_exists": os.path.exists(self.vault_path),
             "onboarded": bool(self.settings.get("onboarded", False)),
             "theme": self.settings.get("theme", "dark"),
+            "group_by": self.settings.get("group_by", "folder"),
             "autolock": int(self.settings.get("autolock", 30)),
             "vault_path": self.vault_path,
             "log_path": self.log_path,
             "mcp": mcp_info,
             "types": TYPES,
+            "categories": CATEGORIES,
             "busy": busy_list,
             "log_seq": log_seq,
             "logs": logs,
@@ -384,6 +411,12 @@ class AppController:
                     "access": h.get("access"),
                     "job": "Scanning" if n in scanning else "",
                     "scan_error": err,
+                    "group": ex.get("group") or "",
+                    "icon": ex.get("icon") or "",
+                    "auto_icon": next((t["icon"] for t in TYPES if t["id"] == ex.get("type")), None) or ("container" if ex.get("via") == "pct" else KIND_ICON.get(h["kind"], "server")),
+                    "checks": self._checks(h),
+                    "patch_parts": engine.patch_parts(h),
+                    "last_patch": h.get("last_patch"),
                 })
 
             pending_out = []
@@ -438,6 +471,7 @@ class AppController:
             audit_out = list(reversed(self.v.data["audit"][-150:]))
 
         base.update({
+            "groups": list(self.v.data["groups"]),
             "hosts": hosts_out,
             "pending": pending_out,
             "agents": agents_out,
@@ -449,11 +483,25 @@ class AppController:
         })
         return base
 
+    @staticmethod
+    def _checks(h):
+        """The optional checks for this machine: what each is, whether it is there, and whether it is on."""
+        tools = (h.get("last_scan") or {}).get("tools")
+        chosen = (h.get("extra") or {}).get("checks") or {}
+        out = []
+        for k, there in scan.available_checks(h["kind"], tools).items():
+            cat, label, desc, _, default, _ = scan.CHECKS[k]
+            out.append({"id": k, "category": cat, "label": label, "desc": desc, "there": there, "on": bool(chosen.get(k, default))})
+        return out
+
     # ---------- Domain actions
     def update_settings(self, data: dict):
         changed = False
         if "theme" in data and data["theme"] in theme.PALETTES:
             self.settings["theme"] = data["theme"]
+            changed = True
+        if data.get("group_by") in ("folder", "type", "none"):
+            self.settings["group_by"] = data["group_by"]
             changed = True
         if "autolock" in data:
             self.settings["autolock"] = max(0, min(240, int(data["autolock"])))
@@ -483,6 +531,10 @@ class AppController:
         port = int(data.get("port") or 22)
         notes = (data.get("notes") or "").strip()
         extra = {"label": tid} if (type_meta and tid != kind) else {}
+        if type_meta: extra["type"] = tid
+        if data.get("group"):
+            if data["group"] not in self.v.data["groups"]: raise VaultError("Unknown folder")
+            extra["group"] = data["group"]
         if kind == "portainer":
             extra["tls_insecure"] = bool(data.get("tls_insecure"))
         self.v.add_host(name, addr, kind, user, port, password, key_pem, notes, extra=extra)
@@ -509,6 +561,14 @@ class AppController:
         extra = {}
         if "tls_insecure" in data:
             extra["tls_insecure"] = bool(data["tls_insecure"])
+        if "icon" in data:
+            icon = str(data["icon"] or "")
+            if not re.fullmatch(r"[a-z-]{0,20}", icon): raise VaultError("Unknown icon")
+            extra["icon"] = icon
+        if "checks" in data:
+            wanted = data["checks"] or {}
+            if any(k not in scan.CHECKS or not isinstance(x, bool) for k, x in wanted.items()): raise VaultError("Unknown check")
+            extra["checks"] = {**(self.v.host(name).get("extra", {}).get("checks") or {}), **wanted}
         if "snapshot" in data and self.v.host(name).get("extra", {}).get("parent"):
             extra["snapshot"] = bool(data["snapshot"])
         if extra:
@@ -609,12 +669,12 @@ class AppController:
 
         self._run_bg(f"Installing SSH key on {', '.join(valid)}...", task)
 
-    def request_patch(self, names: list):
+    def request_patch(self, names: list, parts=None):
         self.require_unlocked()
         queued, errors = [], []
         for n in names:
             try:
-                queued.append(engine.request_patch(self.v, n, "you"))
+                queued.append(engine.request_patch(self.v, n, "you", parts))
             except VaultError as e:
                 errors.append(f"{n}: {e}")
         self.v.save()
@@ -642,7 +702,20 @@ class AppController:
         if p and p.get("status") == "done" and p.get("action", "patch") == "patch" and not self.v.locked:
             self.scan_hosts([p["host"]], after_patch=True)
 
-    def patch_now(self, names: list):
+    def groups(self, action: str, body: dict):
+        """Folders on the Machines page."""
+        self.require_unlocked()
+        name = str(body.get("name") or "")
+        if action == "add":
+            name = self.v.add_group(name)
+            if body.get("names"): self.v.move_hosts(body["names"], name)
+        elif action == "rename": self.v.rename_group(name, body.get("new"))
+        elif action == "delete": self.v.delete_group(name)
+        elif action == "order": self.v.move_group(name, int(body.get("step") or 1))
+        elif action == "move": self.v.move_hosts([str(n) for n in body.get("names") or []], name)
+        else: raise VaultError("Unknown folder action")
+
+    def patch_now(self, names: list, parts=None):
         self.require_unlocked()
         valid = [n for n in names if n in self.v.data["hosts"]]
         if not valid:
@@ -651,7 +724,7 @@ class AppController:
         def task():
             for n in valid:
                 try:
-                    aid = engine.request_patch(self.v, n, "you")
+                    aid = engine.request_patch(self.v, n, "you", parts)
                     self._rescan_patched(engine.approve(self.v, aid))
                 except Exception as e:
                     self.v.emit(n, f"patch failed: {e}", "bad")
@@ -815,7 +888,7 @@ class AppController:
     def mcp_self_test(self):
         self.require_unlocked()
         if self.srv is None or not self.srv.running:
-            return {"ok": False, "detail": self.srv.error if self.srv and self.srv.error else "MCP server not running"}
+            return {"ok": False, "detail": self.srv.error if self.srv and self.srv.error else "the MCP server is turned off" if not self.settings.get("mcp", True) else "MCP server not running"}
         tok = self.v.create_agent("selftest", [], 1, "readonly")
         try:
             ok, detail = mcp_server.self_test(self.srv.url, tok)
@@ -1019,7 +1092,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/patch-now":
-                ctrl.patch_now(body.get("names") or [])
+                ctrl.patch_now(body.get("names") or [], body.get("parts") or None)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/patch-all-guests":
@@ -1029,6 +1102,10 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
             if method == "POST" and path == "/api/hosts/remove":
                 removed = ctrl.remove_hosts(body.get("names") or [])
                 await send_json(send, 200, {"ok": True, "removed": removed, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path.startswith("/api/groups/"):
+                ctrl.groups(path[len("/api/groups/"):], body)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/check-access":
                 res = await asyncio.to_thread(ctrl.check_access, str(body.get("name") or ""))
@@ -1047,7 +1124,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
 
             # Approvals
             if method == "POST" and path == "/api/approvals/request-patch":
-                res = ctrl.request_patch(body.get("names") or [])
+                res = ctrl.request_patch(body.get("names") or [], body.get("parts") or None)
                 await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/approvals/request-reboot":
@@ -1099,6 +1176,11 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                     ctrl.revoke_agent(key)
                     await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                     return
+            if method == "POST" and path == "/api/mcp/enabled":
+                ctrl.require_unlocked()
+                await asyncio.to_thread(ctrl.set_mcp, body.get("enabled") is True)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
             if method == "POST" and path == "/api/mcp/network":
                 ctrl.require_unlocked()
                 await asyncio.to_thread(ctrl.set_network, body.get("enabled") is True)

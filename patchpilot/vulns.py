@@ -19,14 +19,14 @@ def lookup(updates, eco, post=None):
     """Return {pkg: [vuln ids]} for the INSTALLED (old) versions of upgradable packages."""
     if not eco or not updates:
         return {}
-    qs = [{"package": {"name": u["pkg"], "ecosystem": eco}, "version": u["old"]} for u in updates]
+    qs = [{"package": {"name": u.get("source") or u["pkg"], "ecosystem": eco}, "version": u.get("source_old") or u["old"]} for u in updates]
     out = {}
     for i in range(0, len(qs), 500):
         chunk = qs[i:i + 500]
         res = (post or _post)({"queries": chunk})
-        for q, r in zip(chunk, res.get("results", [])):
+        for u, r in zip(updates[i:i + 500], res.get("results", [])):
             ids = [v["id"] for v in r.get("vulns", [])]
-            if ids: out[q["package"]["name"]] = ids
+            if ids: out[u["pkg"]] = ids
     return out
 
 

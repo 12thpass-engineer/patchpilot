@@ -17,7 +17,7 @@ WAIT = 50                                                        # seconds a cal
 
 
 GUARD = (
-    "PatchPilot manages the owner's own machines: Proxmox hosts with their VMs and containers, Linux servers, OpenWrt routers and Docker hosts. "
+    "PatchPilot manages the owner's own machines: Proxmox hosts with their VMs and containers, Linux and Windows machines, OpenWrt routers and Docker hosts. "
     "Always possible: list machines, scan for updates and known vulnerabilities, look up snapshots, read alerts and notes. "
     "Installing updates, rebooting, running shell commands, using admin rights and approving requests each depend on permissions the owner "
     "set for this app: 'off', 'ask' (the request waits for the owner in the PatchPilot app) or 'auto' (it runs at once). "
@@ -120,7 +120,8 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
 
     @mcp.tool()
     async def scan_host(name: str) -> dict:
-        """Connect, read specs, list pending updates / security updates / known vulnerabilities."""
+        """Connect, read specs, list pending updates with release dates, security updates, known vulnerabilities, containers and installed apps.
+        Always read "problems": it names what could not be checked, so a short list does not mean everything is up to date."""
         allowed(name); return await off(engine.scan_host, v, name)
 
     @mcp.tool()
@@ -167,14 +168,16 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     @mcp.tool()
     async def discover_guests(name: str) -> list:
         """Find the LXC containers on a Proxmox host and add them as machines reached THROUGH the host
-        (no separate credentials). Only Debian/Ubuntu containers are added. Needs the 'Install updates' permission."""
+        (no separate credentials). Needs the 'Install updates' permission."""
         allowed(name); need("patch"); return await off(engine.discover_lxc, v, name)
 
     @mcp.tool()
-    def request_patch(name: str) -> str:
-        """Install all updates on a machine. Waits for the owner's approval in the PatchPilot app, or runs at once if this app may do that."""
+    def request_patch(name: str, parts: list[str] = []) -> str:
+        """Install all updates on a machine. Waits for the owner's approval in the PatchPilot app, or runs at once if this app may do that.
+        parts: what to update, "system" if left out; also "docker" (Compose projects), "snap", "flatpak" or "winget" where the last scan found them
+        (each update in a scan says its source under src). Updates with src "apps", "firmware", "npm", "pip" or "podman" are for information only."""
         allowed(name); need("patch")
-        return submit("patch", name, engine.request_patch(v, name, agent()["name"]))
+        return submit("patch", name, engine.request_patch(v, name, agent()["name"], parts or None))
 
     @mcp.tool()
     def request_patch_all_guests(name: str) -> dict:
@@ -194,7 +197,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         """Run a shell command on a machine and get its output. Needs the 'Run commands' permission: it then waits for the owner or runs at once.
         It runs WITHOUT admin rights unless admin=True, which uses root/sudo and also needs the 'Admin rights' permission. Give a short
         reason: the owner sees it with the command. There is no keyboard input, so use non-interactive options. On a Proxmox host, commands
-        such as 'qm list' and 'pct list' need admin=True. Long output is cut to its end. A command is never repeated automatically."""
+        such as 'qm list' and 'pct list' need admin=True. On Windows machines the command is PowerShell. Long output is cut to its end. A command is never repeated automatically."""
         allowed(name); need("command")
         if admin and not perms()["admin"]: deny("use admin rights for commands", "Admin rights")
         qid = await off(engine.request_command, v, name, command, agent()["name"], reason, admin, timeout_seconds)
@@ -283,12 +286,17 @@ def app(v, mcp):
     inner = mcp.streamable_http_app()
     told = {}                                    # address -> when the owner was last told about it
 
-    async def turn_away(scope, send, status, body, why, ip, remote):
+    async def turn_away(scope, receive, send, status, body, why, ip, remote):
         log.warning("rejected %s %s from %s: %s", scope.get("method"), scope.get("path"), ip, why)
         if remote and time.time() - told.get(ip, 0) > 60:
             if len(told) > 500: told.clear()
             told[ip] = time.time()
             v.emit("*", f"turned away a connection from {ip}: {why}", "warn")
+        # Read what was sent first: closing with unread data makes Windows drop the connection before the other side sees the reason
+        size = 0
+        while receive and size < 1_000_000:
+            m = await receive(); size += len(m.get("body", b"")) + 1
+            if m["type"] != "http.request" or not m.get("more_body"): break
         await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": f"PatchPilot: {body}".encode()})
 
@@ -299,7 +307,7 @@ def app(v, mcp):
         headers = dict(scope["headers"])
         # a tunnel or proxy on this PC looks local, so its visitors count as other devices
         remote = not is_local(ip) or any(h in headers for h in (b"x-forwarded-for", b"forwarded", b"cf-connecting-ip"))
-        no = functools.partial(turn_away, scope, send, ip=ip, remote=remote)
+        no = functools.partial(turn_away, scope, receive, send, ip=ip, remote=remote)
         if remote and _addr(ip).is_global:
             await no(403, "only devices on the local network may connect", "it comes from the internet"); return
         if not host_ok(headers.get(b"host", b"").decode("latin1")):
@@ -325,6 +333,7 @@ def app(v, mcp):
 def _free_port(start):
     for p in range(start, start + 11):
         with socket.socket() as s:
+            s.settimeout(0.3)                    # a local listener answers at once; Windows retries a closed port for two seconds
             if s.connect_ex(("127.0.0.1", p)) != 0:  # nothing listening there
                 return p
     raise OSError(f"ports {start}-{start + 10} are all in use")
