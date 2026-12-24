@@ -7,7 +7,7 @@ import datetime, email.utils, json, re, shlex
 
 # ---------- machine families ("kind" of a machine). "linux" = find out at the first scan.
 LINUX = ("debian", "fedora", "arch", "suse", "alpine", "linux")
-KINDS = LINUX + ("proxmox", "openwrt", "docker", "windows", "portainer")
+KINDS = LINUX + ("proxmox", "openwrt", "docker", "windows", "portainer", "opnsense", "pfsense", "mikrotik", "unifi")
 
 _IDS = {"debian": "debian", "ubuntu": "debian", "raspbian": "debian", "linuxmint": "debian", "pop": "debian", "kali": "debian", "devuan": "debian",
         "fedora": "fedora", "rhel": "fedora", "centos": "fedora", "rocky": "fedora", "almalinux": "fedora", "ol": "fedora", "amzn": "fedora",
@@ -35,6 +35,8 @@ def os_release(text):
 def family(osr, tools=()):
     """Which update method fits this system, from /etc/os-release and the package tools it has. None = not supported."""
     kv = os_release(osr)
+    if "ubnt-device-info" in tools: return "unifi"             # Debian inside, but apt must never touch it
+    if kv.get("ID", "").lower() == "vyos": return None         # the same: updated as a whole image
     for x in [kv.get("ID", "").lower(), *kv.get("ID_LIKE", "").lower().split()]:
         if x in _IDS: return _IDS[x]
     for tool, fam in (("apt-get", "debian"), ("dnf", "fedora"), ("pacman", "arch"), ("zypper", "suse"), ("apk", "alpine")):
@@ -43,7 +45,7 @@ def family(osr, tools=()):
 
 
 # ---------- facts: one quick read of what the machine is
-TOOLS = ("apt-get dnf pacman zypper apk opkg docker podman snap flatpak npm pip3 fwupdmgr systemctl rc-status pct")
+TOOLS = ("apt-get dnf pacman zypper apk opkg docker podman snap flatpak npm pip3 fwupdmgr systemctl rc-status pct ubnt-device-info")
 FACTS = r"""export LC_ALL=C
 echo @@os; cat /etc/os-release 2>/dev/null
 echo @@owrt; cat /etc/openwrt_release 2>/dev/null
@@ -148,7 +150,7 @@ def when(text):
     if re.fullmatch(r"\d{9,11}", t): return int(t)
     try: return int(email.utils.parsedate_to_datetime(t).timestamp())
     except (ValueError, TypeError): pass
-    for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d", "%a %b %d %H:%M:%S %Y", "%a %d %b %Y %I:%M:%S %p"):
+    for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d", "%B %d, %Y", "%a %b %d %H:%M:%S %Y", "%a %d %b %Y %I:%M:%S %p"):
         try: return int(datetime.datetime.strptime(re.sub(r"\s+(UTC|GMT)$|\.\d+(?=Z$)", "", t), f).replace(tzinfo=datetime.timezone.utc).timestamp())
         except ValueError: pass
     return None
@@ -314,7 +316,7 @@ def available_checks(kind, tools):
     """{check: is its tool on this machine} for the checks that make sense for this kind. tools=None: not scanned yet."""
     out = {}
     for k, (_, _, _, tool, _, kinds) in CHECKS.items():
-        if kind == "portainer" or (kinds and kind not in kinds) or (kind == "windows" and not kinds and k != "services"): continue
+        if kind in ("portainer", "opnsense", "pfsense", "mikrotik", "unifi") or (kinds and kind not in kinds) or (kind == "windows" and not kinds and k != "services"): continue
         out[k] = None if tools is None else not tool or kind == "openwrt" and k == "services" or any(t in tools for t in tool.split("|"))
     return out
 

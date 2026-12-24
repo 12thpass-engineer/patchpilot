@@ -22,7 +22,7 @@ AUTO_SCAN_HOURS = 6
 CATEGORIES = [
     {"id": "linux", "title": "Linux", "desc": "Servers, PCs, virtual machines and single-board computers"},
     {"id": "windows", "title": "Windows", "desc": "Windows PCs and servers"},
-    {"id": "network", "title": "Routers", "desc": "Routers and access points"},
+    {"id": "network", "title": "Routers", "desc": "Routers, firewalls and access points"},
     {"id": "virtual", "title": "Virtualization and containers", "desc": "Proxmox, Docker and Portainer"},
 ]
 TYPES = [
@@ -38,12 +38,16 @@ TYPES = [
     {"id": "windows-pc", "kind": "windows", "cat": "windows", "icon": "desktop", "title": "Windows 10 or 11", "desc": "Windows Update and winget apps, over SSH"},
     {"id": "windows-server", "kind": "windows", "cat": "windows", "icon": "server", "title": "Windows Server", "desc": "2019 or newer, over SSH"},
     {"id": "openwrt", "kind": "openwrt", "cat": "network", "icon": "router", "title": "OpenWrt router", "desc": "Packages (apk or opkg) and new OpenWrt releases"},
+    {"id": "opnsense", "kind": "opnsense", "cat": "network", "icon": "shield", "title": "OPNsense", "desc": "Firewall. Checks and installs its updates"},
+    {"id": "mikrotik", "kind": "mikrotik", "cat": "network", "icon": "router", "title": "MikroTik RouterOS", "desc": "Version 7. Checks and installs RouterOS"},
+    {"id": "pfsense", "kind": "pfsense", "cat": "network", "icon": "shield", "title": "pfSense", "desc": "Firewall. Checks for new versions only (new, please report problems)"},
+    {"id": "unifi", "kind": "unifi", "cat": "network", "icon": "router", "title": "UniFi gateway", "desc": "Dream Machine, Cloud Gateway. Checks for new firmware only (new, please report problems)"},
     {"id": "openwrt-ap", "kind": "openwrt", "cat": "network", "icon": "wifi", "title": "OpenWrt access point", "desc": "Also GL.iNet devices, which run OpenWrt"},
     {"id": "proxmox", "kind": "proxmox", "cat": "virtual", "icon": "hypervisor", "title": "Proxmox host", "desc": "Finds its containers and patches them through the host"},
     {"id": "docker", "kind": "docker", "cat": "virtual", "icon": "container", "title": "Docker host", "desc": "The system plus newer images for its containers"},
     {"id": "portainer", "kind": "portainer", "cat": "virtual", "icon": "container", "title": "Portainer", "desc": "Shows containers through the Portainer API, read-only"},
 ]
-KIND_ICON = {"proxmox": "hypervisor", "openwrt": "router", "docker": "container", "portainer": "container", "windows": "desktop"}
+KIND_ICON = {"proxmox": "hypervisor", "openwrt": "router", "docker": "container", "portainer": "container", "windows": "desktop", "opnsense": "shield", "pfsense": "shield", "mikrotik": "router", "unifi": "router"}
 
 def web_dir():
     """Locate bundled web UI assets in both dev/editable installs and PyInstaller --onefile builds."""
@@ -101,8 +105,6 @@ class AppController:
         self.logbuf = []
         self.snaprows = []
         self.snap_status = ""
-        self.busy = {}
-        self._busy_id = 0
         self.scanning = set()                    # machine names being scanned right now
         self.scan_errors = {}                    # machine name -> {"t", "msg"} of a failed scan, until the next good one
         self.rescanning = set()                  # machines being rescanned because their patch just finished
@@ -133,6 +135,7 @@ class AppController:
 
     def add_log(self, host, level, text):
         tag = level if level in ("info", "dim", "warn", "bad") else "info"
+        job = self.v.jobs.for_host(host)
         with self._lock:
             self._log_seq += 1
             self.logbuf.append({
@@ -140,6 +143,7 @@ class AppController:
                 "ts": time.strftime("%H:%M:%S"),
                 "host": "app" if host == "*" else str(host),
                 "level": tag,
+                "job": job.id if job else 0,
                 "text": str(text),
             })
             if len(self.logbuf) > 500:
@@ -149,30 +153,21 @@ class AppController:
         with self._lock:
             self.logbuf = []
 
-    def _start_busy(self, label):
-        with self._lock:
-            self._busy_id += 1
-            bid = self._busy_id
-            self.busy[bid] = label
-            return bid
-
-    def _end_busy(self, bid):
-        with self._lock:
-            self.busy.pop(bid, None)
-
-    def _run_bg(self, label, fn):
-        bid = self._start_busy(label)
+    def _run_bg(self, label, fn, action="", hosts=(), by="You", detail=""):
+        """Run fn(job) in the background, visible in the activity window."""
+        started = threading.Event()
 
         def worker():
             try:
-                fn()
+                with self.v.jobs.run(by, action or label, hosts, label, detail) as job:
+                    started.set()
+                    fn(job)
             except Exception as e:
                 log.exception("background task '%s' failed", label)
                 self.add_log("*", "bad", f"{label} failed: {e}")
-            finally:
-                self._end_busy(bid)
 
         threading.Thread(target=worker, daemon=True).start()
+        started.wait(2)                          # so that the answer to this very click already shows the work
 
     def start_mcp(self):
         self._attach_log_listener()
@@ -274,7 +269,7 @@ class AppController:
             if not self.v.locked:
                 names = list(self.v.data["hosts"])
                 if names:
-                    self.scan_hosts(names)
+                    self.scan_hosts(names, by="Automatic scan")
             if self._stop.wait(AUTO_SCAN_HOURS * 3600):
                 break
 
@@ -357,9 +352,8 @@ class AppController:
         with self._lock:
             logs = [x for x in self.logbuf if x["seq"] > since_log_seq] if since_log_seq else list(self.logbuf)
             log_seq = self._log_seq
-            with self.v._work_lock: app_work, app_seq = list(self.v.work.values()), self.v.work_seq
-            busy_list = list(self.busy.values()) + app_work
-            work_seq = self._busy_id + app_seq
+            busy_list = [j.label for j in self.v.jobs.active()]
+            work_seq = self.v.jobs.seq
             snaps = list(self.snaprows)
             snap_status = self.snap_status
             scanning = set(self.scanning)
@@ -380,6 +374,8 @@ class AppController:
             "categories": CATEGORIES,
             "busy": busy_list,
             "work_seq": work_seq,
+            "jobs": [] if self.v.locked else self.v.jobs.public(),
+            "work_view": self.settings.get("work_view", "hacker"),
             "sidebar_mini": bool(self.settings.get("sidebar_mini", False)),
             "split_view": bool(self.settings.get("split_view", True)),
             "log_seq": log_seq,
@@ -509,6 +505,9 @@ class AppController:
             if isinstance(data.get(k), bool):
                 self.settings[k] = data[k]
                 changed = True
+        if data.get("work_view") in ("simple", "hacker", "both"):
+            self.settings["work_view"] = data["work_view"]
+            changed = True
         if data.get("group_by") in ("folder", "type", "none"):
             self.settings["group_by"] = data["group_by"]
             changed = True
@@ -549,7 +548,7 @@ class AppController:
         self.v.add_host(name, addr, kind, user, port, password, key_pem, notes, extra=extra)
         self.v.log(f"host added: {name} ({kind})")
         if data.get("scan_now", True):
-            adopt = bool(data.get("adopt_key")) and not key_pem and kind != "portainer"
+            adopt = bool(data.get("adopt_key")) and not key_pem and kind != "portainer" and kind not in engine.routers.NO_KEY_SWITCH
             self.scan_hosts([name], adopt_key=adopt)
         return name
 
@@ -599,7 +598,7 @@ class AppController:
             self.v.log(f"removed host(s): {', '.join(removed)}")
         return removed
 
-    def scan_hosts(self, names: list, adopt_key=False, after_patch=False):
+    def scan_hosts(self, names: list, adopt_key=False, after_patch=False, by="You"):
         self.require_unlocked()
         valid = [n for n in names if n in self.v.data["hosts"]]
         if not valid:
@@ -609,10 +608,10 @@ class AppController:
             if after_patch:                      # only machines whose scan really starts; one() always clears them again
                 self.rescanning.update(valid)
 
-        def task():
+        def task(job):
             def one(n):
                 try:
-                    engine.scan_host(self.v, n)
+                    with job.step(n): engine.scan_host(self.v, n)
                     with self._lock:
                         self.scan_errors.pop(n, None)
                     if adopt_key:
@@ -635,7 +634,7 @@ class AppController:
                 list(ex.map(one, valid))
 
         label = f"Scanning {valid[0]}" if len(valid) == 1 else f"Scanning {len(valid)} machines..."
-        self._run_bg(label, task)
+        self._run_bg(label, task, "Scanning", valid, by)
 
     def discover_lxc(self, names: list):
         self.require_unlocked()
@@ -643,16 +642,16 @@ class AppController:
         if not parents:
             raise VaultError("Select a Proxmox host first")
 
-        def task():
+        def task(job):
             for n in parents:
                 try:
-                    res = engine.discover_lxc(self.v, n)
+                    with job.step(n): res = engine.discover_lxc(self.v, n)
                     added = sum(r["result"] == "added" for r in res)
                     self.v.emit(n, f"LXC discovery: {len(res)} checked, {added} added", "info")
                 except Exception as e:
                     self.v.emit(n, f"LXC discovery failed: {e}", "bad")
 
-        self._run_bg(f"Discovering LXCs on {', '.join(parents)}...", task)
+        self._run_bg(f"Discovering LXCs on {', '.join(parents)}...", task, "Finding containers", parents)
 
     def set_snapshot_policy(self, names: list, on: bool):
         self.require_unlocked()
@@ -668,15 +667,15 @@ class AppController:
         if not valid:
             raise VaultError("Select a machine first")
 
-        def task():
+        def task(job):
             for n in valid:
                 try:
-                    engine.adopt_key(self.v, n)
+                    with job.step(n): engine.adopt_key(self.v, n)
                     self.v.emit(n, "now using a PatchPilot Ed25519 SSH key; password forgotten", "info")
                 except Exception as e:
                     self.v.emit(n, f"SSH key switch failed: {e}", "bad")
 
-        self._run_bg(f"Installing SSH key on {', '.join(valid)}...", task)
+        self._run_bg(f"Installing SSH key on {', '.join(valid)}...", task, "Installing an SSH key", valid)
 
     def request_patch(self, names: list, parts=None):
         self.require_unlocked()
@@ -706,10 +705,16 @@ class AppController:
         self.v.save()
         return {"queued": queued, "errors": errors}
 
-    def _rescan_patched(self, p):
+    def _run_request(self, job, aid, host):
+        with job.step(host):
+            p = engine.approve(self.v, aid)
+            if p["status"] == "failed": job.set(host, "failed")
+        self._rescan_patched(p, job.by)
+
+    def _rescan_patched(self, p, by="You"):
         """A finished patch makes the last scan out of date, so refresh it instead of still listing the old updates."""
         if p and p.get("status") == "done" and p.get("action", "patch") == "patch" and not self.v.locked:
-            self.scan_hosts([p["host"]], after_patch=True)
+            self.scan_hosts([p["host"]], after_patch=True, by=by)
 
     def groups(self, action: str, body: dict):
         """Folders on the Machines page."""
@@ -730,15 +735,14 @@ class AppController:
         if not valid:
             raise VaultError("Select a machine first")
 
-        def task():
+        def task(job):
             for n in valid:
                 try:
-                    aid = engine.request_patch(self.v, n, "you", parts)
-                    self._rescan_patched(engine.approve(self.v, aid))
+                    self._run_request(job, engine.request_patch(self.v, n, "you", parts), n)
                 except Exception as e:
                     self.v.emit(n, f"patch failed: {e}", "bad")
 
-        self._run_bg(f"Patching {', '.join(valid)}...", task)
+        self._run_bg(f"Patching {', '.join(valid)}...", task, "Patching", valid)
 
     def approve_ids(self, ids: list):
         self.require_unlocked()
@@ -746,15 +750,23 @@ class AppController:
         if not valid:
             raise VaultError("No pending requests selected")
 
-        def task():
-            for k in valid:
-                try:
-                    self._rescan_patched(engine.approve(self.v, k))
-                except Exception as e:
-                    host = self.v.data["pending"].get(k, {}).get("host", k)
-                    self.v.emit(host, f"approval {k} failed: {e}", "bad")
+        groups = {}                              # one entry per executor and kind of work, its machines below it
+        for k in valid:
+            p = self.v.data["pending"][k]
+            by = "You" if (p.get("by") or "you") == "you" else p["by"]
+            groups.setdefault((by, p.get("action", "patch")), []).append((k, p["host"], p["cmd"]))
 
-        self._run_bg(f"Running {len(valid)} approved request(s)...", task)
+        for (by, action), items in groups.items():
+            def task(job, items=items):
+                for k, host, _ in items:
+                    try:
+                        self._run_request(job, k, host)
+                    except Exception as e:
+                        self.v.emit(host, f"approval {k} failed: {e}", "bad")
+
+            hosts = list(dict.fromkeys(h for _, h, _ in items))
+            word = engine.ACTION.get(action, "Working")
+            self._run_bg(f"{word}: {', '.join(hosts)}", task, word, hosts, by, items[0][2][:200] if len(items) == 1 else "")
 
     def reject_ids(self, ids: list):
         self.require_unlocked()
@@ -787,7 +799,8 @@ class AppController:
         if not parents:
             raise VaultError("No Proxmox host added yet")
 
-        def task():
+        def task(job):
+            for n in parents: job.set(n, "running")
             try:
                 rows = engine.list_snapshots(self.v, parents)
                 status = f"{len(rows)} found on the containers you added"
@@ -818,7 +831,7 @@ class AppController:
                     self.snap_status = f"Could not list snapshots: {e}"
                 self.v.emit("*", f"snapshot scan failed: {e}", "bad")
 
-        self._run_bg("Finding Proxmox snapshots...", task)
+        self._run_bg("Finding Proxmox snapshots...", task, "Looking up snapshots", parents)
 
     def delete_snapshots(self, items: list):
         self.require_unlocked()
@@ -826,7 +839,7 @@ class AppController:
         if not pairs:
             raise VaultError("Select snapshots to delete first")
 
-        def task():
+        def task(job):
             res = engine.delete_snapshots(self.v, pairs)
             deleted_keys = {k for k, v in res.items() if v == "deleted"}
             with self._lock:
@@ -834,7 +847,7 @@ class AppController:
                 ok = len(deleted_keys)
                 self.snap_status = f"Deleted {ok} of {len(res)} snapshot(s)"
 
-        self._run_bg(f"Deleting {len(pairs)} snapshot(s)...", task)
+        self._run_bg(f"Deleting {len(pairs)} snapshot(s)...", task, "Deleting snapshots", list(dict.fromkeys(g for g, _ in pairs)))
 
     def create_agent(self, data: dict):
         self.require_unlocked()

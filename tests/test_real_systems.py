@@ -165,3 +165,58 @@ def test_windows_over_real_ssh(tmp_path):
     left = engine.run_on(v, h, "@(Get-ScheduledTask | Where-Object TaskName -like 'PatchPilot*').Count; @(Get-ChildItem $env:SystemRoot\\Temp\\patchpilot-* -ErrorAction SilentlyContinue).Count", 60, admin=None)[1].split()
     assert left == ["0", "0"], left                                          # cleans up after itself
     ssh.close_all()
+
+
+# ---------- routers: the real systems in virtual machines, over real SSH (job "routers-checks", started by tests/router_vms.sh)
+ROUTERS = os.environ.get("PP_REAL") == "routers"
+
+
+def up(v, name, tries=60):
+    for _ in range(tries):
+        try:
+            if engine.check_access(v, name): return
+        except Exception: ssh.close_all()
+        time.sleep(4)
+    raise AssertionError(f"{name} did not start")
+
+
+@pytest.mark.skipif(not ROUTERS, reason="CI job routers-checks")
+def test_opnsense(tmp_path):
+    v = Vault(tmp_path / "v.pp"); v.create("correct horse battery")
+    v.add_host("fw", "127.0.0.1", "opnsense", "root", 2201, password="opnsense"); up(v, "fw"); h = v.host("fw")
+    assert engine.test_connection("127.0.0.1", "opnsense", "root", 2201, "opnsense")["ok"] and h["access"]["level"] == "root"
+    s = engine.scan_host(v, "fw")                                   # no DNS yet in this network: must say so
+    print("offline:", s["os"], len(s["updates"]), s["problems"])
+    assert s["os"].startswith("OPNsense 2") and s["mem_mb"] > 3000 and s["uptime"] > 0 and s["problems"]
+    engine.run_on(v, h, "echo nameserver 10.9.0.3 > /etc/resolv.conf")
+    s = engine.scan_host(v, "fw")
+    print("online:", {k: x for k, x in s.items() if k != "updates"}, len(s["updates"]), s["updates"][:2])
+    assert not s["problems"] and len(s["updates"]) > 5 and s["updates"][0]["pkg"] == "OPNsense" and s["updates"][0]["released"] > 1_700_000_000
+    p = engine.approve(v, engine.request_command(v, "fw", "echo \"it's\"; exit 3", admin=True)); assert p["rc"] == 3 and "it's" in p["tail"]
+    with pytest.raises(VaultError): engine.request_command(v, "fw", "id")
+    # The live CD cannot replace its own files, so the update starts and then fails halfway. OPNsense calls that a success; PatchPilot must not.
+    p = engine.approve(v, engine.request_patch(v, "fw")); print("update:", p["status"], p["tail"][-300:])
+    assert p["status"] == "failed" and "GOT REQUEST" not in p["tail"][-200:] and "last_patch" not in h
+
+
+@pytest.mark.skipif(not ROUTERS, reason="CI job routers-checks")
+def test_mikrotik_upgrade(tmp_path):
+    v = Vault(tmp_path / "v.pp"); v.create("correct horse battery")
+    v.add_host("mt", "127.0.0.1", "mikrotik", "admin", 2202, password=""); up(v, "mt"); h = v.host("mt")
+    assert engine.test_connection("127.0.0.1", "mikrotik", "admin", 2202, "")["ok"] and h["access"] ["level"] == "root"
+    s = engine.scan_host(v, "mt"); print(s)
+    assert "7.18.2" in s["os"] and s["mem_mb"] == 256 and s["uptime"] > 0 and not s["problems"]
+    new = s["updates"][0]; assert new["pkg"] == "RouterOS" and new["old"] == "7.18.2" and new["released"] > 1_760_000_000
+    p = engine.approve(v, engine.request_command(v, "mt", ":put [/system identity get name]", admin=True)); assert "MikroTik" in p["tail"]
+    p = engine.approve(v, engine.request_patch(v, "mt")); print("upgrade:", p["status"], p["tail"])
+    assert p["status"] == "done" and new["new"] in p["tail"]
+    assert not [u for u in engine.scan_host(v, "mt")["updates"] if u["pkg"] == "RouterOS"]
+    booted = lambda: time.time() - engine.scan_host(v, "mt")["uptime"]
+    before = booted(); time.sleep(20)
+    assert engine.approve(v, engine.request_reboot(v, "mt"))["status"] == "done"
+    time.sleep(8); ssh.close_all(); up(v, "mt"); after = booted(); print("booted later by", after - before); assert after - before > 15
+
+
+@pytest.mark.skipif(not ROUTERS, reason="CI job routers-checks")
+def test_vendor_lists():
+    ver, date = online.unifi_latest("UDMPRO"); assert int(ver.split(".")[0]) >= 4 and date > 1_700_000_000 and online.unifi_latest("NOPE99") is None

@@ -108,22 +108,31 @@
   <section id="logDrawer" class="log-drawer hidden" aria-label="Live activity log">
     <div class="log-header">
       <div class="log-header-left">
-        <span class="log-title"><span aria-hidden="true">root@patchpilot:~#</span> Live log</span>
+        <span class="log-title">Activity</span>
+        <div class="seg" role="group" aria-label="View">
+          <button data-wv="simple">Simple</button>
+          <button data-wv="hacker">Hacker</button>
+          <button data-wv="both">Both</button>
+        </div>
+      </div>
+      <button id="btnLogClose" class="ghost-btn sm">Close</button>
+    </div>
+    <div id="simplePane" class="simple-pane" tabindex="0" role="region" aria-label="Activity, simple view"></div>
+    <div id="hackPane" class="hack-pane">
+      <div class="hack-bar">
+        <span class="hack-title" aria-hidden="true">root@patchpilot:~#</span>
         <div class="log-filters" role="group" aria-label="Filter log">
           <button class="log-filter active" data-lf="all" aria-pressed="true">All</button>
           <button class="log-filter" data-lf="warn" aria-pressed="false">Warnings</button>
         </div>
+        <button id="btnLogSmaller" title="Smaller text" aria-label="Smaller log text">A-</button>
+        <button id="btnLogLarger" title="Larger text" aria-label="Larger log text">A+</button>
+        <button id="btnLogCopy">Copy</button>
+        <button id="btnLogClear">Clear</button>
       </div>
-      <div class="log-header-right">
-        <button id="btnLogSmaller" class="ghost-btn sm" title="Smaller text" aria-label="Smaller log text">A-</button>
-        <button id="btnLogLarger" class="ghost-btn sm" title="Larger text" aria-label="Larger log text">A+</button>
-        <button id="btnLogCopy" class="ghost-btn sm">Copy</button>
-        <button id="btnLogClear" class="ghost-btn sm">Clear</button>
-        <button id="btnLogClose" class="btn sm">Close</button>
-      </div>
+      <div id="logBody" class="log-body" role="log" aria-live="off" tabindex="0" aria-label="Log lines"></div>
+      <div class="term-status" role="status"><span aria-hidden="true">$ </span><span id="termStatus"></span><span class="term-cursor" aria-hidden="true"></span></div>
     </div>
-    <div id="logBody" class="log-body" role="log" aria-live="off" tabindex="0" aria-label="Log lines"></div>
-    <div class="term-status" role="status"><span aria-hidden="true">$ </span><span id="termStatus"></span><span class="term-cursor" aria-hidden="true"></span></div>
   </section>
 
   <!-- Modal Layer -->

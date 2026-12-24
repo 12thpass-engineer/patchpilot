@@ -1,6 +1,6 @@
-# PatchPilot (v0.11)
+# PatchPilot (v0.12)
 
-Scans and patches Linux (Debian, Ubuntu, Fedora, RHEL family, Arch, openSUSE, Alpine), Windows (Windows Update and winget over SSH), OpenWrt (apk and opkg, plus new firmware releases) and Proxmox with its containers. Optional per machine: Docker, Podman, Snap, Flatpak, known self-hosted apps, services, device firmware, npm and pip. Every update shows its release date where the source publishes one, and a check that did not work is always reported, never shown as "up to date".
+Scans and patches Linux (Debian, Ubuntu, Fedora, RHEL family, Arch, openSUSE, Alpine), Windows (Windows Update and winget over SSH), OpenWrt (apk and opkg, plus new firmware releases), OPNsense, MikroTik RouterOS 7, pfSense and UniFi gateways (these two check-only) and Proxmox with its containers. Optional per machine: Docker, Podman, Snap, Flatpak, known self-hosted apps, services, device firmware, npm and pip. Every update shows its release date where the source publishes one, and a check that did not work is always reported, never shown as "up to date".
 
 Windows-first patching & vulnerability control center: AI agents (Antigravity, Claude Code, Codex) talk to a local MCP server while SSH keys and passwords stay inside an encrypted vault and never reach the AI.
 

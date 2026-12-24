@@ -37,6 +37,8 @@
     logFontSize: 12,
     logUnseenProblem: false,
     logs: [],
+    jobs: new Map(),         // work the server told us about: who does what on which machines
+    clearedJobs: 0,
     lastLogSeq: 0,
     moreMenuOpen: false,
     modalGuard: null,        // () => warning text when closing the dialog would lose something
@@ -411,7 +413,6 @@
       ui.logs = first ? fresh : ui.logs.concat(fresh).slice(-500);
       ui.lastLogSeq = nextState.log_seq || ui.lastLogSeq;
       if (fresh.length) {
-        appendLogs(fresh, first);
         if (!first && !nextState.locked) reportProblems(fresh);
       }
     }
@@ -595,6 +596,7 @@
     $("logToggleText").textContent = ui.logUnseenProblem ? "Log: problem" : "Live log";
     $("termStatus").textContent = busy.length ? busy.join("  |  ") : "idle";
     renderSidebar();
+    renderLogs();
     followWork(busy);
   }
 
@@ -952,7 +954,8 @@
   }
 
   // ---------- 2. MACHINES (folders -> list -> click to drill down) ----------
-  const CATEGORY_OF = (h) => ({ windows: "windows", openwrt: "network", proxmox: "virtual", docker: "virtual", portainer: "virtual" }[h.kind] || "linux");
+  const OWN_KEYS = ["opnsense", "pfsense", "mikrotik", "unifi"];      // they manage login keys in their own settings
+  const CATEGORY_OF = (h) => ({ windows: "windows", openwrt: "network", opnsense: "network", pfsense: "network", mikrotik: "network", unifi: "network", proxmox: "virtual", docker: "virtual", portainer: "virtual" }[h.kind] || "linux");
   // A container lives in its host's folder unless it was put in one of its own
   const groupOf = (h) => h.group || (h.parent && hostByName(h.parent)?.group) || "";
 
@@ -1398,10 +1401,10 @@
             `}
             ${h.auth_type === "pct" ? "" : `
               <div class="btn-row">
-                ${h.auth_type === "password" ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
+                ${h.auth_type === "password" && !OWN_KEYS.includes(h.kind) ? `<button class="btn-acc" onclick="PP.adoptKey([${jsArg(h.name)}])">Switch to an SSH key</button>` : ""}
                 <button class="btn" onclick="PP.openEditMachine(${jsArg(h.name)})">Edit connection</button>
               </div>
-              ${h.auth_type === "password" ? `<div class="row-sub">Switching installs a key that only PatchPilot has, checks that it works, then forgets the password.</div>` : ""}
+              ${h.auth_type === "password" && !OWN_KEYS.includes(h.kind) ? `<div class="row-sub">Switching installs a key that only PatchPilot has, checks that it works, then forgets the password.</div>` : ""}
             `}
           </div>
 
@@ -2236,6 +2239,13 @@
     const t = (ui.state?.types || []).find((x) => x.id === typeId) || { id: "debian", kind: "debian", title: "Linux", desc: "" };
     const isPortainer = t.kind === "portainer";
     const isWindows = t.kind === "windows";
+    const ownKeys = ["opnsense", "pfsense", "mikrotik", "unifi"].includes(t.kind);
+    const howTo = {
+      opnsense: "In OPNsense, open System > Settings > Administration. Under Secure Shell, switch on the server, allow root login and allow password login. Limit it to your LAN.",
+      pfsense: "In pfSense, open System > Advanced > Admin Access and switch on Secure Shell. Use the admin account.",
+      mikrotik: "SSH is on by default (IP > Services). Use a user in the group full. RouterOS 7 is needed.",
+      unifi: "In the UniFi console settings, switch on SSH and set a password. The user is root.",
+    }[t.kind];
     let keyPem = "";
 
     openModal(
@@ -2243,6 +2253,7 @@
       "Step 2 of 2: how to reach it. The login is stored only in your encrypted vault.",
       `
         <form id="addHostForm" class="form-stack" novalidate>
+          ${howTo ? `<div class="info-box">${esc(howTo)}</div>` : ""}
           ${isWindows ? `
             <div class="card card-pad form-stack" style="gap:8px;">
               <div class="strong">Prepare that PC once</div>
@@ -2254,7 +2265,7 @@
           <div class="form-grid">
             <div>
               <label class="field-label" for="ah_name">Name</label>
-              <input id="ah_name" class="input" placeholder="e.g. ${{ windows: "office-pc", openwrt: "router", proxmox: "pve-main" }[t.kind] || "web-server"}" autocomplete="off" />
+              <input id="ah_name" class="input" placeholder="e.g. ${{ windows: "office-pc", openwrt: "router", opnsense: "firewall", pfsense: "firewall", mikrotik: "router", unifi: "gateway", proxmox: "pve-main" }[t.kind] || "web-server"}" autocomplete="off" />
             </div>
             <div>
               <label class="field-label" for="ah_addr">${isPortainer ? "Portainer address" : "IP address or host name"}</label>
@@ -2265,7 +2276,7 @@
             <div class="form-grid">
               <div>
                 <label class="field-label" for="ah_user">${isWindows ? "Windows user name" : "SSH user"}</label>
-                <input id="ah_user" class="input" value="${isWindows ? "" : "root"}" autocomplete="off" spellcheck="false" />
+                <input id="ah_user" class="input" value="${isWindows ? "" : t.kind === "mikrotik" || t.kind === "pfsense" ? "admin" : "root"}" autocomplete="off" spellcheck="false" />
               </div>
               <div>
                 <label class="field-label" for="ah_port">SSH port</label>
@@ -2282,8 +2293,8 @@
               <label class="field-label" for="ah_keyfile">Or an SSH private key file</label>
               <input id="ah_keyfile" type="file" class="input" />
             </div>
-            <label id="ah_adopt_row" class="checkbox-label">
-              <input id="ah_adopt" type="checkbox" checked />
+            <label id="ah_adopt_row" class="checkbox-label ${ownKeys ? "hidden" : ""}">
+              <input id="ah_adopt" type="checkbox" ${ownKeys ? "" : "checked"} />
               <span>After the first scan, replace the password with an SSH key that only PatchPilot has (recommended)</span>
             </label>
             <div>
@@ -2314,7 +2325,7 @@
     $("ah_copysetup")?.addEventListener("click", () => copyText(WINDOWS_SETUP, "Commands copied"));
     wireKeyFile("ah_keyfile", (pem) => {
       keyPem = pem;
-      $("ah_adopt_row").classList.toggle("hidden", Boolean(pem));    // a key is already in use, nothing to replace
+      $("ah_adopt_row").classList.toggle("hidden", Boolean(pem) || ownKeys);    // a key is already in use, nothing to replace
       if (pem) fieldError("ah_pw", "");
     });
 
@@ -2502,31 +2513,77 @@
 
   // ---------- Live Activity Log Drawer ----------
   const logVisible = (l) => ui.logFilter !== "warn" || l.level === "warn" || l.level === "bad";
-  const logLine = (l) =>
-    `<div class="log-line"><span class="log-ts">${esc(l.ts)}</span> <span class="log-host">${esc(l.host.padEnd(10, " "))}</span> <span class="log-${esc(l.level)}">${esc(l.text)}</span></div>`;
+  const JOB_WORD = { waiting: "waiting", running: "running", done: "done", failed: "failed" };
+  const logText = (l) => `<span class="log-ts">${esc(l.ts)}</span> <span class="log-${esc(l.level)}">${esc(l.text)}</span>`;
 
-  function renderLogs() {
-    const body = $("logBody");
-    body.style.fontSize = `${ui.logFontSize}px`;
-    body.innerHTML = ui.logs.filter(logVisible).map(logLine).join("") ||
-      `<div class="log-dim" data-empty>&gt; ${ui.logFilter === "warn" ? "No warnings." : "Nothing yet. Scans and patches show up here as they run."}</div>`;
-    body.scrollTop = body.scrollHeight;
+  // The log as blocks: one per piece of work (executor => machines), plus blocks for what the app itself says
+  function logBlocks() {
+    const out = [], byJob = new Map();
+    const block = (j) => {
+      if (!byJob.has(j.id)) { const b = { key: `j${j.id}`, job: j, hosts: new Map(j.hosts.map((x) => [x.name, []])) }; byJob.set(j.id, b); out.push(b); }
+      return byJob.get(j.id);
+    };
+    for (const l of ui.logs.filter(logVisible)) {
+      const j = l.job && ui.jobs.get(l.job);
+      if (j) { const b = block(j); if (!b.hosts.has(l.host)) b.hosts.set(l.host, []); b.hosts.get(l.host).push(l); continue; }
+      if (!out.length || out.at(-1).job) out.push({ key: `a${l.seq}`, lines: [] });
+      out.at(-1).lines.push(l);
+    }
+    if (ui.logFilter === "all") for (const j of ui.jobs.values()) if (!j.end) block(j);
+    return out;
+  }
+  const jobState = (j, name) => j.hosts.find((x) => x.name === name)?.status || "done";
+  const jobCount = (j) => `${j.hosts.filter((x) => x.status === "done" || x.status === "failed").length}/${j.hosts.length}`;
+
+  function hackerHtml() {
+    const lines = (list, cls = "") => list.map((l) => `<div class="log-line ${cls}" data-key="l${l.seq}">${logText(l)}</div>`).join("");
+    const state = (s) => `<span class="x-${s}">[${JOB_WORD[s]}]</span>`;
+    return logBlocks().map((b) => {
+      if (!b.job) return `<div class="x-block" data-key="${b.key}"><div class="x-head"><span class="x-by">patchpilot</span></div>${lines(b.lines)}</div>`;
+      const j = b.job, hosts = [...b.hosts].filter(([, l]) => ui.logFilter === "all" || l.length);
+      const detail = j.detail && j.action !== "Scanning" ? `<div class="log-line log-dim">$ ${esc(j.detail)}</div>` : "";
+      const who = `<span class="x-by">${esc(j.by)}</span> <span class="log-dim">=&gt;</span>`;
+      if (hosts.length === 1) {
+        const [name, list] = hosts[0];
+        return `<div class="x-block" data-key="${b.key}"><div class="x-head">${who} <span class="x-host">${esc(name)}</span> <span class="log-dim">${esc(j.action.toLowerCase())}</span> ${state(jobState(j, name))}</div>${detail}${lines(list)}</div>`;
+      }
+      return `<div class="x-block" data-key="${b.key}"><div class="x-head">${who} <span class="log-dim">${esc(j.action.toLowerCase())}</span>${j.hosts.length ? ` <span class="${j.end ? "log-dim" : ""}">${jobCount(j)}</span>` : ""}</div>${detail}
+        ${hosts.map(([name, list]) => `<div class="x-dev" data-key="d${esc(name)}"><div><span class="log-dim" aria-hidden="true">└─</span> <span class="x-host">${esc(name)}</span> ${state(jobState(j, name))}</div>${lines(list, "in")}</div>`).join("")}</div>`;
+    }).join("") || `<div class="log-dim">&gt; ${ui.logFilter === "warn" ? "No warnings." : "Nothing yet. Scans and patches show up here as they run."}</div>`;
   }
 
-  // Add only the new lines, and follow the end only if the reader is already there.
-  function appendLogs(fresh, replace) {
-    if (!ui.logOpen) return;
-    if (replace) { renderLogs(); return; }
-    const lines = fresh.filter(logVisible);
-    if (!lines.length) return;
+  function simpleHtml() {
+    const list = [...ui.jobs.values()].filter((j) => !j.end || j.id > ui.clearedJobs).sort((a, b) => Number(Boolean(a.end)) - Number(Boolean(b.end)) || b.id - a.id).slice(0, 20);
+    const last = (j, name) => ui.logs.findLast((l) => l.job === j.id && l.host === name && l.level !== "dim" && !/^(\$|scanning )/.test(l.text))?.text || "";
+    const mark = { waiting: '<span class="dot dot-muted" aria-hidden="true"></span>', running: SPIN, done: '<span class="dot dot-ok" aria-hidden="true"></span>', failed: '<span class="dot dot-bad" aria-hidden="true"></span>' };
+    return list.map((j) => `
+      <section class="card work-card" data-key="w${j.id}">
+        <div class="work-head"><div><span class="strong">${esc(j.by)}</span> <span class="muted">· ${esc(j.action)}</span></div>
+          <span class="small muted">${j.end ? relSpan(j.end) : j.hosts.length > 1 ? `${jobCount(j)} done` : "now"}</span></div>
+        ${j.hosts.map((x) => `
+          <div class="work-dev" data-key="${esc(x.name)}">${mark[x.status]}
+            <div class="row-text"><span>${esc(x.name)}</span>${last(j, x.name) ? `<span class="row-sub">${esc(last(j, x.name).slice(0, 160))}</span>` : ""}</div>
+            <span class="small ${x.status === "failed" ? "work-bad" : "muted"}">${{ waiting: "Waiting", running: "Working…", done: "Done", failed: "Failed" }[x.status]}</span></div>`).join("")}
+      </section>`).join("") || `<div class="empty-state"><div class="empty-title">Nothing is running</div><div class="empty-sub">Scans, patches and what your AI apps do show up here.</div></div>`;
+  }
+
+  // Both panes are updated in place, so scrolling, selecting and reading are not disturbed. Follows the end only if the reader is there.
+  function renderLogs(toEnd = false) {
+    if (!ui.logOpen || !ui.state) return;
+    for (const j of ui.state.jobs || []) ui.jobs.set(j.id, j);
+    while (ui.jobs.size > 150) ui.jobs.delete(ui.jobs.keys().next().value);
+    const view = ui.state.work_view || "hacker";
+    $("logDrawer").dataset.view = view;
+    document.querySelectorAll("[data-wv]").forEach((b) => { b.classList.toggle("active", b.dataset.wv === view); b.setAttribute("aria-pressed", String(b.dataset.wv === view)); });
+    const fill = (el, html) => { const t = document.createElement("template"); t.innerHTML = html; patchChildren(el, t.content); };
+    if (view !== "hacker") fill($("simplePane"), simpleHtml());
+    if (view === "simple") return;
     const body = $("logBody");
-    const atEnd = body.scrollHeight - body.scrollTop - body.clientHeight < 24;
-    body.querySelector("[data-empty]")?.remove();
-    body.insertAdjacentHTML("beforeend", lines.map(logLine).join(""));
-    while (body.children.length > 500) body.firstElementChild.remove();
+    const atEnd = toEnd === true || body.scrollHeight - body.scrollTop - body.clientHeight < 24;
+    body.style.fontSize = `${ui.logFontSize}px`;
+    fill(body, hackerHtml());
     if (atEnd) body.scrollTop = body.scrollHeight;
   }
-
   function toggleLogDrawer(auto = false) {
     ui.logOpen = !ui.logOpen;
     ui.logAuto = ui.logOpen && auto === true;
@@ -2539,8 +2596,8 @@
     $("btnLogToggle").setAttribute("aria-expanded", String(ui.logOpen));
     if (ui.logOpen) {
       ui.logUnseenProblem = false;
-      renderLogs();
       renderChrome();
+      renderLogs(true);
     } else {
       ui.logDismissed = (ui.state?.busy || []).length > 0;
       renderSidebar();
@@ -2721,7 +2778,9 @@
       const guests = names.map(hostByName).filter((h) => h?.parent);
       const snap = guests.length ? (guests.every((h) => h.snapshot) ? "\nA safety snapshot is taken first." : "\nSafety snapshots are off, so this cannot be rolled back.") : "";
       const h = hostByName(names[0]);
-      const router = h?.kind === "openwrt" ? "\nOpenWrt advises against upgrading all packages at once: it can fill a small router's storage or break it." : "";
+      const router = { openwrt: "\nOpenWrt advises against upgrading all packages at once: it can fill a small router's storage or break it.",
+        opnsense: "\nYour internet connection can drop, and OPNsense may restart by itself. Download a configuration backup first.",
+        mikrotik: "\nThe router restarts by itself, so the network is down for a minute or two. Make a backup first." }[h?.kind] || "";
       choosePatch(names, "Continue", (parts) => openConfirm("Patch now?", `Install ${parts ? parts.map((p) => SOURCES[p].toLowerCase()).join(" and ") : "all system updates"} on ${names.join(", ")} right away, without the approval step.${snap}${router}`, "Patch now", Boolean(router), async () => {
         await api("POST", "/api/hosts/patch-now", { names, parts });
         toast(`Patching ${names.join(", ")}…`);
@@ -3047,6 +3106,11 @@
   $("btnQuickLock").addEventListener("click", () => window.PP.lockVault());
   $("btnThemeToggle").addEventListener("click", () => window.PP.toggleTheme());
   $("btnSide").addEventListener("click", toggleSidebar);
+  document.querySelectorAll("[data-wv]").forEach((b) => b.addEventListener("click", () => {
+    ui.state.work_view = b.dataset.wv;
+    renderLogs(true);
+    attempt(() => api("POST", "/api/settings", { work_view: b.dataset.wv }));
+  }));
   $("logDrawer").addEventListener("pointerdown", () => { ui.logAuto = false; });      // using it means: keep it open
   $("btnLogToggle").addEventListener("click", () => toggleLogDrawer());
   $("btnLogClose").addEventListener("click", () => { toggleLogDrawer(); $("btnLogToggle").focus(); });
@@ -3054,11 +3118,12 @@
   $("btnLogLarger").addEventListener("click", () => { ui.logFontSize = Math.min(18, ui.logFontSize + 1); $("logBody").style.fontSize = `${ui.logFontSize}px`; });
   $("btnLogCopy").addEventListener("click", () => {
     const lines = ui.logs.filter(logVisible);
-    copyText(lines.map((l) => `${l.ts} ${l.host} ${l.text}`).join("\n"), `Copied ${plural(lines.length, "log line")}`);
+    copyText(lines.map((l) => `${l.ts} ${ui.jobs.get(l.job) ? `${ui.jobs.get(l.job).by} => ` : ""}${l.host} ${l.text}`).join("\n"), `Copied ${plural(lines.length, "log line")}`);
   });
   $("btnLogClear").addEventListener("click", () => attempt(async () => {
     await api("POST", "/api/logs/clear");
     ui.logs = [];
+    ui.clearedJobs = Math.max(0, ...ui.jobs.keys());
     renderLogs();
   }));
   document.querySelectorAll(".log-filter").forEach((btn) => {

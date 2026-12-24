@@ -60,6 +60,24 @@ def openwrt_dates(urls):
     return {p: d for p, d in zip(ok, got) if isinstance(d, int)}
 
 
+# ---------- MikroTik, UniFi
+def mikrotik_date(version, channel):
+    """Release date of the newest RouterOS version, if it is the one the router was offered."""
+    if not re.fullmatch(r"[a-z-]{1,20}", channel or ""): return None
+    def ask():
+        with _get(f"https://upgrade.mikrotik.com/routeros/NEWESTa{int(version.split('.')[0])}.{channel}") as r: return r.read(200).decode().split()
+    got = cached(("mikrotik", version.split(".")[0], channel), 6, ask)
+    return int(got[1]) if len(got) == 2 and got[0] == version else None
+
+
+def unifi_latest(platform):
+    """-> (version, date) or None if Ubiquiti lists nothing for this model."""
+    if not re.fullmatch(r"[A-Z0-9-]{2,20}", platform): return None
+    q = "&".join(f"filter=eq~~{k}~~{x}" for k, x in (("product", "unifi-dream"), ("channel", "release"), ("platform", platform)))
+    fw = cached(("unifi", platform), 6, lambda: _json("https://fw-update.ubnt.com/api/firmware-latest?" + q))["_embedded"]["firmware"]
+    return (re.search(r"\d+\.\d+\.\d+", fw[0]["version"])[0], scan.when(re.sub(r"\.\d+", "", fw[0]["created"]))) if fw else None
+
+
 # ---------- container images
 ACCEPT = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
                     "application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json"))

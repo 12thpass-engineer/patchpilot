@@ -1,5 +1,5 @@
 import json, logging, re, shlex, ssl, time, urllib.request, uuid
-from . import online, scan, ssh, vulns, windows
+from . import online, routers, scan, ssh, vulns, windows
 from .vault import VaultError
 
 log = logging.getLogger("patchpilot.scan")
@@ -20,6 +20,8 @@ def adopt_key(v, name):
     h = v.host(name)
     if h.get("extra", {}).get("via") == "pct" or h["kind"] == "portainer":
         raise VaultError("this machine does not use an SSH password")
+    if h["kind"] in routers.NO_KEY_SWITCH:
+        raise VaultError("this router manages login keys in its own settings, so the password stays")
     if not h.get("password"):
         raise VaultError("this machine already uses a key")
     pem, pub = new_ssh_key()
@@ -60,6 +62,9 @@ def check_access(v, name):
     h = v.host(name)
     if h["kind"] == "portainer": return None
     if h["kind"] == "windows": a = _windows_facts(v, h)["access"]
+    elif h["kind"] == "mikrotik":
+        group = routers.values(run_on(v, h, routers.MIKROTIK_ACCESS % re.sub(r"[^\w.@-]", "", h["user"]), 30, admin=None)[1]).get("group")
+        a = {"level": "root" if group == "full" else "user", "user": h["user"]} if group else None
     else: a = parse_access(run_on(v, h, ACCESS_CMD, 30, admin=None)[1])
     with v.lock: h["access"] = dict(a, t=int(time.time())) if a else None
     return h["access"]
@@ -90,6 +95,9 @@ def run_on(v, h, cmd, timeout=120, admin=True, run=None):
         except ValueError as e: raise VaultError(str(e)) from None
         rc, out, err = run(h, line, timeout)
         return rc, out, windows.clean(err)
+    if h["kind"] in routers.FIXED_RIGHTS:
+        if admin is False and access_level(h) == "root": raise VaultError("on this system PatchPilot cannot run a command with fewer rights than its login has")
+        return run(h, routers.bsd(cmd) if h["kind"] in routers.BSD else cmd, timeout)
     if admin is not None:
         cmd = as_admin(h, cmd) if admin else as_plain(h, cmd)
     if ex.get("via") == "pct":
@@ -179,7 +187,7 @@ def test_connection(address, kind, user="root", port=22, password=None, key_pem=
             return {"ok": True, "message": f"Connected to Portainer ({len(eps)} endpoint(s))", "fingerprint": None}
         except Exception as e:
             return {"ok": False, "message": f"{type(e).__name__}: {e}", "fingerprint": None}
-    ok, msg, fp = ssh.probe({"address": address, "port": int(port), "user": user, "password": password, "key_pem": key_pem})
+    ok, msg, fp = ssh.probe({"address": address, "port": int(port), "user": user, "password": password, "key_pem": key_pem, "kind": kind})
     return {"ok": ok, "message": msg, "fingerprint": fp}
 
 
@@ -218,6 +226,8 @@ def scan_host(v, name):
 def _scan(v, h, name=""):
     if h["kind"] == "portainer":
         return scan_portainer(h)
+    if h["kind"] in routers.KINDS:
+        return _scan_router(v, h, name)
     return _scan_windows(v, h, name) if h["kind"] == "windows" else _scan_unix(v, h, name)
 
 
@@ -232,6 +242,7 @@ def _identify(v, h, name, facts):
             else: ex["label"] = osid
             v.emit(name, f"recognised as {facts.get('os') or osid}")
             h["kind"] = fam
+    if h["kind"] == "unifi": return
     if h["kind"] == "linux":
         raise VaultError(f"PatchPilot does not know how to check this system for updates ({facts.get('os') or 'it did not say what it is'})")
 
@@ -268,6 +279,7 @@ def _scan_unix(v, h, name=""):
     facts = scan.parse_facts(run_on(v, h, scan.FACTS, 90)[1])
     known = "raw" not in facts
     _identify(v, h, name, facts)
+    if h["kind"] == "unifi": return _scan_router(v, h, name)
     osrel, kind = facts.pop("osrel", facts.pop("raw", "")), h["kind"]
     info = {**facts, "updates": [], "problems": []}
     if kind in scan.SYSTEM:
@@ -302,6 +314,52 @@ def _openwrt_extras(info, out):
             info["problems"].append({"src": "firmware", "msg": f"The newest OpenWrt release could not be looked up ({type(e).__name__})."})
 
 
+def _scan_router(v, h, name=""):
+    kind = h["kind"]
+    check_access(v, name)
+    v.emit(name, "asking the router for its version and updates", "dim")
+    ask = {"opnsense": routers.OPNSENSE, "pfsense": routers.PFSENSE, "mikrotik": routers.MIKROTIK, "unifi": routers.UNIFI}[kind]
+    rc, out, err = run_on(v, h, ask, 400)
+    try:
+        if kind == "unifi":
+            code, here = routers.parse_unifi(out)
+            info = {k: x for k, x in scan.parse_facts(run_on(v, h, scan.FACTS, 90)[1]).items() if k not in ("family", "osrel", "raw")}
+            info.update(os=f"UniFi OS {here}", model=code, tools=[], reboot_required=False)
+            ups, problem = [], ""
+            try:
+                got = online.unifi_latest(code)
+                if not got: problem = f"Ubiquiti lists no firmware for the model {code}"
+                elif scan.version_tuple(got[0]) > scan.version_tuple(here):
+                    ups = [{"pkg": "UniFi OS", "old": here, "new": got[0], "released": got[1], "security": False, "src": "firmware", "note": "Install it in the UniFi console"}]
+            except Exception as e: problem = f"The newest UniFi firmware could not be looked up ({type(e).__name__})"
+        else:
+            info, ups, problem = {"opnsense": routers.parse_opnsense, "pfsense": routers.parse_pfsense, "mikrotik": routers.parse_mikrotik}[kind](out)
+    except ValueError as e: raise VaultError(f"{e} {(err or '')[-200:]}".strip()) from None
+    if kind == "mikrotik":
+        for x in ups:
+            if x["src"] == "system":
+                try:
+                    if d := online.mikrotik_date(x["new"], info["channel"]): x["released"] = d
+                except Exception: pass
+    return {**info, "updates": ups, "problems": [{"src": "system", "msg": problem}] if problem else []}
+
+
+def _mikrotik_upgrade(v, h):
+    """RouterOS downloads, restarts by itself and cuts the connection. It worked if the router comes back with the new version."""
+    want = next((u["new"] for u in (h["last_scan"] or {}).get("updates", []) if u["pkg"] == "RouterOS"), None)
+    try: out = run_on(v, h, routers.MIKROTIK_PATCH, 900)[1]
+    except Exception as e: out = f"connection closed ({type(e).__name__})"
+    said = " ".join(out.split())[-300:]
+    end = time.time() + 300
+    while time.time() < end:
+        time.sleep(8)
+        try: here = routers.values(ssh.run(h, ':put ("v=" . [/system resource get version])', 15)[1]).get("v", "").split()[0]
+        except Exception: continue                                 # still restarting
+        if not want or here == want: return 0, f"{said}\nThe router is back with RouterOS {here}.", ""
+        if re.search(r"error|not enough|failed", said, re.I): return 1, f"{said}\nThe router still runs RouterOS {here}.", ""
+    return 1, f"{said}\nThe router did not come back with version {want} within five minutes. Check it.", ""
+
+
 def _windows_facts(v, h):
     rc, out, err = run_on(v, h, windows.FACTS, 120, admin=None)
     try: return windows.parse_facts(out)
@@ -328,10 +386,16 @@ def _scan_windows(v, h, name=""):
     return info
 
 
+PATCH = {**scan.PATCH, "opnsense": routers.OPNSENSE_PATCH, "mikrotik": routers.MIKROTIK_PATCH}
+PATCH_WARN = {**scan.PATCH_WARN,
+              "opnsense": "This updates your firewall. The internet connection can drop, and OPNsense restarts by itself if the update needs it. Download a configuration backup first (System > Configuration > Backups).",
+              "mikrotik": "RouterOS restarts by itself to install this, so the network behind it is down for a minute or two. Make a backup first (Files > Backup)."}
+
+
 def patch_parts(h):
     """What can be patched on this machine right now: the system, and other sources the last scan found something for."""
     s = h["last_scan"] or {}
-    parts = ["system"] if h["kind"] in scan.PATCH or h["kind"] == "windows" else []
+    parts = ["system"] if h["kind"] in PATCH or h["kind"] == "windows" else []
     if any(c.get("compose") for c in s.get("containers", [])): parts.append("docker")
     return parts + [p for p in ("snap", "flatpak", "winget") if any(u.get("src") == p for u in s.get("updates", []))]
 
@@ -350,12 +414,12 @@ def request_patch(v, name, by="", parts=None):
                 "winget": windows.WINGET_PATCH.split(";")[0]}
         cmd = "\n".join(text[p] for p in parts)
     else:
-        made = {"system": scan.PATCH.get(h["kind"]), "docker": scan.compose_patch_cmd((h["last_scan"] or {}).get("containers", [])), **scan.PART_CMD}
+        made = {"system": PATCH.get(h["kind"]), "docker": scan.compose_patch_cmd((h["last_scan"] or {}).get("containers", [])), **scan.PART_CMD}
         cmd = scan.join_parts([made[p] for p in parts])
     aid = uuid.uuid4().hex[:8]
     with v.lock:
         v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "by": by, "parts": parts,
-                                  "warn": scan.PATCH_WARN.get(h["kind"], "") if "system" in parts else ""}
+                                  "warn": PATCH_WARN.get(h["kind"], "") if "system" in parts else ""}
     v.log(f"patch requested {name} {aid} ({', '.join(parts)})")
     return aid
 
@@ -368,12 +432,13 @@ def request_reboot(v, name, by=""):
     aid = uuid.uuid4().hex[:8]
     warn = "This will take down ALL containers and VMs on this Proxmox host." if h["kind"] == "proxmox" else ""
     with v.lock:
-        v.data["pending"][aid] = {"host": name, "cmd": windows.REBOOT if h["kind"] == "windows" else scan.REBOOT, "t": int(time.time()), "status": "pending",
+        v.data["pending"][aid] = {"host": name, "cmd": {"windows": windows.REBOOT, "mikrotik": routers.MIKROTIK_REBOOT, "opnsense": "shutdown -r now", "pfsense": "shutdown -r now"}.get(h["kind"], scan.REBOOT), "t": int(time.time()), "status": "pending",
                                   "action": "reboot", "warn": warn, "by": by}
     v.log(f"reboot requested {name} {aid}")
     return aid
 
 
+ACTION = {"patch": "Patching", "reboot": "Rebooting", "command": "Running a command"}
 MAX_CMD, MAX_OUT, KEEP_FINISHED = 8000, 20000, 100
 WIN_EXIT = "\nif($LASTEXITCODE){exit $LASTEXITCODE}"          # hand on the exit code of the last program a PowerShell command started
 
@@ -382,6 +447,7 @@ def run_as(h, admin):
     """Who a command runs as, in words for the owner."""
     lvl, user = access_level(h), (h.get("access") or {}).get("user") or h["user"]
     if h["kind"] == "windows": return f"{user} (administrator)" if lvl == "root" else f"{user} (no admin rights)"
+    if h["kind"] == "mikrotik": return f"{user} ({'full' if lvl == 'root' else 'limited'} rights)"
     if lvl == "root": return "root" if admin else "nobody (no admin rights)"
     return f"{user} with sudo" if admin else f"{user} (no admin rights)"
 
@@ -399,8 +465,9 @@ def request_command(v, name, cmd, by="", reason="", admin=False, timeout=120):
     if h["kind"] == "windows":
         try: windows.ps(cmd + WIN_EXIT)
         except ValueError as e: raise VaultError(str(e)) from None
-        if not admin and access_level(h) == "root":
-            raise VaultError(f"the login on {name} is a Windows administrator, so commands there always have admin rights: use admin=True")
+
+    if h["kind"] in routers.FIXED_RIGHTS and not admin and access_level(h) == "root":
+        raise VaultError(f"the login on {name} is an administrator and this system cannot limit that, so commands there always have admin rights: use admin=True")
     if admin and access_level(h) == "user":
         raise VaultError(f"the login '{h['access']['user']}' on {name} has no admin rights: it is not root and cannot use sudo without a password")
     aid = uuid.uuid4().hex[:8]
@@ -484,6 +551,7 @@ def _run_approved(v, aid, p):
     if h["kind"] == "windows":
         done = [run_on(v, h, windows.INSTALL if x == "system" else windows.WINGET_PATCH, timeout=1800) for x in parts]
         rc, out, err = next((d[0] for d in done if d[0]), 0), "\n".join(d[1].strip() for d in done), "\n".join(d[2] for d in done if d[2])
+    elif h["kind"] == "mikrotik": rc, out, err = _mikrotik_upgrade(v, h)
     else: rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
     v.emit(p["host"], f"patch finished rc={rc}", "info" if rc == 0 else "bad")
     if rc == 0:

@@ -183,6 +183,8 @@ PAGE_CHECK = """(function () {
   ["memory", "audit", "vault"].forEach(function (t) {
     check("settings/" + t, function () { PP.go("settings"); PP.setSettingsTab(t); }, "#viewRoot [data-key=" + t + "]");
   });
+  check("activity, both views", function () { document.getElementById("btnLogToggle").click(); document.querySelector("[data-wv=both]").click(); }, "#logDrawer[data-view=both] .x-block");
+  document.getElementById("btnLogClose").click();
   check("machine", function () { PP.go("machine-detail", "demo"); }, "#viewRoot #moreMenuBtn");
   check("machine/installed", function () { PP.setDetailTab("installed"); }, "#viewRoot [data-key=inst-none]");
   check("machine/checks", function () { PP.setDetailTab("checks"); }, "#viewRoot [data-key=checks] .switch");

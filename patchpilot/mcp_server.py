@@ -40,10 +40,13 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         """Slow work runs in a thread, so one app's scan never blocks the others."""
         return anyio.to_thread.run_sync(functools.partial(fn, *args))
 
-    async def busy(label, fn, *args):
-        """Like off(), and shown in the app as running work."""
+    async def busy(action, hosts, fn, *args):
+        """Like off(), and shown in the app as work this app is doing on these machines."""
+        by = agent()["name"]
         def run():
-            with v.working(label): return fn(*args)
+            with v.jobs.run(by, action, hosts) as job:
+                for h in hosts[1:]: job.set(h, "running")
+                with job.step(hosts[0]): return fn(*args)
         return await off(run)
 
     def agent():
@@ -77,10 +80,11 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         """Run a queued request in the background; returns an event that is set when it is finished."""
         done = threading.Event()
         p = v.data["pending"].get(qid, {})
-        label = f"{agent()['name']}: {({'reboot': 'rebooting', 'command': 'running a command on'}).get(p.get('action'), 'patching')} {p.get('host', '')}"
+        by, host = agent()["name"], p.get("host", "?")
         def run():
             try:
-                with v.working(label): engine.approve(v, qid)      # approve() records the failure on the request itself
+                with v.jobs.run(by, engine.ACTION.get(p.get("action"), "Patching"), [host], detail=p.get("cmd", "")[:200]) as job, job.step(host):
+                    if engine.approve(v, qid)["status"] == "failed": job.set(host, "failed")      # approve() records it on the request too
             except Exception as e: log.warning("run %s failed: %s", qid, e)
             finally: done.set()
         threading.Thread(target=run, daemon=True).start()
@@ -131,7 +135,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     async def scan_host(name: str) -> dict:
         """Connect, read specs, list pending updates with release dates, security updates, known vulnerabilities, containers and installed apps.
         Always read "problems": it names what could not be checked, so a short list does not mean everything is up to date."""
-        allowed(name); return await busy(f"{agent()['name']}: scanning {name}", engine.scan_host, v, name)
+        allowed(name); return await busy("Scanning", [name], engine.scan_host, v, name)
 
     @mcp.tool()
     async def list_snapshots(name: str = "") -> dict:
@@ -140,7 +144,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         if name: allowed(name)
         hosts = [n for n in ([name] if name else visible()) if v.host(n)["kind"] == "proxmox"]
         if not hosts: raise VaultError("no Proxmox host here that this app may use")
-        return await busy(f"{agent()['name']}: looking up snapshots", engine.snapshot_overview, v, hosts)
+        return await busy("Looking up snapshots", hosts, engine.snapshot_overview, v, hosts)
 
     @mcp.tool()
     def vulnerability_summary() -> list:
@@ -178,7 +182,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
     async def discover_guests(name: str) -> list:
         """Find the LXC containers on a Proxmox host and add them as machines reached THROUGH the host
         (no separate credentials). Needs the 'Install updates' permission."""
-        allowed(name); need("patch"); return await busy(f"{agent()['name']}: finding containers on {name}", engine.discover_lxc, v, name)
+        allowed(name); need("patch"); return await busy("Finding containers", [name], engine.discover_lxc, v, name)
 
     @mcp.tool()
     def request_patch(name: str, parts: list[str] = []) -> str:

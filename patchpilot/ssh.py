@@ -137,7 +137,7 @@ def probe(host: dict, timeout=12):
     try:
         c.connect(host["address"], port=int(host.get("port", 22)), username=host.get("user", "root"),
                   password=host.get("password"), pkey=pkey, timeout=timeout, look_for_keys=False, allow_agent=False)
-        _, o, e = c.exec_command("echo ok", timeout=timeout)
+        _, o, e = c.exec_command(":put ok" if host.get("kind") == "mikrotik" else "echo ok", timeout=timeout)
         out = o.read().decode(errors="replace")
         if "ok" in out:
             return True, "SSH connection succeeded", seen["fp"]
