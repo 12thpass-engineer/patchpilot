@@ -1,15 +1,15 @@
 """Authenticated local HTTP UI server (pure ASGI + uvicorn) and AppController for the PatchPilot desktop UI.
 
 Security guarantees:
-- Binds strictly to 127.0.0.1 on an ephemeral port (separate from the MCP server on 8765).
+- Binds strictly to 127.0.0.1 on an ephemeral port (separate from the MCP server).
 - Per-launch 256-bit cryptographic UI session token required for `/` (?token=...) and every `/api/*` call (X-PP-Token).
 - Host and Origin headers are strictly validated against 127.0.0.1:<port> to block DNS rebinding and CSRF.
 - Host passwords and SSH private keys are write-only and NEVER serialized in any API response.
 """
-import asyncio, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, sys, threading, time
+import asyncio, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, engine, mcp_server, scan, ssh, theme
+from . import __version__, certs, engine, mcp_server, scan, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
@@ -63,23 +63,41 @@ def web_dir():
     return candidates[-1]
 
 
-def client_configs(url, tok, name="patchpilot"):
-    """Ready-to-paste client configuration snippets for each AI tool."""
+def link_command():
+    """How an AI app on this PC starts the link (link.py)."""
+    return (sys.executable, ["--link"]) if getattr(sys, "frozen", False) else (sys.executable, ["-m", "patchpilot.link"])
+
+
+def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
+    """Ready-to-paste client configuration snippets for each AI tool. remote: the app runs on another device."""
     hdr = f"Bearer {tok}"
-    return {
+    exe, args = link_command()
+    link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": {"PATCHPILOT_TOKEN": tok}}}}, indent=2)
+    keep = " It starts PatchPilot.exe from where it is now, so do not move or rename that file."
+    antigravity = "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers."
+    cert = (f"First copy {certs.CA_FILE} to that device and let it trust the file (AI Access > Certificate > Show file). " if remote else
+            "" if trusted else "First let this PC trust PatchPilot's certificate (AI Access > Certificate > Trust on this PC). ")
+    out = {
         "Antigravity": {
-            "hint": "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers.",
-            "text": json.dumps({"mcpServers": {name: {"serverUrl": url, "headers": {"Authorization": hdr}}}}, indent=2),
+            "hint": cert + antigravity if remote else antigravity + keep,
+            "text": json.dumps({"mcpServers": {name: {"serverUrl": url, "headers": {"Authorization": hdr}}}}, indent=2) if remote else link,
         },
         "Claude Code": {
-            "hint": "Run this in a terminal:",
+            "hint": cert + "Run this in a terminal:",
             "text": f'claude mcp add --transport http {name} {url} --header "Authorization: {hdr}"',
         },
         "Other / generic": {
-            "hint": "Any client that supports Streamable HTTP MCP servers:",
+            "hint": cert + "Any client that supports Streamable HTTP MCP servers:",
             "text": f"URL:      {url}\nHeader:   Authorization: {hdr}",
         },
     }
+    if not remote:
+        out["Claude desktop app"] = {
+            "hint": "In the Claude app open Settings > Developer > Edit Config and paste this into claude_desktop_config.json (if there is already an "
+                    "\"mcpServers\" part, add only the patchpilot entry to it). Then quit Claude completely and open it again." + keep,
+            "text": link,
+        }
+    return out
 
 
 def _free_local_port():
@@ -98,7 +116,9 @@ class AppController:
         self.log_path = os.path.join(self.appdir, "patchpilot.log")
         self.settings = {"theme": "dark", "onboarded": True} if smoke else theme.load_settings(self.appdir)
         self.v = Vault(self.vault_path)
-        self.srv = None
+        self.srv = None                          # the MCP server (HTTPS)
+        self.http = None                         # the same over plain HTTP, this PC only, for apps connected before v0.13
+        self._trust = (0, False)                 # (when looked up, whether Windows trusts our certificate)
         self._lock = threading.RLock()
         self._lh = False
         self._log_seq = 0
@@ -171,12 +191,67 @@ class AppController:
 
     def start_mcp(self):
         self._attach_log_listener()
+        if "http" not in self.settings:          # first start of v0.13 or newer
+            self.settings["http"] = bool(self.v.data["agents"])
+            if self.settings.get("lan"):         # other devices would now need the certificate, so the owner decides again
+                self.settings["lan"] = False
+                self.add_log("*", "warn", "use from other devices was turned off: it now needs HTTPS and PatchPilot's certificate on those devices")
+            self.save_settings()
         if self.srv is None and self.settings.get("mcp", True):
-            self.srv = mcp_server.serve_in_thread(self.v, lan=bool(self.settings.get("lan", False)))
-            threading.Thread(target=lambda: mcp_server.wait_ready(self.srv), daemon=True).start()
+            self._serve()
+            threading.Thread(target=self._wait_servers, daemon=True).start()
         if not self._auto_started and not self.smoke:
             self._auto_started = True
             threading.Thread(target=self._auto_scan_loop, daemon=True).start()
+
+    def _serve(self, port=mcp_server.TLS_PORT):
+        self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(self.settings.get("lan", False)), tls=True)
+        if not self.srv.error:
+            try: certs.publish(self.appdir, self.srv.url, self.srv.ca)
+            except OSError: log.exception("could not write the certificate file")
+        if self.http is None and self.settings.get("http"):
+            self.http = mcp_server.serve_in_thread(self.v)
+
+    def _wait_servers(self):
+        for s in (self.srv, self.http):
+            if s is not None: mcp_server.wait_ready(s)
+
+    def set_http(self, on: bool):
+        """The plain HTTP address on this PC, for apps that were connected before v0.13. Never open to other devices."""
+        with self._net_lock:
+            self.settings["http"] = bool(on)
+            self.save_settings()
+            if on and self.srv is not None and (self.http is None or self.http.error):
+                self.http = mcp_server.serve_in_thread(self.v)
+                mcp_server.wait_ready(self.http)
+            elif not on and self.http is not None:
+                old, self.http = self.http, None
+                mcp_server.stop(old)
+        if on and self.http is not None and self.http.error:
+            raise VaultError(f"The HTTP address did not start: {self.http.error}")
+        self.add_log("*", "info", "plain HTTP address on this PC turned on" if on else "plain HTTP address turned off: HTTPS only")
+
+    def trusted(self):
+        """Does Windows trust our certificate? Looked up at most every 30 seconds."""
+        when, yes = self._trust
+        if time.time() - when > 30:
+            yes = certs.is_trusted(getattr(self.srv, "ca", None))
+            self._trust = (time.time(), yes)
+        return yes
+
+    def set_trust(self, on: bool):
+        """Ask Windows to trust our certificate, or to stop. Windows shows its own question; the owner answers it."""
+        ca = getattr(self.srv, "ca", None)
+        if not ca: raise VaultError("Turn on the MCP server first")
+        try: certs.trust(ca, os.path.join(self.appdir, certs.CA_FILE)) if on else certs.untrust(ca)
+        finally: self._trust = (0, False)
+        self.add_log("*", "info", "this PC now trusts PatchPilot's certificate" if on else "this PC no longer trusts PatchPilot's certificate")
+
+    def show_cert_file(self):
+        path = os.path.join(self.appdir, certs.CA_FILE)
+        if not os.path.exists(path): raise VaultError("Turn on the MCP server first")
+        if os.name == "nt": subprocess.Popen(f'explorer /select,"{path}"')
+        return path
 
     def set_network(self, on: bool):
         """Open the MCP server to the local network, or close it to this PC only. Restarts just that server, on the same port."""
@@ -185,10 +260,10 @@ class AppController:
             self.save_settings()
             if self.srv is None or getattr(self.srv, "lan", False) == bool(on) and not self.srv.error:
                 return
-            port = getattr(self.srv, "port", mcp_server.DEFAULT_PORT)
+            port = getattr(self.srv, "port", mcp_server.TLS_PORT)
             mcp_server.stop(self.srv)
-            self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(on))
-            mcp_server.wait_ready(self.srv)
+            self._serve(port)
+            self._wait_servers()
             self._addresses = (0, [])
         if self.srv.error:
             raise VaultError(f"The MCP server did not restart: {self.srv.error}")
@@ -201,11 +276,11 @@ class AppController:
             self.settings["mcp"] = bool(on)
             self.save_settings()
             if on and (self.srv is None or self.srv.error):
-                self.srv = mcp_server.serve_in_thread(self.v, lan=bool(self.settings.get("lan", False)))
-                mcp_server.wait_ready(self.srv)
+                self._serve()
+                self._wait_servers()
             elif not on and self.srv is not None:
-                old, self.srv = self.srv, None
-                mcp_server.stop(old)
+                old, self.srv, self.http = (self.srv, self.http), None, None
+                for s in old: mcp_server.stop(s)
         if on and self.srv.error:
             raise VaultError(f"The MCP server did not start: {self.srv.error}")
         self.add_log("*", "info" if on else "warn", "MCP server turned on" if on else "MCP server turned off: no AI app can connect")
@@ -219,7 +294,7 @@ class AppController:
         if time.time() - when > 30:
             ips = mcp_server.lan_addresses()
             self._addresses = (time.time(), ips)
-        return [f"http://{ip}:{srv.port}/mcp" for ip in ips]
+        return [f"https://{h}:{srv.port}/mcp" for h in ([*ips, f"{certs.pc_name()}.local"] if ips else [])]
 
     def _watchdog_loop(self):
         while not self._stop.wait(15):
@@ -228,6 +303,10 @@ class AppController:
                     self.lock()
             except Exception:
                 log.exception("auto-lock check failed")
+            try:
+                if mcp_server.renew(self.srv, self.v): self.add_log("*", "info", "new certificate for this PC's network address")
+            except Exception:
+                log.exception("could not renew the certificate")
 
     def running_requests(self):
         """Names of the machines on which an approved patch, reboot or command (from the app or an AI tool) is running right now."""
@@ -276,11 +355,12 @@ class AppController:
     def shutdown(self):
         self._stop.set()
         ssh.close_all()
-        if self.srv is not None and getattr(self.srv, "server", None) is not None:
-            try:
-                self.srv.should_exit = True
-            except Exception:
-                pass
+        for s in (self.srv, self.http):
+            if s is not None and getattr(s, "server", None) is not None:
+                try:
+                    s.should_exit = True
+                except Exception:
+                    pass
 
     # ---------- Vault lifecycle
     def create_vault(self, pw: str):
@@ -338,7 +418,8 @@ class AppController:
 
     def get_state(self, since_log_seq=0):
         enabled = bool(self.settings.get("mcp", True))
-        mcp_info = {"enabled": enabled, "running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": []}
+        mcp_info = {"enabled": enabled, "running": False, "url": "", "error": None, "lan": bool(self.settings.get("lan", False)), "lan_urls": [],
+                    "trusted": False, "http": bool(self.settings.get("http", False)), "http_url": "", "http_error": None}
         if self.srv is not None:
             mcp_info = {
                 "enabled": enabled,
@@ -347,6 +428,10 @@ class AppController:
                 "error": self.srv.error,
                 "lan": bool(self.settings.get("lan", False)),
                 "lan_urls": self.lan_urls(),
+                "trusted": self.trusted(),
+                "http": bool(self.settings.get("http", False)),
+                "http_url": getattr(self.http, "url", ""),
+                "http_error": getattr(self.http, "error", None),
             }
 
         with self._lock:
@@ -853,6 +938,8 @@ class AppController:
         self.require_unlocked()
         tool = (data.get("tool") or "Antigravity").strip()
         name = tool.lower().replace(" / generic", "").replace(" ", "-")
+        if tool == "Claude desktop app" and (data.get("perms") or {}).get("network"):
+            raise VaultError("The Claude desktop app can only be connected on the PC that runs PatchPilot. Choose \"On this PC\".")
         raw_hosts = data.get("hosts", "*")
         if isinstance(raw_hosts, list):
             hosts = [str(h) for h in raw_hosts]
@@ -871,15 +958,16 @@ class AppController:
         if data.get("perms") is not None:
             perms = self.v.clean_perms(data["perms"])
         tok = self.v.create_agent(name, hosts, days, policy, perms)
-        url = getattr(self.srv, "url", "") or f"http://127.0.0.1:{mcp_server.DEFAULT_PORT}/mcp"
+        url = getattr(self.srv, "url", "") or f"https://127.0.0.1:{mcp_server.TLS_PORT}/mcp"
+        remote = bool(perms and perms["network"])
         if perms and perms["network"]:           # for another device: this PC's network address, also while the switch is still off
             ips = mcp_server.lan_addresses()
             if ips:
-                url = f"http://{ips[0]}:{getattr(self.srv, 'port', mcp_server.DEFAULT_PORT)}/mcp"
-        cfgs = client_configs(url, tok)
+                url = f"https://{ips[0]}:{getattr(self.srv, 'port', mcp_server.TLS_PORT)}/mcp"
+        cfgs = client_configs(url, tok, remote=remote, trusted=self.trusted())
         test_ok, test_msg = (False, "MCP server not ready")
         if self.srv is not None and self.srv.running:
-            test_ok, test_msg = mcp_server.self_test(self.srv.url, tok)
+            test_ok, test_msg = mcp_server.self_test(self.srv.url, tok, ca=self.srv.ca)
         return {"token_created": True, "configs": cfgs, "self_test": {"ok": test_ok, "detail": test_msg}}
 
     def set_agent_policy(self, key: str, policy: str):
@@ -913,7 +1001,7 @@ class AppController:
             return {"ok": False, "detail": self.srv.error if self.srv and self.srv.error else "the MCP server is turned off" if not self.settings.get("mcp", True) else "MCP server not running"}
         tok = self.v.create_agent("selftest", [], 1, "readonly")
         try:
-            ok, detail = mcp_server.self_test(self.srv.url, tok)
+            ok, detail = mcp_server.self_test(self.srv.url, tok, ca=self.srv.ca)
             return {"ok": ok, "detail": detail, "url": self.srv.url}
         finally:
             self.v.revoke_agent("selftest")
@@ -1207,6 +1295,14 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 ctrl.require_unlocked()
                 await asyncio.to_thread(ctrl.set_network, body.get("enabled") is True)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path in ("/api/mcp/http", "/api/mcp/trust"):
+                ctrl.require_unlocked()
+                await asyncio.to_thread(ctrl.set_http if path.endswith("http") else ctrl.set_trust, body.get("enabled") is True)
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/mcp/show-certificate":
+                await send_json(send, 200, {"ok": True, "path": ctrl.show_cert_file()})
                 return
             if method == "POST" and path == "/api/mcp/self-test":
                 res = await asyncio.to_thread(ctrl.mcp_self_test)

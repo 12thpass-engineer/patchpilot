@@ -1,5 +1,5 @@
 """Tests for v0.9: permissions per app, commands, admin rights, approvals by apps, snapshot overview and network access."""
-import asyncio, json, os, shutil, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+import asyncio, json, os, shutil, socket, ssl, subprocess, sys, threading, time, urllib.error, urllib.request
 import paramiko, pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
@@ -310,12 +310,12 @@ def test_snapshot_page_lists_vms_as_protected(tmp_path, monkeypatch):
 
 
 # ---------- network access
-def post(url, tok=None, host=None, extra=None):
+def post(url, tok=None, host=None, extra=None, ca=None):
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}}).encode()
     hdr = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", **(extra or {})}
     if tok: hdr["Authorization"] = f"Bearer {tok}"
     if host: hdr["Host"] = host
-    try: return urllib.request.urlopen(urllib.request.Request(url, body, hdr), timeout=8).status
+    try: return urllib.request.urlopen(urllib.request.Request(url, body, hdr), timeout=8, context=ssl.create_default_context(cadata=ca) if ca else None).status
     except urllib.error.HTTPError as e: return e.code
     except OSError: return "unreachable"
 
@@ -327,13 +327,13 @@ def test_network_access_needs_the_switch_and_the_permission(v, serve):
     h = serve()
     assert post(h.url, here) == 200 and post(f"http://{ips[0]}:{h.port}/mcp", away) == "unreachable"      # off: this PC only
     mcp_server.stop(h)
-    h = serve(lan=True); lan = f"http://{ips[0]}:{h.port}/mcp"
-    assert post(h.url, here) == 200 and post(lan, away) == 200
-    assert post(lan, here) == 403 and post(lan) == 401 and post(lan, "pp_wrong") == 401
-    assert post(lan, away, host="evil.example") == 403 and post(h.url, here, host="evil.example") == 403  # DNS rebinding
-    assert post(h.url, here, extra={"X-Forwarded-For": "1.2.3.4"}) == 403                                 # a tunnel is not "this PC"
+    h = serve(lan=True, tls=True); lan = f"https://{ips[0]}:{h.port}/mcp"; tls = {"ca": h.ca}
+    assert post(h.url, here, **tls) == 200 and post(lan, away, **tls) == 200
+    assert post(lan, here, **tls) == 403 and post(lan, **tls) == 401 and post(lan, "pp_wrong", **tls) == 401
+    assert post(lan, away, host="evil.example", **tls) == 403 and post(h.url, here, host="evil.example", **tls) == 403  # DNS rebinding
+    assert post(h.url, here, extra={"X-Forwarded-For": "1.2.3.4"}, **tls) == 403                          # a tunnel is not "this PC"
     v.lock_now()
-    assert post(lan, away) == 503
+    assert post(lan, away, **tls) == 503
 
 
 def test_internet_addresses_are_turned_away(v):
@@ -360,7 +360,7 @@ def test_network_switch_keeps_the_address_and_survives_restart(tmp_path):
     tok = c.v.create_agent("here", "*", 1); url = c.srv.url
     try:
         c.set_network(True)
-        assert c.srv.url == url and post(url, tok) == 200 and c.settings["lan"] is True
+        assert c.srv.url == url and post(url, tok, ca=c.srv.ca) == 200 and c.settings["lan"] is True
         m = c.get_state()["mcp"]
         assert m["lan"] and all(u.endswith(f":{c.srv.port}/mcp") for u in m["lan_urls"])
         r = c.create_agent({"tool": "Claude Code", "hosts": "*", "perms": {"network": True, "command": "ask"}})
@@ -370,5 +370,5 @@ def test_network_switch_keeps_the_address_and_survives_restart(tmp_path):
         r = c.create_agent({"tool": "Claude Code", "hosts": "*", "perms": {"network": True}})     # made for later use on another device
         if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"]
         assert r["self_test"]["ok"]
-        assert c.srv.url == url and post(url, tok) == 200 and c.get_state()["mcp"]["lan_urls"] == []
+        assert c.srv.url == url and post(url, tok, ca=c.srv.ca) == 200 and c.get_state()["mcp"]["lan_urls"] == []
     finally: c.shutdown()

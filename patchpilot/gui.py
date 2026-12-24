@@ -288,8 +288,8 @@ def smoke():
 
         # Verify MCP server auth
         tok = ctrl.v.create_agent("ci", "*", 1)
-        good = mcp_server.self_test(ctrl.srv.url, tok)
-        bad = mcp_server.self_test(ctrl.srv.url, "pp_nope")
+        good = mcp_server.self_test(ctrl.srv.url, tok, ca=ctrl.srv.ca)
+        bad = mcp_server.self_test(ctrl.srv.url, "pp_nope", ca=ctrl.srv.ca)
 
         # Verify real pywebview desktop window loads and renders index.html + app.js inside WebView2
         wv_res = {"ok": False, "detail": "not run"}
@@ -331,7 +331,7 @@ def smoke():
 
         # Locked vault => MCP 503
         ctrl.lock()
-        locked = mcp_server.self_test(ctrl.srv.url, tok)
+        locked = mcp_server.self_test(ctrl.srv.url, tok, ca=ctrl.srv.ca)
 
         all_ok = (
             mcp_ready
@@ -351,6 +351,7 @@ def smoke():
             and mem_ok
             and logged
             and good[0]
+            and ctrl.srv.url.startswith("https://")
             and not bad[0]
             and wv_res["ok"]
             and not locked[0]

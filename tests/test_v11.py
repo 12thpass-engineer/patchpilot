@@ -8,6 +8,7 @@ from patchpilot import engine, mcp_server, ui_server
 def test_work_of_ai_apps_shows_up(tmp_path, monkeypatch):
     c = ui_server.AppController(vault_path=str(tmp_path / "vault.pp"), appdir=str(tmp_path), smoke=True, enable_timers=False)
     c.create_vault("correct horse battery"); assert mcp_server.wait_ready(c.srv)
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "patchpilot-ca.crt"))      # how a Python client is told to trust the certificate
     c.v.add_host("box", "10.0.0.5", "debian", "root", password="pw")
     tok, gate, seen = c.v.create_agent("bot", "*", 1), threading.Event(), []
     monkeypatch.setattr(engine, "scan_host", lambda v, n: (gate.wait(8), {"ok": True})[1])

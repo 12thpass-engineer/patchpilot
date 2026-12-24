@@ -772,7 +772,7 @@
       <div class="auth-box wide">
         <div>
           <h1 class="h1">Connect your AI app</h1>
-          <p class="sub">PatchPilot runs a private MCP server on this PC only. Create a token for Antigravity, Claude Code or another MCP client. You can also skip this and do it later under AI Access.</p>
+          <p class="sub">PatchPilot runs a private MCP server on this PC only. Create a token for Claude, Antigravity or another MCP client. You can also skip this and do it later under AI Access.</p>
         </div>
         <div class="card card-pad form-stack">${tokenFormHtml("onboard")}</div>
         <div id="onboardGuard" class="caution-box hidden" role="alert">You have not copied the config yet, and it is shown only once.</div>
@@ -1546,7 +1546,6 @@
     else if (p.command === "ask" && p.admin) out.push("Commands with admin rights can change or delete anything. Read each one before you approve it.");
     if (p.patch === "auto" || p.reboot === "auto") out.push(`${p.patch === "auto" ? (p.reboot === "auto" ? "Updates and reboots" : "Updates") : "Reboots"} run without asking you first.`);
     if (p.approve) out.push("It can approve waiting requests, its own included, so \"Ask me\" can be answered by the app instead of you.");
-    if (p.network && p.command !== "off") out.push("From other devices the connection is not encrypted. Someone who can read your network traffic could copy the token and use it.");
     return out;
   }
 
@@ -1593,6 +1592,20 @@
             <button class="btn sm" onclick="PP.testMcp(this)">Test server</button>
           </div>
         </div>
+        ${mcp.running ? `
+        <div class="list-row wrap" data-key="cert">
+          <div class="row-main" style="flex:1 1 260px;">
+            ${dotHtml(mcp.trusted ? "dot-ok" : "dot-warn")}
+            <div class="row-text">
+              <div class="row-title">Certificate</div>
+              <div class="row-sub">${mcp.trusted ? "This PC trusts PatchPilot's certificate." : "This PC does not trust PatchPilot's own certificate yet. Claude Code and apps that use the address need that. The Claude desktop app and Antigravity do not."}</div>
+            </div>
+          </div>
+          <div class="row-right">
+            <button class="btn sm" onclick="PP.showCert(this)">Show file</button>
+            ${mcp.trusted ? `<button class="ghost-btn sm" onclick="PP.setTrust(false, this)">Stop trusting</button>` : `<button class="btn sm" onclick="PP.setTrust(true, this)">Trust on this PC</button>`}
+          </div>
+        </div>` : ""}
         <div class="list-row wrap" data-key="net">
           <div class="row-text" style="flex:1 1 260px;">
             <div class="row-title" id="netLabel">Use from other devices</div>
@@ -1609,11 +1622,21 @@
           <div class="list-row" data-key="net-help">
             <ul class="plain-list row-sub">
               <li>${netApps ? `${plural(netApps, "app")} may connect from other devices.` : `No app may connect from other devices yet. Turn it on for an app under Permissions.`}</li>
+              <li>Copy the certificate file (Show file, above) to each device once and let it trust the file. On Windows: open the file, choose Install Certificate, Current User, and the store "Trusted Root Certification Authorities".</li>
               <li>If Windows asks about the firewall, allow private networks. If a device still cannot connect, that is the first thing to check.</li>
               <li>PatchPilot must be open and unlocked.${ui.state.autolock ? ` It locks after ${ui.state.autolock} minutes without use here, and use from another device does not count.` : ""}</li>
             </ul>
           </div>
-        ` : ""}`}
+        ` : ""}
+        <div class="list-row wrap" data-key="http">
+          <div class="row-text" style="flex:1 1 260px;">
+            <div class="row-title" id="httpLabel">Old HTTP address</div>
+            <div class="row-sub">${mcp.http_error ? `Did not start: ${esc(mcp.http_error)}` : mcp.http
+              ? `<span class="mono">${esc(mcp.http_url || "")}</span> still works, on this PC only, for apps connected before HTTPS. Connect those apps again, then turn this off.`
+              : "Off. Apps can connect over HTTPS only."}</div>
+          </div>
+          <button class="switch" role="switch" aria-checked="${Boolean(mcp.http)}" aria-labelledby="httpLabel" onclick="PP.setHttp(${!mcp.http}, this)"><span class="track" aria-hidden="true"></span>${mcp.http ? "On" : "Off"}</button>
+        </div>`}
       </div>
 
       <section class="section" data-key="apps">
@@ -1622,7 +1645,7 @@
           ${agents.length === 0 ? `
             <div class="empty-state">
               <div class="empty-title">No AI apps connected</div>
-              <div class="empty-sub">Connect Antigravity, Claude Code or any other MCP client. Each app gets its own token, which you can limit or revoke.</div>
+              <div class="empty-sub">Connect Claude, Antigravity or any other MCP client. Each app gets its own token, which you can limit or revoke.</div>
               <div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>
             </div>
           ` : agents.map((a) => {
@@ -1953,6 +1976,7 @@
             <select id="${prefix}_tool" class="select">
               <option value="Antigravity">Antigravity</option>
               <option value="Claude Code">Claude Code</option>
+              <option value="Claude desktop app">Claude desktop app</option>
               <option value="Other / generic">Another MCP client</option>
             </select>
           </div>
@@ -2962,13 +2986,37 @@
       if (!on) return attempt(run);
       openConfirm(
         "Open PatchPilot to your network?",
-        "Devices on your local network can then reach the MCP server. Only apps whose token you allow for other devices get in; connections from the internet are turned away.\n\nWindows may ask about the firewall: allow private networks.\n\nThe connection is not encrypted, so do this only on a network you trust.",
+        "Devices on your local network can then reach the MCP server. Only apps whose token you allow for other devices get in; connections from the internet are turned away.\n\nWindows may ask about the firewall: allow private networks.\n\nThe connection is encrypted. Each device must trust PatchPilot's certificate once; the steps appear after you turn this on.",
         "Turn on",
         false,
         run
       );
       return undefined;
     },
+    setHttp(on, btn) {
+      const run = async () => {
+        await withBusy(btn, on ? "Turning on…" : "Turning off…", () => api("POST", "/api/mcp/http", { enabled: on }));
+        toast(on ? "The old HTTP address works again on this PC" : "PatchPilot now answers over HTTPS only");
+      };
+      if (on) return attempt(run);
+      openConfirm("Turn off the old HTTP address?", "Apps you connected before version 0.13 stop working until you connect them again under Connect AI app.", "Turn off", false, run);
+      return undefined;
+    },
+    setTrust(on, btn) {
+      const run = async () => {
+        await withBusy(btn, "Answer Windows…", () => api("POST", "/api/mcp/trust", { enabled: on }));
+        toast(on ? "This PC now trusts PatchPilot's certificate" : "This PC no longer trusts PatchPilot's certificate");
+      };
+      openConfirm(
+        on ? "Trust PatchPilot's certificate?" : "Stop trusting the certificate?",
+        on ? "PatchPilot adds its own certificate to the trusted certificates of your Windows account. It is limited to this PC's names and private network addresses, so it cannot be used for websites. Its key stays in your encrypted vault.\n\nWindows then asks you to confirm. Its window can open behind this one."
+          : "Apps that use the HTTPS address, such as Claude Code, cannot connect until you trust it again.\n\nWindows asks you to confirm. Its window can open behind this one.",
+        on ? "Continue" : "Stop trusting",
+        false,
+        run
+      );
+    },
+    showCert(btn) { return attempt(() => withBusy(btn, "Opening…", () => api("POST", "/api/mcp/show-certificate"))); },
     checkAccess(name, btn) {
       return attempt(async () => {
         await withBusy(btn, "Checking…", () => api("POST", "/api/hosts/check-access", { name }));

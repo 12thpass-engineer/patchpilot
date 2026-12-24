@@ -217,13 +217,13 @@ def test_old_vaults_open(tmp_path):
 def test_mcp_switch(tmp_path):
     c = ui_server.AppController(vault_path=str(tmp_path / "vault.pp"), appdir=str(tmp_path), smoke=True, enable_timers=False)
     c.create_vault("correct horse battery"); assert mcp_server.wait_ready(c.srv)
-    tok = c.v.create_agent("bot", "*", 1); url = c.srv.url
+    tok = c.v.create_agent("bot", "*", 1); url, ca = c.srv.url, c.srv.ca
     try:
-        assert mcp_server.self_test(url, tok)[0]
+        assert mcp_server.self_test(url, tok, ca=ca)[0]
         c.set_mcp(False)
-        assert not mcp_server.self_test(url, tok, timeout=3)[0] and c.get_state()["mcp"]["enabled"] is False
+        assert not mcp_server.self_test(url, tok, timeout=3, ca=ca)[0] and c.get_state()["mcp"]["enabled"] is False
         c.set_network(True); assert c.srv is None                                                   # the network switch does not bring it back
         c.lock(); c.unlock_vault("correct horse battery"); assert c.srv is None                     # nor does unlocking
         c.set_network(False); c.set_mcp(True)
-        assert c.srv.url == url and mcp_server.self_test(url, tok)[0] and c.get_state()["mcp"]["enabled"]
+        assert c.srv.url == url and mcp_server.self_test(url, tok, ca=ca)[0] and c.get_state()["mcp"]["enabled"]
     finally: c.shutdown()
