@@ -1,7 +1,7 @@
 """Encrypted vault: scrypt (128 MiB) -> AES-256-GCM. Holds hosts, secrets, memory, pending actions.
 File format v2: {"v":2,"kdf":{...,"salt"},"nonce","ct"}; the kdf block is authenticated (AAD) so it cannot be downgraded.
 v1 files (lighter scrypt) are still readable and are upgraded on first unlock."""
-import base64, hashlib, json, os, secrets, shutil, subprocess, tempfile, threading, time
+import base64, contextlib, hashlib, json, os, secrets, shutil, subprocess, tempfile, threading, time
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .scan import KINDS
@@ -49,7 +49,16 @@ class Vault:
     def __init__(self, path):
         self.path, self.data, self._key, self._kdf = os.fspath(path), None, None, None
         self.lock = threading.RLock()
+        self.work, self.work_seq, self._work_lock = {}, 0, threading.Lock()
         self.listeners = []                          # callables(host, level, text): live log feed for the UI (never persisted)
+
+    @contextlib.contextmanager
+    def working(self, label):
+        """Marks work an AI app started, so the window can show it. work_seq also gives away work that ended between two looks."""
+        with self._work_lock: self.work_seq += 1; n = self.work_seq; self.work[n] = label
+        try: yield
+        finally:
+            with self._work_lock: self.work.pop(n, None)
 
     def emit(self, host, text, level="info"):
         for cb in list(self.listeners):

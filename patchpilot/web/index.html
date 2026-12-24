@@ -20,6 +20,9 @@
         <div class="brand-block">
           <div class="brand-row">
             <span class="brand-name">PatchPilot</span>
+            <button id="btnSide" class="icon-btn" title="Minimize sidebar (Ctrl+B)" aria-label="Minimize sidebar" aria-expanded="true">
+              <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+            </button>
             <button id="btnQuickLock" class="icon-btn" title="Lock vault (Ctrl+L)" aria-label="Lock vault">
               <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </button>
@@ -101,11 +104,11 @@
     </main>
   </div>
 
-  <!-- On-Demand Slide-Up Live Log Drawer (Closed by Default) -->
+  <!-- Live terminal: the right half of the window, opens by itself while work is running -->
   <section id="logDrawer" class="log-drawer hidden" aria-label="Live activity log">
     <div class="log-header">
       <div class="log-header-left">
-        <span class="log-title">Live log</span>
+        <span class="log-title"><span aria-hidden="true">root@patchpilot:~#</span> Live log</span>
         <div class="log-filters" role="group" aria-label="Filter log">
           <button class="log-filter active" data-lf="all" aria-pressed="true">All</button>
           <button class="log-filter" data-lf="warn" aria-pressed="false">Warnings</button>
@@ -120,6 +123,7 @@
       </div>
     </div>
     <div id="logBody" class="log-body" role="log" aria-live="off" tabindex="0" aria-label="Log lines"></div>
+    <div class="term-status" role="status"><span aria-hidden="true">$ </span><span id="termStatus"></span><span class="term-cursor" aria-hidden="true"></span></div>
   </section>
 
   <!-- Modal Layer -->

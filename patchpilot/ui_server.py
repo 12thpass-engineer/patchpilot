@@ -357,7 +357,9 @@ class AppController:
         with self._lock:
             logs = [x for x in self.logbuf if x["seq"] > since_log_seq] if since_log_seq else list(self.logbuf)
             log_seq = self._log_seq
-            busy_list = list(self.busy.values())
+            with self.v._work_lock: app_work, app_seq = list(self.v.work.values()), self.v.work_seq
+            busy_list = list(self.busy.values()) + app_work
+            work_seq = self._busy_id + app_seq
             snaps = list(self.snaprows)
             snap_status = self.snap_status
             scanning = set(self.scanning)
@@ -377,6 +379,9 @@ class AppController:
             "types": TYPES,
             "categories": CATEGORIES,
             "busy": busy_list,
+            "work_seq": work_seq,
+            "sidebar_mini": bool(self.settings.get("sidebar_mini", False)),
+            "split_view": bool(self.settings.get("split_view", True)),
             "log_seq": log_seq,
             "logs": logs,
         }
@@ -500,6 +505,10 @@ class AppController:
         if "theme" in data and data["theme"] in theme.PALETTES:
             self.settings["theme"] = data["theme"]
             changed = True
+        for k in ("sidebar_mini", "split_view"):
+            if isinstance(data.get(k), bool):
+                self.settings[k] = data[k]
+                changed = True
         if data.get("group_by") in ("folder", "type", "none"):
             self.settings["group_by"] = data["group_by"]
             changed = True

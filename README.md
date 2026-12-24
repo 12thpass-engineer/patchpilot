@@ -1,4 +1,4 @@
-# PatchPilot (v0.10)
+# PatchPilot (v0.11)
 
 Scans and patches Linux (Debian, Ubuntu, Fedora, RHEL family, Arch, openSUSE, Alpine), Windows (Windows Update and winget over SSH), OpenWrt (apk and opkg, plus new firmware releases) and Proxmox with its containers. Optional per machine: Docker, Podman, Snap, Flatpak, known self-hosted apps, services, device firmware, npm and pip. Every update shows its release date where the source publishes one, and a check that did not work is always reported, never shown as "up to date".
 

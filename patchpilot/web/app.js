@@ -28,6 +28,11 @@
     settingsTab: "vault",    // vault | memory | audit
     showAllAudit: false,
     logOpen: false,
+    logAuto: false,          // the terminal opened by itself, so it also closes by itself
+    logDismissed: false,     // closed by the user while work is running: stay closed until that work is over
+    logTimer: null,
+    workSeq: null,           // last work the server told us about
+    sideInSplit: true,       // sidebar minimized while the window is split
     logFilter: "all",
     logFontSize: 12,
     logUnseenProblem: false,
@@ -451,6 +456,7 @@
     if (!bad.length) return;
     if (!ui.logOpen) ui.logUnseenProblem = true;
     const open = { label: "Open log", run: () => { if (!ui.logOpen) toggleLogDrawer(); } };
+    ui.logAuto = false;      // something went wrong: leave the terminal open to read
     if (bad.length > 2) toast(`${bad.length} things went wrong in the background.`, "bad", open);
     else bad.forEach((l) => toast(`${l.host === "app" ? "" : `${l.host}: `}${l.text}`, "bad", open));
   }
@@ -492,7 +498,7 @@
 
   function schedulePoll() {
     const busy = (ui.state?.busy || []).length > 0;
-    const delay = busy ? 900 : openRequests().length ? 1500 : 2500;
+    const delay = busy ? 900 : 1500;
     setTimeout(async () => {
       await pollState();
       schedulePoll();
@@ -587,6 +593,45 @@
     }
     $("logStatusDot").className = `dot ${ui.logUnseenProblem ? "dot-bad" : busy.length ? "dot-acc pulse" : "dot-ok"}`;
     $("logToggleText").textContent = ui.logUnseenProblem ? "Log: problem" : "Live log";
+    $("termStatus").textContent = busy.length ? busy.join("  |  ") : "idle";
+    renderSidebar();
+    followWork(busy);
+  }
+
+  function renderSidebar() {
+    const mini = ui.logOpen ? ui.sideInSplit : Boolean(ui.state?.sidebar_mini);
+    $("appShell").classList.toggle("side-mini", mini);
+    const label = mini ? "Expand sidebar" : "Minimize sidebar";
+    $("btnSide").title = `${label} (Ctrl+B)`;
+    $("btnSide").setAttribute("aria-label", label);
+    $("btnSide").setAttribute("aria-expanded", String(!mini));
+    document.querySelectorAll("[data-nav]").forEach((b) => { b.title = mini ? b.querySelector(".nav-label").textContent.trim() : ""; });
+  }
+
+  function toggleSidebar() {
+    if (ui.logOpen) { ui.sideInSplit = !ui.sideInSplit; renderSidebar(); return; }
+    ui.state.sidebar_mini = !ui.state.sidebar_mini;
+    renderSidebar();
+    attempt(() => api("POST", "/api/settings", { sidebar_mini: ui.state.sidebar_mini }));
+  }
+
+  // Split the window while work is running, and join it again a little after the last job.
+  function followWork(busy) {
+    const seq = ui.state.work_seq || 0;
+    const started = ui.workSeq === null ? busy.length > 0 : seq !== ui.workSeq;
+    ui.workSeq = seq;
+    if (started && ui.state.split_view && !ui.logOpen && !ui.logDismissed) toggleLogDrawer(true);
+    if (busy.length || started) { clearTimeout(ui.logTimer); ui.logTimer = null; }
+    if (busy.length) return;
+    ui.logDismissed = false;
+    if (ui.logOpen && ui.logAuto && !ui.logTimer) ui.logTimer = setTimeout(joinAgain, 6000);
+  }
+  function joinAgain() {
+    ui.logTimer = null;
+    if (!ui.logOpen || !ui.logAuto) return;
+    const d = $("logDrawer");
+    if (d.matches(":hover") || d.contains(document.activeElement)) ui.logTimer = setTimeout(joinAgain, 2000);   // still being read
+    else toggleLogDrawer();
   }
 
   // ---------- Render Screens ----------
@@ -606,7 +651,7 @@
       ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts], [...ui.closedSections],
       [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
       [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
-      steady, st.hosts, st.groups, st.group_by, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
+      steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp, st.busy,
     ]);
     if (!force && hash === ui.lastRenderHash) return;
     ui.lastRenderHash = hash;
@@ -1780,6 +1825,13 @@
           </div>
           <div class="list-row wrap">
             <div class="row-text">
+              <div class="row-title" id="splitLabel">Split view while working</div>
+              <div class="row-sub">Shows the live terminal on the right half while scans, patches or AI apps are at work</div>
+            </div>
+            <button class="switch" role="switch" aria-checked="${st.split_view}" aria-labelledby="splitLabel" onclick="PP.setSplit(${!st.split_view})"><span class="track" aria-hidden="true"></span>${st.split_view ? "On" : "Off"}</button>
+          </div>
+          <div class="list-row wrap">
+            <div class="row-text">
               <div class="row-title">Lock automatically</div>
               <div class="row-sub">When you have not used PatchPilot for this long. Running work is finished first.</div>
             </div>
@@ -1807,6 +1859,7 @@
           <dl class="shortcuts">
             <dt><kbd>Ctrl K</kbd></dt><dd>Find a machine</dd>
             <dt><kbd>Ctrl \`</kbd></dt><dd>Show or hide the live log</dd>
+            <dt><kbd>Ctrl B</kbd></dt><dd>Minimize or expand the sidebar</dd>
             <dt><kbd>Ctrl L</kbd></dt><dd>Lock the vault</dd>
             <dt><kbd>Alt ←</kbd></dt><dd>Go back</dd>
             <dt><kbd>Esc</kbd></dt><dd>Close a menu or dialog</dd>
@@ -2456,7 +2509,7 @@
     const body = $("logBody");
     body.style.fontSize = `${ui.logFontSize}px`;
     body.innerHTML = ui.logs.filter(logVisible).map(logLine).join("") ||
-      `<div class="log-dim" data-empty>${ui.logFilter === "warn" ? "No warnings." : "Nothing yet. Scans and patches show up here as they run."}</div>`;
+      `<div class="log-dim" data-empty>&gt; ${ui.logFilter === "warn" ? "No warnings." : "Nothing yet. Scans and patches show up here as they run."}</div>`;
     body.scrollTop = body.scrollHeight;
   }
 
@@ -2474,16 +2527,23 @@
     if (atEnd) body.scrollTop = body.scrollHeight;
   }
 
-  function toggleLogDrawer() {
+  function toggleLogDrawer(auto = false) {
     ui.logOpen = !ui.logOpen;
+    ui.logAuto = ui.logOpen && auto === true;
+    ui.sideInSplit = true;
+    clearTimeout(ui.logTimer);
+    ui.logTimer = null;
     $("logDrawer").classList.toggle("hidden", !ui.logOpen);
     $("appShell").classList.toggle("log-open", ui.logOpen);
-    $("toasts").classList.toggle("above-log", ui.logOpen);
+    $("toasts").classList.toggle("beside-log", ui.logOpen);
     $("btnLogToggle").setAttribute("aria-expanded", String(ui.logOpen));
     if (ui.logOpen) {
       ui.logUnseenProblem = false;
       renderLogs();
       renderChrome();
+    } else {
+      ui.logDismissed = (ui.state?.busy || []).length > 0;
+      renderSidebar();
     }
   }
 
@@ -2914,6 +2974,7 @@
     // Settings, Notes, Alerts
     setSettingsTab(t) { ui.settingsTab = t; renderScreen(); },
     showAllAudit() { ui.showAllAudit = true; renderScreen(); },
+    setSplit(on) { return attempt(() => api("POST", "/api/settings", { split_view: on })); },
     setTheme(theme) { return attempt(() => api("POST", "/api/settings", { theme })); },
     toggleTheme() { return this.setTheme(ui.state?.theme === "dark" ? "light" : "dark"); },
     setAutolock(mins) {
@@ -2985,7 +3046,9 @@
   $("mcpPillBtn").addEventListener("click", () => go("ai", null, true));
   $("btnQuickLock").addEventListener("click", () => window.PP.lockVault());
   $("btnThemeToggle").addEventListener("click", () => window.PP.toggleTheme());
-  $("btnLogToggle").addEventListener("click", toggleLogDrawer);
+  $("btnSide").addEventListener("click", toggleSidebar);
+  $("logDrawer").addEventListener("pointerdown", () => { ui.logAuto = false; });      // using it means: keep it open
+  $("btnLogToggle").addEventListener("click", () => toggleLogDrawer());
   $("btnLogClose").addEventListener("click", () => { toggleLogDrawer(); $("btnLogToggle").focus(); });
   $("btnLogSmaller").addEventListener("click", () => { ui.logFontSize = Math.max(10, ui.logFontSize - 1); $("logBody").style.fontSize = `${ui.logFontSize}px`; });
   $("btnLogLarger").addEventListener("click", () => { ui.logFontSize = Math.min(18, ui.logFontSize + 1); $("logBody").style.fontSize = `${ui.logFontSize}px`; });
@@ -3055,6 +3118,9 @@
     if (ctrl && e.key === "`") {
       e.preventDefault();
       toggleLogDrawer();
+    } else if (ctrl && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleSidebar();
     } else if (ctrl && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (ui.view !== "machines") go("machines", null, true);
