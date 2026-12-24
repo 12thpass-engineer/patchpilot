@@ -185,7 +185,8 @@ def test_opnsense(tmp_path):
     v = Vault(tmp_path / "v.pp"); v.create("correct horse battery")
     v.add_host("fw", "127.0.0.1", "opnsense", "root", 2201, password="opnsense"); up(v, "fw"); h = v.host("fw")
     assert engine.test_connection("127.0.0.1", "opnsense", "root", 2201, "opnsense")["ok"] and h["access"]["level"] == "root"
-    s = engine.scan_host(v, "fw")                                   # no DNS yet in this network: must say so
+    engine.run_on(v, h, "echo nameserver 127.0.0.9 > /etc/resolv.conf")      # nothing answers there: it must say so
+    s = engine.scan_host(v, "fw")
     print("offline:", s["os"], len(s["updates"]), s["problems"])
     assert s["os"].startswith("OPNsense 2") and s["mem_mb"] > 3000 and s["uptime"] > 0 and s["problems"]
     engine.run_on(v, h, "echo nameserver 10.9.0.3 > /etc/resolv.conf")
