@@ -335,6 +335,8 @@ def untrust(ca):
 
 # ---------- the window
 def on_window_thread(win, fn):
+    end = time.time() + 20
+    while win.native is None and time.time() < end: time.sleep(0.05)      # it is just being made
     if MAC:
         from PyObjCTools import AppHelper
         AppHelper.callAfter(fn)

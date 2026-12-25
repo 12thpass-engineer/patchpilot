@@ -43,13 +43,19 @@ jobs:
           (npm install -g --silent @anthropic-ai/claude-code) &
           sudo apt-get update -qq; sudo apt-get install -y -qq xvfb libegl1 libopengl0 libnss3 libasound2 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libxkbfile1 > /dev/null
           python -m pip install -q -e . pytest pyinstaller typer; wait
-      - run: bash packaging/linux.sh
+      - run: bash packaging/linux.sh app
       - name: The built app checks itself in a real window
+        id: window
+        continue-on-error: true
         run: |
           PATCHPILOT_SMOKE_OUT=smoke.txt PATCHPILOT_SMOKE_SHOT=$PWD/window.png xvfb-run -a -s '-screen 0 1280x900x24' dist/PatchPilot/PatchPilot --smoke > out.txt 2>&1 || { tail -30 out.txt; cat smoke.txt; exit 1; }
           cat smoke.txt; ls -l window.png
       - name: Real clients (built app as a link, Claude Code)
+        id: clients
+        continue-on-error: true
         run: python tests/check_clients.py dist/PatchPilot/PatchPilot
+      - run: echo "${{ steps.window.outcome }} ${{ steps.clients.outcome }}"; test "${{ steps.window.outcome }}${{ steps.clients.outcome }}" = successsuccess
+      - run: bash packaging/linux.sh pack
       - name: Installed on fresh systems
         run: |
           mkdir pp; cp dist/PatchPilot-linux.* pp/; rc=0
