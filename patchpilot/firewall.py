@@ -82,7 +82,9 @@ REMOVE = f"$ErrorActionPreference='Stop'; Get-NetFirewallRule -Group '{GROUP}' -
 
 def apply(port, allow):
     """Set the rules for this list. Raises if they are not in force afterwards, for example because the owner answered No."""
-    if os.name != "nt": return                   # Linux: the Gate does it (unix.silence); macOS: not possible
+    if os.name != "nt":
+        from . import unix
+        return unix.firewall_apply(port, allow)
     if status(port, allow) == "on": return
     block, allowed = _names(port, allow)
     many = lambda items: ",".join(f"'{i}'" for i in items)
@@ -96,4 +98,7 @@ def apply(port, allow):
 
 
 def remove():
+    if os.name != "nt":
+        from . import unix
+        return unix.firewall_remove()
     if os.name == "nt": _elevated(REMOVE)

@@ -1,5 +1,5 @@
 """What PatchPilot needs from macOS and Linux. On Windows nothing here is used: the other modules ask for it only where os.name is not "nt"."""
-import contextlib, ctypes, logging, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, time
+import contextlib, ctypes, json, logging, os, re, shutil, socket, ssl, subprocess, sys, tempfile, threading, time
 
 MAC = sys.platform == "darwin"
 HOME = os.path.expanduser("~")
@@ -210,35 +210,82 @@ def chain(port, server):
     return out
 
 
-# ---------- strangers in the network get no answer (Linux)
-SILENT = {}                                                      # port -> the addresses it answers
+# ---------- asking for an administrator (Linux)
+ADMIN = ["pkexec"]                                               # shows the desktop's question for an administrator's password
 
 
-def silence(sock, port, allow):
-    """Let Linux itself throw away everything that comes to this socket from an address that is not on the list, before the first knock is
-    answered. That works without administrator rights and ends with the socket. macOS has nothing like it."""
-    if not sys.platform.startswith("linux"): return False
+def _run(cmd):
+    from .vault import VaultError
+    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=clean_env(), stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired: raise VaultError("The system got no answer to its question. Try again.") from None
+    except OSError: raise VaultError(f"This system has no {cmd[0]}, so PatchPilot cannot ask for an administrator.") from None
+
+
+def _as_admin(script, **env):
+    return _run([*ADMIN, "/usr/bin/env", *(f"{k}={x}" for k, x in env.items()), "/bin/sh", "-c", "PATH=/usr/sbin:/usr/bin:/sbin:/bin\n" + script])
+
+
+# ---------- strangers in the network get no answer (Linux). A rule of its own beside whatever firewall there is; it only ever closes
+# PatchPilot's port to others and opens nothing. macOS has no such rules that a program could set without changing the whole system.
+RULES, SERVICE = "/etc/patchpilot.nft", "patchpilot-firewall"
+_SET_RULES = f"""set -e
+nft=$(command -v nft) && command -v systemctl > /dev/null || exit 3
+printf '%s\\n' "$RULES" > {RULES}.new; chmod 644 {RULES}.new; "$nft" -c -f {RULES}.new; mv {RULES}.new {RULES}
+cat > /etc/systemd/system/{SERVICE}.service <<EOF
+[Unit]
+Description=PatchPilot: its port is silent for everybody who is not on the list
+After=nftables.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$nft -f {RULES}
+ExecStop=$nft delete table inet patchpilot
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload; systemctl enable -q {SERVICE}; systemctl restart {SERVICE}"""
+_REMOVE_RULES = f"systemctl disable -q --now {SERVICE} 2> /dev/null; rm -f {RULES} /etc/systemd/system/{SERVICE}.service; systemctl daemon-reload"
+
+
+def _rules(port, allow):
     import ipaddress
-    nets = [ipaddress.ip_network(a) for a in allow] + [ipaddress.ip_network("127.0.0.0/8")]
-    source, target = 0xFFF00000 + 12, 0xFFF00000 + 16            # where the addresses are in the packet
-    code = [(0x20, 0, 0, target), (0x07, 0, 0, 0), (0x20, 0, 0, source), (0x1D, "yes", 0, 0)]      # from and to the same address: this PC
-    for n in nets:
-        code += [(0x20, 0, 0, source), (0x54, 0, 0, int(n.netmask)), (0x15, "yes", 0, int(n.network_address))]
-    code += [(0x06, 0, 0, 0), (0x06, 0, 0, 0xFFFFFFFF)]          # drop; keep
-    raw = b"".join(struct.pack("=HBBI", op, len(code) - 2 - i if yes == "yes" else yes, no, k) for i, (op, yes, no, k) in enumerate(code))
-    buf = ctypes.create_string_buffer(raw, len(raw))
-    try: sock.setsockopt(socket.SOL_SOCKET, 26, struct.pack("@HP", len(code), ctypes.addressof(buf)))      # SO_ATTACH_FILTER
-    except OSError as e:
-        logging.getLogger("patchpilot").warning("strangers cannot be left without an answer here: %r", e); return False
-    SILENT[port] = sorted(allow); return True
+    nets = ", ".join(map(str, ipaddress.collapse_addresses(ipaddress.ip_network(a) for a in allow)))
+    return f"""# Made by PatchPilot for port {int(port)} and {nets}
+table inet patchpilot
+delete table inet patchpilot
+table inet patchpilot {{
+  chain input {{
+    type filter hook input priority -5; policy accept;
+    iifname "lo" accept
+    tcp dport {int(port)} ip saddr != {{ {nets} }} drop
+    tcp dport {int(port)} meta nfproto ipv6 drop
+  }}
+}}"""
 
 
 def firewall_status(port, allow):
-    return "on" if SILENT.get(port) == sorted(allow) else "missing"
+    """As in firewall.py: "on", "old" or "missing"."""
+    if MAC or not allow: return "missing"
+    try:
+        with open(RULES, encoding="utf-8") as f: now = f.read().strip()
+        if subprocess.run(["systemctl", "is-active", "-q", SERVICE], env=clean_env(), timeout=10).returncode: return "missing"
+    except (OSError, subprocess.SubprocessError): return "missing"
+    return "on" if now == _rules(port, allow) else "old"
 
+
+def firewall_apply(port, allow):
+    from .vault import VaultError
+    if MAC or firewall_status(port, allow) == "on": return
+    r = _as_admin(_SET_RULES, RULES=_rules(port, allow))
+    if firewall_status(port, allow) == "on": return
+    if r.returncode == 3: raise VaultError("PatchPilot needs nftables and systemd for this. Turn on the access without the silent part, or block the port in your own firewall.")
+    raise VaultError("The firewall was not changed: the question for the password was cancelled, or the system refused it.")
+
+
+def firewall_remove():
+    if not MAC: _as_admin(_REMOVE_RULES)
 
 # ---------- trusting PatchPilot's certificate
-ADMIN = ["pkexec"]                                               # shows the desktop's question for an administrator's password
 _LINUX_TRUST = """set -e
 for x in "/usr/local/share/ca-certificates update-ca-certificates" "/etc/pki/ca-trust/source/anchors update-ca-trust" "/etc/pki/trust/anchors update-ca-certificates" "/etc/ca-certificates/trust-source/anchors update-ca-trust"; do
   set -- $x; if [ -d "$1" ] && command -v "$2" >/dev/null; then
@@ -261,15 +308,8 @@ def is_trusted(ca):
     return False
 
 
-def _run(cmd):
-    from .vault import VaultError
-    try: return subprocess.run(cmd, capture_output=True, text=True, timeout=180, env=clean_env(), stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired: raise VaultError("The system got no answer to its question. Try again.") from None
-    except OSError: raise VaultError(f"This system has no {cmd[0]}, so PatchPilot cannot ask for an administrator. Add the certificate yourself (Show file).") from None
-
-
 def _linux_trust(ca):
-    return _run([*ADMIN, "/usr/bin/env", f"CERT={ca}", "/bin/sh", "-c", _LINUX_TRUST])
+    return _as_admin(_LINUX_TRUST, CERT=ca)
 
 
 def trust(ca, path):
@@ -293,6 +333,40 @@ def untrust(ca):
     if is_trusted(ca): raise VaultError("The certificate is still trusted: the question for the password was cancelled, or an administrator installed it.")
 
 
+# ---------- the window
+def on_window_thread(win, fn):
+    if MAC:
+        from PyObjCTools import AppHelper
+        AppHelper.callAfter(fn)
+    else: win.native.create_window_trigger.emit(fn)
+
+
+def evaluate(win, js, timeout=15):
+    """The value of a JavaScript expression in the window. The window library does this with eval(), which PatchPilot's page forbids."""
+    got, done = [], threading.Event()
+    text = "(function () { try { return JSON.stringify([(" + js + ")]); } catch (e) { return JSON.stringify({ error: String(e) }); } })()"
+
+    def answer(value, *_): got.append(value); done.set()
+
+    def run():
+        try:
+            if MAC:
+                from webview.platforms.cocoa import BrowserView
+                BrowserView.instances[win.uid].webview.evaluateJavaScript_completionHandler_(text, answer)
+            else: win.native.webview.page().runJavaScript(text, 0, answer)
+        except Exception as e: got.append(json.dumps({"error": repr(e)})); done.set()
+    on_window_thread(win, run)
+    if not done.wait(timeout): raise TimeoutError("the window does not answer")
+    r = json.loads(got[0]) if got[0] else [None]                 # nothing: the page is just being loaded
+    if isinstance(r, dict): raise RuntimeError(r["error"])
+    return r[0]
+
+
+def adopt(win):
+    win.evaluate_js = lambda js: evaluate(win, js)
+    return win
+
+
 # ---------- for the check of the built app (gui.smoke)
 def me():
     import psutil
@@ -304,13 +378,6 @@ def picture(win, path):
     if MAC: return
     done = []; on_window_thread(win, lambda: done.append(win.native.grab().save(path)))
     while not done: time.sleep(0.1)
-
-
-def on_window_thread(win, fn):
-    if MAC:
-        from PyObjCTools import AppHelper
-        AppHelper.callAfter(fn)
-    else: win.native.create_window_trigger.emit(fn)
 
 
 def press_close(win):

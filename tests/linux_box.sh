@@ -7,8 +7,8 @@ if [ "$1" = deb ]; then
   apt-get update -qq; apt-get install -y -qq --no-install-recommends /pp/PatchPilot-linux.deb xvfb xauth > /tmp/apt.txt 2>&1 || { tail -20 /tmp/apt.txt; exit 1; }
   useradd -m owner; app=/opt/patchpilot/PatchPilot; test "$(readlink -f /usr/bin/patchpilot)" = $app
 else
-  dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth mesa-libEGL mesa-libGL libglvnd-opengl fontconfig alsa-lib tar gzip which > /tmp/dnf.txt 2>&1 || { tail -20 /tmp/dnf.txt; exit 1; }
-  useradd -m owner; cd /home/owner; tar xzf /pp/PatchPilot-linux.tar.gz; chown -R owner PatchPilot
+  dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth mesa-libEGL mesa-libGL libglvnd-opengl fontconfig alsa-lib tar xz which findutils > /tmp/dnf.txt 2>&1 || { tail -20 /tmp/dnf.txt; exit 1; }
+  useradd -m owner; cd /home/owner; tar xJf /pp/PatchPilot-linux.tar.xz; chown -R owner PatchPilot
   su owner -c './PatchPilot/install.sh'; rm -rf PatchPilot; app=/home/owner/.local/opt/patchpilot/PatchPilot; test -f /home/owner/.local/share/applications/PatchPilot.desktop
 fi
 missing=$(find "$(dirname $app)" -name '*.so*' -path '*platforms/libqxcb*' -exec ldd {} \; ; ldd "$(dirname $app)/_internal/PySide6/Qt/libexec/QtWebEngineProcess"); echo "$missing" | grep 'not found' || true

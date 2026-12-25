@@ -1,7 +1,7 @@
 """Tests for PatchPilot on macOS and Linux (unix.py, words.py). Run by name: python -m pytest tests/check_unix.py"""
 import os, re, shutil, socket, subprocess, sys, time
 import pytest
-from patchpilot import certs, firewall, folders, link, mcp_server, peer, schedule, ui_server, unix, words
+from patchpilot import certs, firewall, folders, link, peer, schedule, ui_server, unix, words
 from patchpilot.vault import VaultError
 from test_v16 import ASK, KEY, ctrl, rpc, token, tool  # noqa: F401  (ctrl is a fixture)
 
@@ -124,13 +124,16 @@ def test_trust(ctrl, monkeypatch):
     with pytest.raises(VaultError, match="cancelled"): ctrl.set_trust(True)
 
 
-# ---------- strangers in the network
-@LINUX
-def test_a_stranger_gets_no_answer_at_all():
-    """Real machines are tried out in check_silence.py; here other addresses of this PC play the strangers."""
-    port = 18780; g = mcp_server.Gate(None, "0.0.0.0", port, ["10.0.0.8", "192.168.1.0/24"])
-    try:
-        assert firewall.status(port, ["192.168.1.0/24", "10.0.0.8"]) == "on" and firewall.status(port, ["10.0.0.9"]) == "missing"
-        socket.create_connection(("127.0.0.1", port), timeout=3).close()                          # this PC itself always can
-        for ip in mcp_server.lan_addresses(): socket.create_connection((ip, port), timeout=3).close()
-    finally: g.close()
+# ---------- strangers in the network (tried out with a second machine in check_silence.py)
+def test_the_firewall_rule(monkeypatch):
+    text = unix._rules(8780, ["10.0.0.8", "10.0.0.0/24", "192.168.1.7"]); assert "ip saddr != { 10.0.0.0/24, 192.168.1.7/32 } drop" in text and text.count("dport 8780") == 2
+    assert firewall.status(8780, ["10.0.0.8"]) == "missing"; monkeypatch.setattr(unix, "ADMIN", ["false"])
+    if unix.MAC: firewall.apply(8780, ["10.0.0.8"]); return      # there is none; the window does not offer it
+    with pytest.raises(VaultError, match="cancelled"): firewall.apply(8780, ["10.0.0.8"])
+    monkeypatch.setattr(unix, "ADMIN", ["no-such-program"])
+    with pytest.raises(VaultError, match="no-such-program"): firewall.apply(8780, ["10.0.0.8"])
+
+
+def test_the_port_is_free_again_at_once(ctrl):
+    port = ctrl.srv.port
+    for i in range(4): ctrl.set_network(True, [f"10.0.0.{i + 8}"]); assert ctrl.srv.port == port

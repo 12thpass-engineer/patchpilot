@@ -13,14 +13,15 @@ APP = [
     (r'"D:\\PatchPilot"', '"/media/usb/PatchPilot"', '"/Volumes/USB/PatchPilot"'),
     ("already runs under your Windows account", "already runs under your account on this PC", None),
     ("Everyone else gets no answer (Windows Firewall).", "Everyone else gets no answer at all.", None),
-    ("but a port scan can see an open port. Choose Edit to make it silent.", "but a port scan can see an open port.", None),
+    ("<strong>The Windows Firewall rules are for an older list.</strong>", "<strong>The firewall rule is for an older list.</strong>", None),
+    ("but a port scan can see an open port. Choose Edit to make it silent.", "but a port scan can see an open port. Choose Edit to make it silent.", "but a port scan can see an open port."),
     ("<li>If Windows asks about the firewall, allow private networks. If a device",
      "<li>If this PC has a firewall, such as ufw or firewalld, allow the port from the address above there. If a device",
      "<li>If macOS asks whether PatchPilot may accept incoming connections, choose Allow. If a device"),
     ('<label class="checkbox-label"><input id="nw_silent" type="checkbox" checked /><span>Give everyone else no answer at all, so a port scan finds nothing. '
      'This sets Windows Firewall rules; Windows asks for administrator approval.</span></label>',
-     '<input id="nw_silent" type="checkbox" class="hidden" /><p class="row-sub" style="margin:0;">Everyone else gets no answer at all, so a port scan finds nothing. '
-     'If this PC has a firewall, allow the port there too.</p>',
+     '<label class="checkbox-label"><input id="nw_silent" type="checkbox" checked /><span>Give everyone else no answer at all, so a port scan finds nothing. '
+     "This adds a firewall rule; your system asks for an administrator's password.</span></label>",
      '<input id="nw_silent" type="checkbox" class="hidden" /><p class="row-sub" style="margin:0;">Everyone else is dropped without a word. A port scan can still see that a port is open.</p>'),
     ("Answer Windows…", "Answer the question…", None),
     ("to the trusted certificates of your Windows account.", "to the trusted certificates of this PC.", "to the trusted certificates in your keychain."),

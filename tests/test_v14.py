@@ -168,10 +168,10 @@ def test_dropped_without_a_byte(ctrl, monkeypatch):
     ctrl.set_network(True, ["10.0.0.8"])
     monkeypatch.setattr(ctrl.srv.gate, "welcome", lambda conn, ip: False)
     for _ in range(3):
-        with socket.create_connection(("127.0.0.1", ctrl.srv.port), timeout=5) as s:
-            try: got = s.recv(100)
-            except ConnectionError: got = b""
-            assert got == b""
+        try:
+            with socket.create_connection(("127.0.0.1", ctrl.srv.port), timeout=5) as s: got = s.recv(100)
+        except ConnectionError: got = b""      # on Linux it can already happen while connecting
+        assert got == b""
     assert sum("ignored a connection from 127.0.0.1" in l["text"] for l in ctrl.logbuf) == 1
 
 

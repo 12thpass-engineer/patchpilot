@@ -158,6 +158,7 @@ def run_desktop():
                 min_size=(840, 540),
                 background_color=bg,
             )
+            if os.name != "nt": unix.adopt(win)
             CloseGuard(ctrl, win)
             ctrl.pick_folder = folder_picker(win)
             webview.start(**(unix.window_options() if os.name != "nt" else {}))
@@ -440,6 +441,7 @@ def smoke():
         new_srv = ui_server.serve_ui_in_thread(new)
         ui_server.wait_ui_ready(new_srv, timeout=10)
         win = webview.create_window("PatchPilot", new_srv.url, width=960, height=640)
+        if os.name != "nt": unix.adopt(win)
         guard = CloseGuard(ctrl, win)
         new.pick_folder = ctrl.pick_folder = folder_picker(win)
         wv_done = threading.Event()

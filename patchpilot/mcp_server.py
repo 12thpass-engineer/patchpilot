@@ -489,11 +489,7 @@ class Gate:
     def __init__(self, v, host, port, allow):
         self.v, self.allow, self.told, self.open = v, [ipaddress.ip_network(a) for a in allow], {}, True
         self.sock, self.thread = socket.socket(), None
-        if os.name != "nt":
-            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            if host == "0.0.0.0":
-                from . import unix
-                unix.silence(self.sock, port, allow)
+        if os.name != "nt": self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try: self.sock.bind((host, port)); self.sock.listen(128); self.sock.settimeout(0.5)
         except OSError: self.sock.close(); raise
 
