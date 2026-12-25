@@ -2,6 +2,7 @@
 Searching for updates works over SSH. Installing does not: Windows refuses it for remote logins, so the installation runs in a one-time
 scheduled task under the SYSTEM account, and PatchPilot follows its progress."""
 import base64, json, re
+from . import sorting
 
 MAX_LINE = 8000          # cmd.exe, the default shell of Windows' SSH server, accepts 8191 characters
 _PRE = "$ProgressPreference='SilentlyContinue';try{[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false}catch{};"
@@ -30,26 +31,31 @@ patched=$(if($h){E $h.Date});winget=[bool](Get-Command winget -ErrorAction Silen
 
 SEARCH = _EPOCH + r"""$ErrorActionPreference='Stop'
 $r=(New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
-@{code=$r.ResultCode;updates=@(foreach($u in $r.Updates){@{title=$u.Title;kb=@($u.KBArticleIDs|ForEach-Object{"$_"});severity="$($u.MsrcSeverity)"
+@{code=$r.ResultCode;updates=@(foreach($u in $r.Updates){@{title=$u.Title;id=$u.Identity.UpdateID;driver=$u.Type -eq 2;kb=@($u.KBArticleIDs|ForEach-Object{"$_"});severity="$($u.MsrcSeverity)"
 date=(E $u.LastDeploymentChangeTime);cats=@($u.Categories|ForEach-Object{$_.CategoryID});cve=@($u.CveIDs|ForEach-Object{"$_"});optional=[bool]$u.BrowseOnly}})}|ConvertTo-Json -Depth 4 -Compress"""
 
 SERVICES = "@{services=@(Get-Service|Where-Object{$_.Status -eq 'Running'}|ForEach-Object{$_.DisplayName}|Sort-Object -Unique)}|ConvertTo-Json -Compress"
 # Only the public winget source: the Microsoft Store source would need its terms accepted
 WINGET = "winget upgrade --source winget --disable-interactivity --include-unknown;'@@exit '+$LASTEXITCODE"
 WINGET_PATCH = "winget upgrade --all --source winget --silent --accept-package-agreements --disable-interactivity;exit $LASTEXITCODE"
+WINGET_SOME = ("$r=0;foreach($i in %s){winget upgrade --id $i --exact --source winget --silent --accept-package-agreements --disable-interactivity;"
+               "if($LASTEXITCODE){$r=$LASTEXITCODE}};exit $r")
 WINGET_NOTHING = {0, -1978335189, -1978335212, 2316632107, 2316632084}       # worked / nothing to upgrade / nothing found
 REBOOT = 'shutdown /r /t 5 /c "PatchPilot restart"'
+UPTIME = "[int]((Get-Date)-(Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds"
+MAX_PICK = 50                                                                   # more would not fit into the command line
 
-_INSTALL_INNER = r"""$f='@F@';function J($o){$o|ConvertTo-Json -Compress -Depth 4|Set-Content -Encoding UTF8 $f}
+# @I@: the chosen updates (start of their ids), or nothing for all of them
+_INSTALL_INNER = r"""$f='@F@';$w='@I@';function J($o){$o|ConvertTo-Json -Compress -Depth 4|Set-Content -Encoding UTF8 $f}
 try{$s=New-Object -ComObject Microsoft.Update.Session;$r=$s.CreateUpdateSearcher().Search('IsInstalled=0 and IsHidden=0')
 $c=New-Object -ComObject Microsoft.Update.UpdateColl
-foreach($u in $r.Updates){if($u.BrowseOnly -or $u.InstallationBehavior.CanRequestUserInput){continue};if(!$u.EulaAccepted){$u.AcceptEula()};[void]$c.Add($u)}
+foreach($u in $r.Updates){if($u.BrowseOnly -or $u.InstallationBehavior.CanRequestUserInput -or ($w -and !$w.Contains($u.Identity.UpdateID.Substring(0,8)))){continue};if(!$u.EulaAccepted){$u.AcceptEula()};[void]$c.Add($u)}
 if(!$c.Count){J @{done=1;code=2;items=@()};exit}
 J @{stage="Downloading $($c.Count) update(s)"};$d=$s.CreateUpdateDownloader();$d.Updates=$c;[void]$d.Download()
 J @{stage="Installing $($c.Count) update(s)"};$i=$s.CreateUpdateInstaller();$i.Updates=$c;$x=$i.Install()
 J @{done=1;code=$x.ResultCode;reboot=$x.RebootRequired;items=@(for($k=0;$k -lt $c.Count;$k++){$z=$x.GetUpdateResult($k);"$(if($z.ResultCode -in 2,3){'ok    '}else{'FAILED'}) $($c.Item($k).Title) $(if($z.HResult){'0x{0:X8}' -f $z.HResult})"})}
 }catch{J @{done=1;error="$_"}}"""
-INSTALL = r"""$ErrorActionPreference='Stop';$g=[guid]::NewGuid().ToString('N');$f="$env:SystemRoot\Temp\patchpilot-$g.json";$n="PatchPilot updates $g"
+_INSTALL = r"""$ErrorActionPreference='Stop';$g=[guid]::NewGuid().ToString('N');$f="$env:SystemRoot\Temp\patchpilot-$g.json";$n="PatchPilot updates $g"
 $e=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(@'
 """ + _INSTALL_INNER + r"""
 '@.Replace('@F@',$f)))
@@ -61,6 +67,20 @@ if($j.done){$j.items;if($j.error){"error: $($j.error)"}else{if($j.reboot){'A res
 if($j.stage -and $j.stage -ne $l){$l=$j.stage;$l}else{[Console]::Out.Write(' ')}
 if((Get-ScheduledTask $n).State -eq 'Running'){$idle=0}elseif(++$idle -gt 5){'error: the update task ended without a result';break}}
 }finally{Unregister-ScheduledTask $n -Confirm:$false -ErrorAction SilentlyContinue;Remove-Item $f -ErrorAction SilentlyContinue};exit $x"""
+
+
+def install(ids=()):
+    """The script that installs updates: these ones, or without ids everything that is offered."""
+    if bad := [i for i in ids if not re.fullmatch(r"[0-9A-Fa-f]{8}", i)]: raise ValueError(f"unexpected update id {bad[0]!r}")
+    return _INSTALL.replace("@I@", ",".join(ids[:MAX_PICK]))
+
+
+INSTALL = install()
+
+
+def winget_some(ids):
+    if bad := [i for i in ids if not re.fullmatch(r"[\w.+-]{2,120}", i)]: raise ValueError(f"unexpected program id {bad[0]!r}")
+    return WINGET_SOME % ",".join(f"'{i}'" for i in ids)
 
 
 def adopt_key(pub):
@@ -97,7 +117,7 @@ def parse_facts(out):
             "access": {"level": "root" if d["admin"] else "user", "user": d["user"].split("\\")[-1]}}
 
 
-_SECURITY, _DEFINITIONS = "0fa1201d-4330-4fa8-8ae9-b877473b6441", "e0789628-ce08-4437-be74-2495b842f43b"
+_SECURITY = "0fa1201d-4330-4fa8-8ae9-b877473b6441"
 
 
 def parse_updates(out):
@@ -106,10 +126,9 @@ def parse_updates(out):
     for u in d.get("updates") or []:
         kb = ", ".join(f"KB{k}" for k in u.get("kb") or [])
         name = re.sub(r"\s*\(KB\d+\)", "", u["title"]).strip()
-        cats = {str(c).lower() for c in u.get("cats") or []}
-        up.append({"pkg": name, "old": "", "new": kb or "new", "released": u.get("date"), "src": "system",
-                   "security": bool(u.get("severity")) or _SECURITY in cats, **({"note": "Optional: not installed by PatchPilot"} if u.get("optional") else
-                                                                                {"note": "Virus definitions"} if _DEFINITIONS in cats else {})})
+        cat = sorting.windows([str(c).lower() for c in u.get("cats") or []], u.get("severity"), bool(u.get("driver")), bool(u.get("optional")))
+        up.append({"pkg": name, "old": "", "new": kb or "new", "released": u.get("date"), "src": "system", "cat": cat, "security": cat == "security",
+                   "uid": str(u.get("id") or "")[:8], **({"optional": True, "note": "Optional: not installed by PatchPilot"} if u.get("optional") else {})})
         if u.get("cve"): cves[name] = u["cve"]
     return up, cves, "" if d.get("code") == 2 else f"Windows Update finished its search with code {d.get('code')}, so the list may be incomplete"
 

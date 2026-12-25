@@ -87,11 +87,9 @@ def test_interrupted_patch_is_failed_after_unlock(tmp_path):
 
 
 def test_ai_app_scope_never_widens_by_mistake(ctrl):
-    for hosts in ([], ["nope"], "box, nope", ","):
-        with pytest.raises(VaultError): ctrl.create_agent({"tool": "Antigravity", "hosts": hosts})
-    assert not ctrl.v.data["agents"]
-    ctrl.create_agent({"tool": "Antigravity", "hosts": ["box"]})
-    assert [a["hosts"] for a in ctrl.v.data["agents"].values()] == [["box"]]
+    for hosts in ([], ["nope"], ["box", "nope"], "box", "", None):
+        with pytest.raises(VaultError): ctrl._scope(hosts)
+    assert ctrl._scope(["box"]) == ["box"] and ctrl._scope("*") == "*"
 
 
 def test_autolock_waits_for_a_running_patch(ctrl):

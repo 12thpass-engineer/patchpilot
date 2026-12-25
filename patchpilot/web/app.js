@@ -5,7 +5,7 @@
 
   const ui = {
     state: null,
-    view: "home",            // home | machines | machine-detail | approvals | ai | snapshots | settings
+    view: "home",            // home | updates | machines | machine-detail | approvals | ai | schedule | snapshots | settings
     selectedHost: null,
     detailTab: "updates",    // updates | installed | checks | safety
     stack: [],               // where "Back" goes: [{view, host, tab, scroll}]
@@ -23,6 +23,13 @@
     showApprovalHistory: false,
     approvedHere: new Set(), // requests approved in this session keep showing their result
     knownPending: null,      // ids already seen, so only new AI requests announce themselves
+    knownCalls: null,        // the same for AI apps that say hello, and for schedules they propose
+    updCat: "",              // Updates page: category, kind of machine, view, machines that are not ticked
+    updType: "all",
+    updView: "machines",     // machines | updates
+    updSkip: new Set(),
+    openRuns: new Set(),     // Schedule page: runs whose machines are shown
+    panels: new Set(),       // dialogs and pages that follow the state by themselves (connectPanel)
     selectedSnaps: new Set(),
     snapDays: 7,
     settingsTab: "vault",    // vault | memory | audit
@@ -136,6 +143,7 @@
     undo: '<path d="M4 9.500h10.500a5 5 0 0 1 0 10H9"/><path d="M8 5.500 4 9.500l4 4"/>',
     terminal: '<rect x="3" y="4.500" width="18" height="15" rx="2"/><path d="m7 9.500 3 2.500-3 2.500M12.500 15H17"/>',
     box: '<path d="M4 8.500 6 4h12l2 4.500V20H4z"/><path d="M4 8.500h16M12 12v4.500M9.800 14.500 12 16.700l2.200-2.200"/>',
+    calendar: '<rect x="3.500" y="5" width="17" height="15.500" rx="2"/><path d="M3.500 10h17M8 3v4M16 3v4"/>',
     eye: '<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.800"/>',
     eyeOff: '<path d="M4 4l16 16M9.500 5.800A9.500 9.500 0 0 1 12 5.500c6 0 9.500 6.500 9.500 6.500a17 17 0 0 1-2.900 3.600M6.200 7.700A16.500 16.500 0 0 0 2.500 12S6 18.500 12 18.500a9.600 9.600 0 0 0 4-.9"/>',
   };
@@ -191,6 +199,10 @@
     return d.toLocaleString(undefined, { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
   }
 
+  // "Sun, 28 Dec, 03:00"
+  const fmtWhen = (epoch) => new Date(Number(epoch) * 1000).toLocaleString(undefined, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const fmtTime = (epoch) => new Date(Number(epoch) * 1000).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+
   function fmtMins(secs) {
     const s = Math.max(0, Number(secs || 0));
     if (s <= 0) return "Expired";
@@ -217,8 +229,10 @@
   }, 1000);
 
   // Plain-language next step for the errors people actually meet.
+  const LOCKED_TEXT = "Another program on this machine is using the package manager, for example its own automatic updates. Try again when it is done.";
   function explain(msg) {
     const m = String(msg || "").toLowerCase();
+    if (/could not get lock|system management is locked/.test(m)) return LOCKED_TEXT;
     if (m.includes("host key changed")) return "This machine's identity key is different from the one PatchPilot saved. If you reinstalled it, remove it here and add it again. If you did not, another device may be using its address.";
     if (m.includes("authentication") || m.includes("permission denied") || m.includes("401")) return "The machine refused the login. Check the user name and the password or key.";
     if (m.includes("getaddrinfo") || m.includes("name or service")) return "That name was not found on your network. Try the IP address instead.";
@@ -294,7 +308,7 @@
   const requestFor = (name, action) =>
     (ui.state?.pending || []).find((p) => p.host === name && p.action === action && (p.status === "pending" || p.status === "running"));
 
-  const WORKING = { patch: "Patching", reboot: "Rebooting", command: "Running a command" };
+  const WORKING = { patch: "Patching", reboot: "Rebooting", command: "Running a command", plan: "Planned work" };
   function hostJob(h) {
     if (h.job) return h.job;
     const p = (ui.state?.pending || []).find((x) => x.host === h.name && x.status === "running");
@@ -305,13 +319,15 @@
 
   // Problems with the system's own update check: then "no updates" would be a guess
   const unsure = (h) => (h.last_scan?.problems || []).some((p) => p.src === "system");
+  const isOff = (h) => Boolean(h.scan_error?.off);            // a container somebody turned off: no failure, but nothing is known either
   const needsAttention = (h) => {
     const c = hostCounts(h);
-    return Boolean(c.sec || c.reboot || h.scan_error || unsure(h));
+    return !isOff(h) && Boolean(c.sec || c.reboot || h.scan_error || unsure(h));
   };
 
   // What a failed update check usually means, in front of the machine's own words
   function explainProblem(msg) {
+    if (/could not get lock|system management is locked/i.test(msg)) return LOCKED_TEXT;
     if (/enterprise\.proxmox\.com|enterprise\.proxmox/.test(msg)) return "This Proxmox uses the subscription package source without a subscription. Switch it to the no-subscription source to get all updates.";
     if (/resolv|timed out|unable to connect|could not connect|Operation not permitted|unexpected end of file|Failed to (download|send)|unreachable/i.test(msg)) return "This machine could not reach its update server.";
     if (/not signed|NO_PUBKEY|expired/i.test(msg)) return "A package source on this machine has a missing or expired signing key.";
@@ -324,7 +340,23 @@
     flatpak: "Flatpak apps", winget: "Windows apps", fwupd: "Device firmware", npm: "Global npm packages", pip: "Python packages",
   };
   const srcOf = (u) => u.src || "system";
-  const patchable = (h) => (h.last_scan?.updates || []).filter((u) => (h.patch_parts || []).includes(srcOf(u)));
+  // What PatchPilot can install here: not the optional ones, and container images only where Compose can fetch them
+  const patchable = (h) => {
+    const composed = new Set((h.last_scan?.containers || []).filter((c) => c.compose).map((c) => c.image));
+    return (h.last_scan?.updates || []).filter((u) => (h.patch_parts || []).includes(srcOf(u)) && !u.optional && !u.held && (srcOf(u) !== "docker" || composed.has(u.pkg)));
+  };
+
+  // What updates are for. The server names the categories and their order.
+  const CATS = () => ui.state?.update_cats || [];
+  const catOf = (u) => u.cat || (u.security ? "security" : "unsorted");
+  const catInfo = (id) => CATS().find((c) => c.id === id) || { id, title: id, text: "", one: "update", many: "updates" };
+  const catRank = (u) => CATS().findIndex((c) => c.id === catOf(u));
+  const catPill = (id) => `<span class="pill ${{ security: "pill-bad", release: "pill-warn" }[id] || "pill-neutral"}">${esc(catInfo(id).title)}</span>`;
+  const catCounts = (list) => CATS().map((c) => [c, list.filter((u) => catOf(u) === c.id).length]).filter(([, n]) => n);
+  const countText = (list) => catCounts(list).map(([c, n]) => `${n} ${n === 1 ? c.one : c.many}`).join(", ") || "no updates";
+  // Who sorted it, where the system itself did not say
+  const sortedBy = (u) => (u.cat_by ? ` · sorted by ${u.cat_by === "you" ? "you" : esc(u.cat_by)}${u.why ? `: ${esc(u.why)}` : ""}` : "");
+  const sortKey = (h, u) => `${srcOf(u) === "system" ? h.kind : srcOf(u)}|${u.source || u.pkg}|${u.new}`;      // as in sorting.py
   const typeTitle = (label) => (ui.state?.types || []).find((t) => t.id === label)?.title || String(label || "").replace(/^./, (c) => c.toUpperCase());
 
   // When software on the machine was last updated: by PatchPilot, or as the machine itself remembers it
@@ -337,7 +369,7 @@
   function describeHost(h) {
     const c = hostCounts(h);
     const parts = [];
-    if (h.scan_error) parts.push("Last scan failed");
+    if (h.scan_error) parts.push(isOff(h) ? "Turned off" : "Last scan failed");
     if (c.sec) parts.push(plural(c.sec, "security update"));
     if (c.vulns) parts.push(plural(c.vulns, "known vulnerability", "known vulnerabilities"));
     if (c.reboot) parts.push("Reboot needed");
@@ -347,10 +379,12 @@
 
   // Worst news first. A machine that was never scanned, or whose scan failed, is never shown as fine.
   function statusOf(list) {
-    const cs = list.map(hostCounts);
+    const off = list.filter(isOff).length;
+    if (off === list.length && off) return { dot: "dot-muted", html: `<span class="small muted nowrap">${off > 1 ? `${off} turned off` : "Turned off"}</span>` };
+    const cs = list.filter((h) => !isOff(h)).map(hostCounts);
     const sum = (k) => cs.reduce((n, c) => n + Number(c[k]), 0);
     const job = list.map(hostJob).find(Boolean);
-    const failed = list.filter((h) => h.scan_error).length;
+    const failed = list.filter((h) => h.scan_error && !isOff(h)).length;
     const unscanned = list.filter((h) => !h.last_scan && !h.scan_error).length;
     const sec = sum("sec"), upd = sum("updates"), reboot = cs.some((c) => c.reboot);
     const text = (t) => `<span class="small muted nowrap">${t}</span>`;
@@ -433,7 +467,7 @@
     const t = nowSec();
     for (const p of nextState.pending || []) p.expAt = t + p.expires_in;
     ui.state = nextState;
-    if (!nextState.locked) announceRequests();
+    if (!nextState.locked) { announceRequests(); announceCalls(); }
 
     // Sync theme immediately
     const th = nextState.theme === "light" ? "light" : "dark";
@@ -452,8 +486,9 @@
 
     if (prevLocked === false && nextState.locked === true) {
       closeModal();
-      Object.assign(ui, { selectedHost: null, view: "home", stack: [], knownPending: null, moreMenuOpen: false, lastViewKey: "", lastRenderHash: "" });
+      Object.assign(ui, { selectedHost: null, view: "home", stack: [], knownPending: null, knownCalls: null, moreMenuOpen: false, lastViewKey: "", lastRenderHash: "" });
       ui.selectedHosts.clear();
+      ui.updSkip.clear();
       ui.notesDrafts.clear();
       $("viewRoot").innerHTML = "";
       $("toasts").innerHTML = "";
@@ -461,6 +496,7 @@
 
     renderChrome();
     renderScreen();
+    if (!nextState.locked) for (const p of [...ui.panels]) if (p.box.isConnected) p.refresh(); else ui.panels.delete(p);
   }
 
   // Background jobs report through the log, which is closed by default: bring failures to the user.
@@ -478,7 +514,7 @@
   function announceRequests() {
     const open = openRequests();
     if (ui.knownPending) {
-      const fresh = open.filter((p) => !ui.knownPending.has(p.id) && p.by !== "you");
+      const fresh = open.filter((p) => !ui.knownPending.has(p.id) && p.by !== "you" && !p.by.startsWith("Schedule "));      // a schedule approves its own
       if (fresh.length && ui.view !== "approvals") {
         const p = fresh[0];
         toast(
@@ -489,6 +525,21 @@
       }
     }
     ui.knownPending = new Set((ui.state.pending || []).map((p) => p.id));
+  }
+
+  // An AI app says hello with an invitation, or proposes a schedule. Not announced where the user is already looking at it.
+  const callers = () => (ui.state?.invites || []).filter((i) => i.hello);
+  const proposals = () => (ui.state?.schedules || []).filter((s) => s.proposed);
+  const callerName = (i) => i.hello.app || i.hello.program.replace(/\.exe$/, "") || "An AI app";
+  function announceCalls() {
+    const now = [...callers().map((i) => `h:${i.id}`), ...proposals().map((s) => `s:${s.id}`)];
+    if (ui.knownCalls) {
+      const fresh = now.filter((x) => !ui.knownCalls.has(x));
+      const i = callers().find((x) => fresh.includes(`h:${x.id}`)), s = proposals().find((x) => fresh.includes(`s:${x.id}`));
+      if (i && ![...ui.panels].some((p) => p.box.isConnected)) toast(`${callerName(i)} says hello and waits for you.`, "ok", { label: "Review", run: () => openHello(i.id) });
+      if (s && ui.view !== "schedule") toast(`${s.by} proposes a schedule: ${s.name}.`, "ok", { label: "Review", run: () => go("schedule") });
+    }
+    ui.knownCalls = new Set(now);
   }
 
   async function pollState() {
@@ -561,7 +612,7 @@
 
   function backLabel() {
     const p = ui.stack.at(-1);
-    return p?.host || { home: "Home", approvals: "Approvals" }[p?.view] || "Machines";
+    return p?.host || { home: "Home", approvals: "Approvals", updates: "Updates", schedule: "Schedule" }[p?.view] || "Machines";
   }
 
   // ---------- Render Chrome (Sidebar, MCP pill, Busy state) ----------
@@ -596,6 +647,11 @@
 
     // Badges
     $("badgeMachines").textContent = String((st.hosts || []).length);
+    const badge = (id, n, label) => { const b = $(id); b.textContent = String(n); b.setAttribute("aria-label", label); b.classList.toggle("hidden", !n); };
+    const sec = (st.hosts || []).reduce((n, h) => n + hostCounts(h).sec, 0);
+    badge("badgeUpdates", sec, plural(sec, "security update"));
+    badge("badgeAi", callers().length, `${callers().length} waiting for you`);
+    badge("badgeSchedule", proposals().length, `${proposals().length} proposed`);
     const pendingN = openRequests().length;
     const ab = $("badgeApprovals");
     ab.textContent = String(pendingN);
@@ -656,8 +712,8 @@
 
   // ---------- Render Screens ----------
   const VIEWS = {
-    home: viewHome, machines: viewMachines, "machine-detail": viewMachineDetail, approvals: viewApprovals,
-    ai: viewAi, snapshots: viewSnapshots, settings: viewSettings,
+    home: viewHome, updates: viewUpdates, machines: viewMachines, "machine-detail": viewMachineDetail, approvals: viewApprovals,
+    ai: viewAi, schedule: viewSchedule, snapshots: viewSnapshots, settings: viewSettings,
   };
 
   function renderScreen(force = false) {
@@ -675,8 +731,9 @@
     const hash = JSON.stringify([
       ui.view, ui.selectedHost, ui.detailTab, ui.machineFilter, ui.machineSearch, [...ui.expandedParents], [...ui.selectedHosts], [...ui.closedSections],
       [...ui.expandedCmds], [...ui.expandedOutputs], [...ui.expandedVulns], [...ui.notesDrafts], ui.showApprovalHistory, [...ui.approvedHere],
-      [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length,
+      [...ui.selectedSnaps], ui.snapDays, ui.settingsTab, ui.showAllAudit, ui.moreMenuOpen, ui.stack.length, ui.updCat, ui.updType, ui.updView, [...ui.updSkip], [...ui.openRuns],
       steady, st.hosts, st.groups, st.group_by, st.split_view, st.agents, st.alerts, st.memory, st.audit, st.snapshots, st.snap_status, st.theme, st.autolock, st.mcp_keep, st.mcp, st.busy, st.folders, st.vault_path, st.log_path,
+      st.invites, st.schedules, st.runs, st.plans_now,
     ]);
     if (!force && hash === ui.lastRenderHash) return;
     ui.lastRenderHash = hash;
@@ -698,7 +755,8 @@
   // ---------- Lock screen ----------
   function renderAuthScreen() {
     const el = $("authLayer");
-    const mode = ui.state.mcp_open ? "unlock-mcp" : "unlock";
+    const open = ui.state.mcp_open || ui.state.plans_next || ui.state.plans_now;      // the vault is still open behind this window
+    const mode = `unlock${ui.state.mcp_open ? "-mcp" : ""}${ui.state.plans_next || ui.state.plans_now ? "-plans" : ""}`;
     if (el.dataset.mode === mode) return;
     el.dataset.mode = mode;
     const idleLock = el.dataset.wasOpen === "1" && !ui.lockedByUser && ui.state.autolock > 0;
@@ -719,17 +777,23 @@
             <label class="field-label" for="pw1">Master passphrase</label>
             <input id="pw1" type="password" class="input" autocomplete="off" />
           </div>
-          <p class="row-sub">${mode === "unlock-mcp"
-            ? `Only this window is locked. AI apps can keep using the MCP server ${ui.state.mcp_until ? `until ${fmtDateTime(ui.state.mcp_until)}` : "until PatchPilot is closed"}.`
-            : "While the vault is locked, AI tools cannot scan or patch anything."}</p>
+          <div class="row-sub form-stack" style="gap:4px;">
+            ${open ? `<div>Only this window is locked.</div>` : `<div>While the vault is locked, AI tools cannot scan or patch anything.</div>`}
+            ${ui.state.mcp_open ? `<div>AI apps can keep using the MCP server ${ui.state.mcp_until ? `until ${fmtDateTime(ui.state.mcp_until)}` : "until PatchPilot is closed"}.</div>` : open ? `<div>AI apps are locked out.</div>` : ""}
+            ${ui.state.plans_now ? `<div>Planned work is going on right now.</div>` : ui.state.plans_next ? `<div>Planned updates still run. Next: ${fmtWhen(ui.state.plans_next)}.</div>` : ""}
+          </div>
           <div id="authErr" class="err-text" role="alert"></div>
-          <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">${mode === "unlock-mcp" ? "Unlock" : "Unlock vault"}</button>
-          ${mode === "unlock-mcp" ? `<button id="authLockMcp" type="button" class="ghost-btn" style="width:100%;">Lock the MCP server too</button>` : ""}
+          <button id="authSubmit" type="submit" class="btn-acc" style="width:100%;">${open ? "Unlock" : "Unlock vault"}</button>
+          ${open ? `<button id="authLockMcp" type="button" class="ghost-btn" style="width:100%;">Lock everything</button>` : ""}
         </form>
       </div>
     `;
 
-    $("authLockMcp")?.addEventListener("click", (e) => attempt(() => withBusy(e.currentTarget, "Locking…", () => api("POST", "/api/vault/lock", { everything: true }))));
+    $("authLockMcp")?.addEventListener("click", (e) => {
+      const btn = e.currentTarget, run = () => withBusy(btn, "Locking…", () => api("POST", "/api/vault/lock", { everything: true }));
+      if (!ui.state.plans_now && !ui.state.plans_next) { attempt(run); return; }
+      openConfirm("Lock everything?", ui.state.plans_now ? "Planned work is going on right now. Locking cuts the connection in the middle of it. That can leave updates half installed." : "Planned updates do not run until you unlock PatchPilot again.", "Lock everything", true, run);
+    });
     const pw1El = $("pw1");
     const err = $("authErr");
     pw1El.focus();
@@ -826,6 +890,9 @@
     return Object.fromEntries(PLACES.map(([id], i) => [id, found[i]]));
   }
   const usePlaces = (prefix, values) => PLACES.forEach(([id, , note]) => { $(`${prefix}_${id}`).value = values[id]; fieldError(`${prefix}_${id}`, ""); $(`${prefix}_${id}_note`).textContent = note; });
+  const OWN_FOLDERS = `
+    <div class="caution-box"><strong>The standard folders no longer apply then.</strong> PatchPilot looks for its files only where you put them, and remembers that on this PC. After a new Windows, on another PC, or when a folder moves or its drive gets another letter, you have to show PatchPilot the right folder again.</div>`;
+  const ownVault = () => Boolean(ui.state?.folders && ui.state.standard_folders && ui.state.folders.vault !== ui.state.standard_folders.vault);
 
   // ---------- Welcome guide ----------
   // Opens by itself on a PC without a vault: four pages explain PatchPilot, four set it up. The first four can be read again from Settings.
@@ -836,7 +903,7 @@
     { id: "apps", name: "AI apps", learn: true },
     { id: "start", name: "New or import" },
     { id: "protect", name: "Passphrase" },
-    { id: "connect", name: "First AI app" },
+    { id: "connect", name: "Use AI apps" },
     { id: "ready", name: "Ready" },
   ];
   const guideAt = (id) => GUIDE.findIndex((s) => s.id === id);
@@ -963,27 +1030,34 @@
       lead: "You can do all of this in this window. Most of it also works from your AI app, as far as you allow it.",
       body: () => `
         <div class="tiles two">
-          ${tile("search", "Finds updates", "For the system, containers, apps and firmware, with the date each one came out.")}
+          ${tile("search", "Finds and sorts updates", "For the system, containers, apps and firmware: security, fixes, features and more.")}
           ${tile("alert", "Shows what is urgent", "Security updates, known vulnerabilities and restarts that are still due.")}
-          ${tile("download", "Installs when you say so", "One machine or many, at once or after your approval.")}
+          ${tile("download", "Installs when you say so", "One machine or many, everything or only some kinds of updates.")}
+          ${tile("calendar", "Plans ahead", "Updates and restarts at night or at the weekend, by themselves.")}
           ${tile("undo", "Leaves a way back", "Proxmox containers get a snapshot before an update.")}
           ${tile("hypervisor", "Knows many systems", "Linux, Windows, Proxmox, Docker, OpenWrt, OPNsense, MikroTik and more.")}
-          ${tile("terminal", "Shows the work live", "Who does what on which machine, simple or as a terminal.")}
           ${tile("lock", "Guards your logins", "An encrypted vault, with separate locks for this window and the MCP server.")}
           ${tile("box", "Moves with you", "One encrypted backup file takes everything to another PC.")}
         </div>`,
     },
     apps: {
       title: "Working with AI apps",
-      lead: "Any app that supports MCP can use PatchPilot. Each one gets its own token, which you can limit or revoke at any time.",
+      lead: "Any app that supports MCP can use PatchPilot. Each one gets its own token, which only works for that one app and which you can revoke at any time.",
       body: () => `
         ${guideBlock("How to connect one", facts([
-          ["Claude Code", "Paste one command into a terminal."],
+          ["Claude Code", "Paste one text into a chat. It sets itself up."],
+          ["Antigravity", "Paste one text into a chat. It sets itself up."],
           ["Claude desktop app", "Paste a few lines into its settings."],
-          ["Antigravity", "Paste a few lines into its settings."],
           ["Another MCP client", "Give it PatchPilot's address and the token."],
           ["Claude on phone or web", "Not possible: it connects from the internet, and PatchPilot is only in your network."],
         ]))}
+        ${guideBlock("How PatchPilot knows it is the right app", `
+          <ol class="tiles three plain">
+            ${[["It says hello", "The app connects with an invitation that works once, and brings a secret key of its own."],
+              ["You confirm it", "You see which program it is, give it a name and decide what it may do."],
+              ["Only this app gets in", "Its token works only together with its own key and only from there. A leaked token is useless."]]
+              .map(([t, d], i) => `<li class="tile"><span class="guide-num" aria-hidden="true">${i + 1}</span><div class="row-text"><div class="row-title">${t}</div><div class="row-sub">${d}</div></div></li>`).join("")}
+          </ol>`)}
         ${guideBlock("What it may do is up to you", `
           <div class="tiles three plain">
             ${[["Look only", "Sees machines, updates and snapshots. Changes nothing."],
@@ -1030,6 +1104,7 @@
               <button type="button" id="gd_custom" class="switch" role="switch" aria-checked="${g.custom}" aria-labelledby="gd_customLabel" aria-controls="gd_placeBox"><span class="track" aria-hidden="true"></span><span class="switch-word">${g.custom ? "On" : "Off"}</span></button>
             </div>
             <div id="gd_placeBox" class="card-more form-stack ${g.custom ? "" : "hidden"}">
+              ${OWN_FOLDERS}
               ${placeFields("gd", g.places || std)}
               <div><button type="button" id="gd_std" class="btn sm">Use the standard folders</button></div>
             </div>
@@ -1130,38 +1205,39 @@
         const imported = g.start === "import";
         await withBusy(btn, imported ? "Importing…" : "Creating the vault…", () => (imported
           ? api("POST", "/api/backup/import", { file: g.file, password: g.filePw, mode: "replace", new_master: pw, folders })
-          : api("POST", "/api/vault/create", { passphrase: pw, folders })));
+          : api("POST", "/api/vault/create", { passphrase: pw, folders, mcp: false })));      // the next page asks about AI apps first
         Object.assign(g, { file: "", filePw: "" });
         $("authLayer").dataset.wasOpen = "1";
         guideGo("connect");
       },
     },
     connect: {
-      title: "Connect your first AI app",
-      lead: "Choose the app and what it may do, then paste the result into the app. You can also do this later under AI Access.",
-      next: () => "Skip for now",
-      quiet: true,
+      title: "Use PatchPilot with AI apps?",
+      lead: "Apps such as Claude or Antigravity can use PatchPilot as an MCP server: you ask them, they ask PatchPilot, and you stay in control. PatchPilot also works without them.",
+      next: () => (ui.state.mcp?.enabled ? "Skip for now" : "Continue"),
       body: () => `
-        <div class="card card-pad form-stack">${tokenFormHtml("guide")}</div>
-        <div id="gd_guard" class="caution-box hidden" role="alert">You have not copied the config yet, and it is shown only once.</div>`,
+        <div class="choice">
+          <label><input id="gd_mcp" type="checkbox" ${ui.state.mcp?.enabled ? "checked" : ""} /><span class="row-text"><span class="row-title">Yes, use PatchPilot as an MCP server</span><span class="row-sub">Each app gets in only after you have confirmed it. You can turn this off again under AI Access.</span></span></label>
+        </div>
+        <div id="gd_connect"></div>`,
       wire() {
-        const next = $("gd_next");
-        let warned = false;
-        const form = wireTokenForm("guide", () => {
-          next.textContent = "Continue";
-          next.className = form.copied() ? "btn-acc" : "btn";
-          if (form.copied()) $("gd_guard").classList.add("hidden");
-        });
-        this.leave = () => {
-          if (!form.created() || form.copied() || warned) return true;
-          warned = true;
-          $("gd_guard").classList.remove("hidden");
-          $("gd_guard").scrollIntoView({ block: "nearest" });
-          next.textContent = "Continue without copying";
-          return false;
+        const box = $("gd_mcp"), next = $("gd_next");
+        const show = () => {
+          const on = box.checked;
+          if (on) connectPanel("gd_connect", { onDone: () => { next.textContent = "Continue"; next.className = "btn-acc"; } });
+          else $("gd_connect").innerHTML = `<p class="row-sub">PatchPilot finds, installs and plans updates without AI apps, too. Only sorting updates whose system does not say what they are for needs one.</p>`;
+          next.textContent = on ? "Skip for now" : "Continue";
+          next.className = on ? "btn" : "btn-acc";
         };
+        box.addEventListener("change", () => attempt(async () => {
+          box.disabled = true;
+          try { await api("POST", "/api/mcp/enabled", { enabled: box.checked }); } catch (ex) { box.checked = !box.checked; throw ex; } finally { box.disabled = false; }
+          show();
+          box.focus();
+        }));
+        show();
       },
-      focus: "guide_tool",
+      focus: "gd_mcp",
     },
     ready: {
       title: "PatchPilot is ready",
@@ -1177,7 +1253,7 @@
         const apps = (st.agents || []).filter((a) => !a.expired).map((a) => a.name);
         return facts([
           ["Vault", `<span class="mono">${esc(st.vault_path)}</span>`],
-          ["MCP server", mcp.error ? `Did not start: ${esc(mcp.error)}` : mcp.running ? `Running at <span class="mono">${esc(mcp.url)}</span>` : "Starting…"],
+          ["MCP server", mcp.enabled === false ? "Off. Turn it on under AI Access when you want to use AI apps." : mcp.error ? `Did not start: ${esc(mcp.error)}` : mcp.running ? `Running at <span class="mono">${esc(mcp.url)}</span>` : "Starting…"],
           ["AI apps", apps.length ? `${esc(apps.join(", "))}${ui.guide.backup?.apps.length ? ". Those from your backup have to be connected again on this PC." : ""}` : "None yet. Connect one under AI Access."],
           ["Machines", n ? `${n} from your backup` : "None yet"],
         ]);
@@ -1188,7 +1264,8 @@
           <div id="gd_facts">${this.facts()}</div>
           ${guideBlock("Good to know", `
             <ul class="plain-list row-sub">
-              <li>Keep PatchPilot open while AI apps should be able to use it.</li>
+              ${ownVault() ? "<li>Your vault is in a folder of your own. Write it down: you need it after a new Windows, or to use this vault on another PC.</li>" : ""}
+              <li>Keep PatchPilot open while AI apps should be able to use it, and at the times you plan updates for.</li>
               <li>${lock ? `It locks after ${lock} minutes without use, and the MCP server locks with it. You can change both in Settings.` : "It does not lock by itself. You can change that in Settings."}</li>
               <li>This guide is in Settings if you want to read it again.</li>
             </ul>`)}`;
@@ -1226,6 +1303,7 @@
     const last = at === steps.length - 1;
     const next = p.next ? p.next() : g.read ? (last ? "Close" : "Continue") : g.step === "apps" ? "Set it up" : "Continue";
     const other = p.other || (g.read ? (last ? "" : "Close") : GUIDE[guideAt(g.step)].learn && g.step !== "apps" ? (st.vault_exists ? "Back to setup" : "Skip to setup") : "");
+    ui.panels.clear();
     const page = `
       <div class="guide-page ${g.back ? "back" : ""}">
         <header class="guide-head">
@@ -1312,6 +1390,11 @@
     el.querySelector(".h1").focus({ preventScroll: true });
   }
 
+  // Alerts that are not about one machine: what they are about, and the page to look at
+  const ABOUT = { token: ["AI app refused", "ai"], schedule: ["Schedule", "schedule"] };
+  const alertTitle = (a) => (a.host === "*" ? ABOUT[a.about]?.[0] || "Blocked request" : a.host);
+  const cap = (s) => String(s || "").replace(/^./, (c) => c.toUpperCase());
+
   // ---------- 1. HOME (Calm, Minimalist Overview) ----------
   function viewHome() {
     const hosts = ui.state.hosts || [];
@@ -1333,7 +1416,9 @@
       return true;
     });
 
-    const waiting = pending.length + notices.length;
+    const calls = callers(), offers = proposals();
+    const waiting = pending.length + notices.length + calls.length + offers.length;
+    const nextPlan = (ui.state.schedules || []).filter((s) => s.on && s.next).sort((a, b) => a.next - b.next)[0];
     const [headline, dotClass] =
       hosts.length === 0 ? ["Add your first machine", "dot-muted"]
       : needy.length ? [`${plural(needy.length, "machine")} ${needy.length === 1 ? "needs" : "need"} attention`, totalSec || needy.some((h) => h.scan_error) ? "dot-bad" : "dot-warn"]
@@ -1345,6 +1430,9 @@
     if (latestScan) facts.push(plural(totalSec, "security update"));
     facts.push(`${pending.length} waiting for approval`);
     if (unscanned) facts.push(`${unscanned} not scanned`);
+    const off = hosts.filter(isOff).length;
+    if (off) facts.push(`${off} turned off`);
+    if (nextPlan) facts.push(`next planned run ${fmtWhen(nextPlan.next)}`);
     const scanningAll = hosts.length > 0 && hosts.every((h) => h.job);
     const topHosts = hosts.filter((h) => !h.parent || !hostByName(h.parent));
     const shown = needy.slice(0, 6);
@@ -1389,6 +1477,30 @@
           </div>
         ` : `
           <div class="card" data-key="list">
+            ${calls.map((i) => `
+              <div class="list-row row-link" data-key="c:${esc(i.id)}">
+                <div class="row-main">
+                  ${dotHtml("dot-acc")}
+                  <button class="row-open" onclick="PP.openHello(${jsArg(i.id)})">
+                    <span class="row-title">${esc(callerName(i))} says hello</span>
+                    <span class="row-sub">${esc(i.hello.place)}. Give it a name and choose what it may do.</span>
+                  </button>
+                </div>
+                <div class="row-right"><span class="btn sm" aria-hidden="true">Review</span></div>
+              </div>
+            `).join("")}
+            ${offers.map((s) => `
+              <div class="list-row row-link" data-key="o:${esc(s.id)}">
+                <div class="row-main">
+                  ${dotHtml("dot-acc")}
+                  <button class="row-open" onclick="PP.go('schedule')">
+                    <span class="row-title">${esc(s.by)} proposes a schedule: ${esc(s.name)}</span>
+                    <span class="row-sub">${esc(cap(s.when_text))}: ${esc(s.what_text)}</span>
+                  </button>
+                </div>
+                <div class="row-right"><span class="btn sm" aria-hidden="true">Review</span></div>
+              </div>
+            `).join("")}
             ${pending.slice(0, 5).map((p) => `
               <div class="list-row row-link" data-key="p:${esc(p.id)}">
                 <div class="row-main">
@@ -1420,11 +1532,12 @@
                 <div class="row-main">
                   ${dotHtml(a.level === "info" ? "dot-muted" : "dot-warn")}
                   <div class="row-text">
-                    <div class="row-title">${esc(a.host === "*" ? "Blocked request" : a.host)} <span class="small faint" style="font-weight:400;">${relSpan(a.t)}</span></div>
+                    <div class="row-title">${esc(alertTitle(a))} <span class="small faint" style="font-weight:400;">${relSpan(a.t)}</span></div>
                     <div class="row-sub">${esc(a.msg)}</div>
                   </div>
                 </div>
                 <div class="row-right">
+                  ${ABOUT[a.about] ? `<button class="btn sm" onclick="PP.go('${ABOUT[a.about][1]}')">Open</button>` : ""}
                   <button class="ghost-btn sm" onclick="PP.ackAlert(${a.idx})">Dismiss</button>
                 </div>
               </div>
@@ -1460,6 +1573,233 @@
           </div>
         </section>
       ` : ""}
+    `;
+  }
+
+  // ---------- 1b. UPDATES (everything that waits, by what it is for) ----------
+  // Which of these updates PatchPilot can install on their own on this machine
+  const installable = (h, list) => {
+    const can = patchable(h), mine = list.filter((u) => can.includes(u));
+    const rest = h.whole && can.some((u) => srcOf(u) === "system" && !mine.includes(u));      // all at once or not at all
+    return rest ? mine.filter((u) => srcOf(u) !== "system") : mine;
+  };
+  const someNames = (list, most = 4) => `${list.slice(0, most).join(", ")}${list.length > most ? ` and ${list.length - most} more` : ""}`;
+
+  // The machines behind the chosen category: [{h, ups, can}]
+  function updateRows() {
+    return (ui.state.hosts || []).filter((h) => ui.updType === "all" || CATEGORY_OF(h) === ui.updType)
+      .map((h) => ({ h, ups: (h.last_scan?.updates || []).filter((u) => catOf(u) === ui.updCat) })).filter((r) => r.ups.length)
+      .map((r) => ({ ...r, can: installable(r.h, r.ups) }));
+  }
+  const updateNames = () => updateRows().filter((r) => r.can.length && !ui.updSkip.has(r.h.name)).map((r) => r.h.name);
+
+  // AI apps that may sort updates. Without one this stays locked.
+  const sorters = () => (ui.state.mcp?.enabled === false ? [] : (ui.state.agents || []).filter((a) => !a.expired && a.perms.sort));
+
+  function viewUpdates() {
+    const st = ui.state, all = st.hosts || [], scanned = all.filter((h) => h.last_scan);
+    const hosts = scanned.filter((h) => ui.updType === "all" || CATEGORY_OF(h) === ui.updType);
+    const every = hosts.flatMap((h) => h.last_scan.updates || []);
+    const cats = CATS().map((c) => ({ ...c, n: every.filter((u) => catOf(u) === c.id).length, m: hosts.filter((h) => (h.last_scan.updates || []).some((u) => catOf(u) === c.id)).length }))
+      .filter((c) => c.n || c.id === "security");
+    if (!cats.some((c) => c.id === ui.updCat)) ui.updCat = (cats.find((c) => c.n) || cats[0])?.id || "security";
+    const cat = cats.find((c) => c.id === ui.updCat) || { ...catInfo(ui.updCat), n: 0, m: 0 };
+    const rows = updateRows(), doable = rows.filter((r) => r.can.length), chosen = updateNames();
+    const types = (st.categories || []).filter((t) => scanned.some((h) => CATEGORY_OF(h) === t.id));
+    const helpers = sorters(), asked = (st.agents || []).some((a) => !a.expired);
+    const seg = (key, value, label, fn) => `<button class="${ui[key] === value ? "active" : ""}" aria-pressed="${ui[key] === value}" onclick="PP.${fn}('${value}')">${label}</button>`;
+    const nothing = !all.length ? ["No machines yet", "Add your first machine and PatchPilot checks it for updates right away.", `<button class="btn-acc" onclick="PP.openAddMachine()">Add machine</button>`]
+      : !scanned.length ? ["Nothing known yet", "Scan your machines to see which updates are waiting.", `<button class="btn-acc" onclick="PP.scanAll()">Scan all</button>`]
+      : !every.length ? ["No updates waiting", ui.updType === "all" ? "Every scanned machine is up to date." : "Nothing is waiting on this kind of machine.", ""] : null;
+
+    const byMachine = () => rows.map(({ h, ups, can }) => `
+      <div class="list-row row-link" data-key="m:${esc(h.name)}">
+        <div class="row-main">
+          ${can.length ? `<label class="check above"><input type="checkbox" aria-label="Select ${esc(h.name)}" ${ui.updSkip.has(h.name) ? "" : "checked"} onchange="PP.updTick(${jsArg(h.name)}, this.checked)" /></label>`
+            : `<span class="check faint" style="cursor:default;" title="PatchPilot cannot install these on their own">${icon("eye", 15)}</span>`}
+          ${hostTile(h, statusOf([h]).dot)}
+          <button class="row-open" onclick="PP.go('machine-detail', ${jsArg(h.name)})">
+            <span class="row-title">${esc(h.name)}</span>
+            <span class="row-sub">${esc(someNames(ups.map((u) => u.pkg)))}</span>
+            ${can.length < ups.length ? `<span class="row-sub">${h.whole && ups.some((u) => patchable(h).includes(u)) ? "Can only be updated as a whole, together with its other updates." : can.length ? `${plural(ups.length - can.length, "of these is", "of these are")} shown for information only.` : "Shown for information. PatchPilot does not install these."}</span>` : ""}
+          </button>
+        </div>
+        <div class="row-right"><span class="small muted num nowrap">${plural(ups.length, "update")}</span><span class="faint">${icon("right")}</span></div>
+      </div>`).join("");
+
+    const byUpdate = () => {
+      const groups = new Map();
+      rows.forEach(({ h, ups }) => ups.forEach((u) => { const k = sortKey(h, u); if (!groups.has(k)) groups.set(k, { k, u, pkgs: new Set(), on: new Set() }); groups.get(k).pkgs.add(u.pkg); groups.get(k).on.add(h.name); }));
+      return [...groups.values()].sort((a, b) => b.on.size - a.on.size || (b.u.released || 0) - (a.u.released || 0)).map(({ k, u, pkgs, on }) => `
+        <div class="list-row wrap" data-key="u:${esc(k)}">
+          <div class="row-text" style="flex:1 1 260px;">
+            <div class="row-title">${esc(someNames([...pkgs], 3))}</div>
+            <div class="row-sub">${srcOf(u) === "system" ? "" : `${SOURCES[srcOf(u)] || ""} · `}<span class="mono">${srcOf(u) === "docker" || srcOf(u) === "podman" || !u.old ? "" : `${esc(u.old)} → `}${esc(u.new || "")}</span>${u.released ? ` · released ${fmtDate(u.released)}` : ""}${sortedBy(u)}</div>
+            <div class="row-sub">On ${esc(someNames([...on], 5))}</div>
+          </div>
+          ${ui.updCat === "unsorted" || u.cat_by ? `
+            <select class="select compact" aria-label="What is ${esc(u.pkg)} for?" onchange="PP.sortUpdate(${jsArg(k)}, this.value)">
+              <option value="" ${u.cat_by ? "" : "selected"} disabled>Sort as…</option>
+              ${CATS().filter((c) => c.choice).map((c) => `<option value="${c.id}" ${u.cat_by && catOf(u) === c.id ? "selected" : ""}>${esc(c.title)}</option>`).join("")}
+              ${u.cat_by ? `<option value="unsorted">Not sorted</option>` : ""}
+            </select>` : ""}
+        </div>`).join("");
+    };
+
+    return `
+      <div class="page-head">
+        <div>
+          <h1 class="h2">Updates</h1>
+          <p class="sub">Everything that is waiting on your machines, sorted by what it is for.</p>
+        </div>
+        ${all.length ? `<div class="btn-row"><button class="btn" onclick="PP.scanAll()">Scan all</button></div>` : ""}
+      </div>
+      ${types.length > 1 ? `
+        <div class="seg" style="align-self:flex-start;" role="group" aria-label="Kind of machine" data-key="types">
+          ${seg("updType", "all", "All machines", "setUpdType")}${types.map((t) => seg("updType", t.id, { virtual: "Virtualization" }[t.id] || esc(t.title), "setUpdType")).join("")}
+        </div>` : ""}
+      ${nothing ? `
+        <div class="card" data-key="nothing"><div class="empty-state"><div class="empty-title">${nothing[0]}</div><div class="empty-sub">${nothing[1]}</div>${nothing[2] ? `<div class="btn-row">${nothing[2]}</div>` : ""}</div></div>
+      ` : `
+        <div class="cat-tiles" role="group" aria-label="What the updates are for" data-key="cats">
+          ${cats.map((c) => `
+            <button class="cat-tile ${c.id === cat.id ? "active" : ""} ${c.id === "security" && c.n ? "bad" : ""}" data-key="${c.id}" aria-pressed="${c.id === cat.id}" onclick="PP.setUpdCat('${c.id}')">
+              <span class="cat-n num">${c.n}</span><span class="cat-title">${esc(c.title)}</span><span class="cat-sub">${c.n ? `on ${plural(c.m, "machine")}` : "none waiting"}</span>
+            </button>`).join("")}
+        </div>
+        <section class="section" data-key="list">
+          <div class="section-head">
+            <div class="row-text"><h2 class="strong" style="margin:0; font-size:14px;">${esc(cat.title)}</h2><div class="row-sub">${esc(cat.text)}</div></div>
+            ${rows.length ? `<div class="seg" role="group" aria-label="View">${seg("updView", "machines", "By machine", "setUpdView")}${seg("updView", "updates", "By update", "setUpdView")}</div>` : ""}
+          </div>
+          ${cat.id === "unsorted" && cat.n ? `
+            <div class="card list-row wrap" data-key="helper">
+              <div class="row-main" style="flex:1 1 280px;">
+                <span class="host-tile" aria-hidden="true">${icon(helpers.length ? "chat" : "lock", 20)}</span>
+                <div class="row-text">
+                  <div class="row-title">Let an AI app sort them</div>
+                  <div class="row-sub">${helpers.length ? `${esc(helpers[0].name)} can look up what changed and sort these for you. Paste the request into its chat.` : asked ? "Locked: none of your connected AI apps may sort updates yet. Allow it under Permissions." : "Locked: this needs a connected AI app, which looks up what changed in each update."}</div>
+                </div>
+              </div>
+              ${helpers.length ? `<button class="btn-acc" onclick="PP.copy(${jsArg(st.sort_request || "")}, 'Request copied. Paste it into the chat of your AI app.')">Copy request</button>` : `<button class="btn" onclick="PP.go('ai')">${asked ? "Open AI Access" : "Connect AI app"}</button>`}
+            </div>` : ""}
+          <div class="card" data-key="rows">
+            ${rows.length ? (ui.updView === "updates" ? byUpdate() : byMachine()) : `<div class="empty-state"><div class="empty-title">None waiting</div><div class="empty-sub">No machine${ui.updType === "all" ? "" : " of this kind"} is waiting for ${esc(cat.many)}.</div></div>`}
+          </div>
+        </section>
+        ${doable.length && ui.updView === "machines" ? `
+          <div class="bulk-bar" data-key="bulk" role="region" aria-label="Install ${esc(cat.many)}">
+            <span class="strong">${esc(cat.title)} on ${chosen.length === doable.length ? plural(doable.length, "machine") : `${chosen.length} of ${plural(doable.length, "machine")}`}</span>
+            <div class="btn-row">
+              <button class="btn sm" ${chosen.length ? "" : "disabled"} onclick="PP.planCat()">Plan…</button>
+              <button class="btn sm" ${chosen.length ? "" : "disabled"} onclick="PP.installCat(true)">Install now</button>
+              <button class="btn-acc sm" ${chosen.length ? "" : "disabled"} onclick="PP.installCat(false)">Queue for approval</button>
+            </div>
+          </div>` : ""}
+      `}
+    `;
+  }
+
+  // ---------- 1c. SCHEDULE (planned updates and restarts) ----------
+  const RESULT = {
+    ok: ["pill-ok", "Done"], failed: ["pill-bad", "Failed"], missed: ["pill-warn", "Missed"], partly: ["pill-warn", "Not finished"], stopped: ["pill-neutral", "Stopped"],
+    empty: ["pill-neutral", "No machines"], running: ["pill-neutral", "Running"],
+  };
+  const resultPill = (r) => `<span class="pill ${(RESULT[r] || RESULT.ok)[0]}">${(RESULT[r] || RESULT.ok)[1]}</span>`;
+  const runText = (r) => {
+    if (r.result === "missed") return "PatchPilot was closed or locked, or this PC was asleep";
+    const n = (s) => r.hosts.filter((x) => x.status === s).length;
+    return [[n("done"), "done"], [n("failed"), "failed"], [n("skipped"), "left out"], [n("running") + n("waiting"), "to go"]].filter(([k]) => k).map(([k, w]) => `${k} ${w}`).join(", ") || "no machines";
+  };
+
+  function scheduleRow(s) {
+    const scan = s.machines.length === 1 ? s.machines[0] : plural(s.machines.length, "machine");
+    return `
+      <div class="list-row wrap" data-key="${esc(s.id)}">
+        <div class="row-main" style="flex:1 1 300px;">
+          <span class="host-tile" aria-hidden="true">${icon("calendar", 20)}</span>
+          <div class="row-text">
+            <div class="row-title">${esc(s.name)}${s.last && s.last.result !== "ok" ? resultPill(s.last.result) : ""}</div>
+            <div class="row-sub">${esc(cap(s.when_text))}: ${esc(s.what_text)}</div>
+            <div class="row-sub">${s.machines.length ? esc(scan) : `<span class="warn-text">No machine fits any more</span>`}${s.on && s.next ? ` · next ${fmtWhen(s.next)}` : s.on ? "" : " · turned off"}${s.last ? ` · last ${fmtWhen(s.last.t)}` : ""}</div>
+          </div>
+        </div>
+        <div class="row-right">
+          <button class="btn sm" ${ui.state.plans_now || !s.machines.length ? "disabled" : ""} aria-label="Run ${esc(s.name)} now" onclick="PP.runSchedule(${jsArg(s.id)})">Run now</button>
+          <button class="btn sm" aria-label="Edit ${esc(s.name)}" onclick="PP.editSchedule(${jsArg(s.id)})">Edit</button>
+          <button class="switch" role="switch" aria-checked="${s.on}" aria-label="${esc(s.name)}" onclick="PP.switchSchedule(${jsArg(s.id)}, ${!s.on})"><span class="track" aria-hidden="true"></span>${s.on ? "On" : "Off"}</button>
+        </div>
+      </div>`;
+  }
+
+  function viewSchedule() {
+    const st = ui.state, list = (st.schedules || []).filter((s) => !s.proposed), offers = proposals(), runs = st.runs || [];
+    const now = runs.find((r) => r.result === "running");
+    return `
+      <div class="page-head">
+        <div>
+          <h1 class="h2">Schedule</h1>
+          <p class="sub">Updates and restarts that run by themselves, on the days and at the time you choose.</p>
+        </div>
+        ${list.length || offers.length ? `<div class="btn-row"><button class="btn-acc" onclick="PP.newSchedule()">New schedule</button></div>` : ""}
+      </div>
+      ${now ? `
+        <div class="card list-row wrap" data-key="now">
+          <div class="row-main" style="flex:1 1 260px;">${SPIN}<div class="row-text"><div class="row-title">${esc(now.name)} is running</div><div class="row-sub">${esc(runText(now))}</div></div></div>
+          <button class="btn sm" onclick="PP.stopSchedule()">Stop after this machine</button>
+        </div>` : ""}
+      ${offers.length ? `
+        <section class="section" data-key="offers">
+          <h2 class="section-label">Proposed by AI apps (${offers.length})</h2>
+          <div class="card">
+            ${offers.map((s) => `
+              <div class="list-row wrap" data-key="${esc(s.id)}">
+                <div class="row-main" style="flex:1 1 280px;"><span class="host-tile" aria-hidden="true">${icon("chat", 20)}</span>
+                  <div class="row-text">
+                    <div class="row-title">${esc(s.name)}</div>
+                    <div class="row-sub">${esc(cap(s.when_text))}: ${esc(s.what_text)}</div>
+                    <div class="row-sub">${esc(s.by)} proposes this for ${s.machines.length ? esc(someNames(s.machines)) : "no machine"}. It does nothing until you turn it on.</div>
+                  </div>
+                </div>
+                <div class="row-right">
+                  <button class="ghost-btn danger sm" onclick="PP.deleteSchedule(${jsArg(s.id)}, true)">Discard</button>
+                  <button class="btn-acc sm" onclick="PP.editSchedule(${jsArg(s.id)})">Review</button>
+                </div>
+              </div>`).join("")}
+          </div>
+        </section>` : ""}
+      <section class="section" data-key="list">
+        ${list.length ? `<h2 class="section-label">Your schedules (${list.length})</h2>` : ""}
+        <div class="card">
+          ${list.length ? list.map(scheduleRow).join("") : `
+            <div class="empty-state">
+              <div class="empty-title">No schedules yet</div>
+              <div class="empty-sub">For example: every Sunday at 03:00, install security updates on all machines and restart them if an update needs it.</div>
+              <div class="btn-row"><button class="btn-acc" onclick="PP.newSchedule()">New schedule</button></div>
+            </div>`}
+        </div>
+      </section>
+      ${runs.length ? `
+        <section class="section" data-key="runs">
+          <h2 class="section-label">What happened</h2>
+          <div class="card">
+            ${runs.map((r) => {
+              const open = ui.openRuns.has(r.id);
+              return `
+                <div class="run" data-key="${esc(r.id)}">
+                  <button class="run-head" aria-expanded="${open}" ${r.hosts.length ? "" : "disabled"} onclick="PP.toggleRun(${jsArg(r.id)})">
+                    <span class="faint">${icon(open ? "down" : "right", 13)}</span>
+                    <span class="row-text"><span class="row-title">${esc(r.name)}</span><span class="row-sub">${fmtWhen(r.t)}${r.how === "you" ? " · started by you" : r.how === "late" ? " · made up for a missed time" : ""} · ${esc(runText(r))}</span></span>
+                    ${resultPill(r.result)}
+                  </button>
+                  ${open ? `<dl class="facts">${r.hosts.map((x) => `<div class="fact" data-key="${esc(x.name)}"><dt>${esc(x.name)}</dt><dd class="${x.status === "failed" ? "bad-text" : ""}">${esc(x.text || { waiting: "waiting", running: "working on it…" }[x.status] || x.status)}</dd></div>`).join("")}</dl>` : ""}
+                </div>`;
+            }).join("")}
+          </div>
+        </section>` : ""}
+      <div class="card card-pad row-sub" data-key="note">
+        <span class="strong">PatchPilot does this work itself.</span> It has to be open at that time, this PC awake, and the vault opened once since PatchPilot was started. This window may lock: planned updates then still run, and AI apps stay locked out. PatchPilot keeps this PC awake while it works.
+      </div>
     `;
   }
 
@@ -1646,7 +1986,7 @@
     const patched = lastPatched(h);
 
     const vulns = s?.vulns || {};
-    const updates = [...(s?.updates || [])].sort((a, b) => Number(Boolean(b.security)) - Number(Boolean(a.security)) || (b.released || 0) - (a.released || 0));
+    const updates = [...(s?.updates || [])].sort((a, b) => catRank(a) - catRank(b) || (b.released || 0) - (a.released || 0));
     const bySource = Object.keys(SOURCES).map((src) => [src, updates.filter((u) => srcOf(u) === src)]).filter(([, l]) => l.length);
     const apps = s?.apps || [], services = s?.services || [], containers = s?.containers || [];
     const scanFirst = !s || Boolean(h.scan_error);
@@ -1695,7 +2035,13 @@
         </div>
       </section>
 
-      ${h.scan_error && !job ? `
+      ${isOff(h) && !job ? `
+        <div class="caution-box" data-key="scan-off">
+          <div class="strong" style="color:inherit;">Turned off at the last look, ${relSpan(h.scan_error.t)}</div>
+          <div>Start the container${h.parent ? ` on ${esc(h.parent)}` : ""}, then scan it again. ${s ? "What is shown below is from before that." : ""}</div>
+          <div class="btn-row"><button class="btn sm" onclick="PP.scanHosts([${jsArg(h.name)}])">Scan again</button></div>
+        </div>
+      ` : h.scan_error && !job ? `
         <div class="warn-box" data-key="scan-error">
           <div class="strong" style="color:inherit;">Last scan failed ${relSpan(h.scan_error.t)}</div>
           ${explain(h.scan_error.msg) ? `<div>${esc(explain(h.scan_error.msg))}</div>` : ""}
@@ -1733,10 +2079,12 @@
           </div></div>
         ` : updates.length === 0 ? `
           <div class="card" data-key="updates"><div class="empty-state">
-            <div class="empty-title">${h.kind === "portainer" ? "No update check here" : unsure(h) ? "No updates found, but the check was incomplete" : "Up to date"}</div>
-            <div class="empty-sub">${h.kind === "portainer" ? "Portainer is shown for inventory only. Add its Docker host to check for updates." : `The scan found no updates (${relSpan(s.t)}).`}</div>
+            <div class="empty-title">${h.kind === "portainer" ? "No update check here" : unsure(h) ? "No updates found, but the check was incomplete" : h.scan_error ? "No updates at the last scan" : "Up to date"}</div>
+            <div class="empty-sub">${h.kind === "portainer" ? "Portainer is shown for inventory only. Add its Docker host to check for updates." : h.scan_error ? `That was ${relSpan(s.t)}. What is waiting now is not known.` : `The scan found no updates (${relSpan(s.t)}).`}</div>
           </div></div>
-        ` : bySource.map(([src, list]) => `
+        ` : `
+          <p class="row-sub" data-key="counts">${esc(cap(countText(updates)))}.${h.whole && patchable(h).length ? " This system can only be updated as a whole." : ""}</p>
+        ` + bySource.map(([src, list]) => `
           <section class="section" data-key="src:${src}">
             ${bySource.length > 1 || src !== "system" ? `
               <div class="section-head">
@@ -1751,8 +2099,8 @@
                 return `
                   <div class="list-row wrap" data-key="u:${esc(u.pkg)}">
                     <div class="row-text" style="flex:1 1 240px;">
-                      <div class="row-title"><span class="${src === "system" && h.kind !== "windows" ? "mono" : ""}">${esc(u.pkg)}</span>${u.security ? `<span class="pill pill-bad">Security</span>` : ""}</div>
-                      <div class="row-sub">${src === "docker" || src === "podman" ? "A newer image is available" : u.old ? `<span class="mono">${esc(u.old)} → ${esc(u.new || "?")}</span>` : `<span class="mono">${esc(u.new || "")}</span>`}${u.note ? ` · ${esc(u.note)}` : ""}</div>
+                      <div class="row-title"><span class="${src === "system" && h.kind !== "windows" ? "mono" : ""}">${esc(u.pkg)}</span>${catPill(catOf(u))}</div>
+                      <div class="row-sub">${src === "docker" || src === "podman" ? "A newer image is available" : u.old ? `<span class="mono">${esc(u.old)} → ${esc(u.new || "?")}</span>` : `<span class="mono">${esc(u.new || "")}</span>`}${u.note ? ` · ${esc(u.note)}` : ""}${sortedBy(u)}</div>
                     </div>
                     ${ids.length ? `
                       <div class="btn-row">
@@ -1992,6 +2340,7 @@
                   <div class="row-text">
                     <h2 class="row-title" style="margin:0;">${title}</h2>
                     <div class="row-sub">Requested by ${esc(p.by)} · ${fmtDateTime(p.t)}</div>
+                    ${p.what ? `<div class="row-sub"><span class="strong">${esc(cap(p.what))}</span>${p.chosen ? " and nothing else" : ""}</div>` : ""}
                   </div>
                   ${p.status === "pending" ? expSpan(p) : STATUS_PILL[p.status] || `<span class="pill pill-neutral">${esc(p.status)}</span>`}
                 </div>
@@ -2018,6 +2367,7 @@
                   ${isCmd ? "" : `<button class="link-btn" aria-expanded="${cmdOpen}" onclick="PP.toggleCmd(${jsArg(p.id)})">${icon(cmdOpen ? "down" : "right", 12)} ${cmdOpen ? "Hide command" : "Show command"}</button>`}
                   ${p.tail ? `<button class="link-btn" aria-expanded="${outOpen}" onclick="PP.toggleOut(${jsArg(p.id)})">${icon(outOpen ? "down" : "right", 12)} ${outOpen ? "Hide output" : "Show output"}</button>` : ""}
                 </div>
+                ${cmdOpen && p.items?.length ? `<div class="row-sub" data-key="items">${esc(p.items.join(", "))}</div>` : ""}
                 ${cmdOpen ? `<pre class="code-box" data-key="cmd">$ ${esc(p.cmd)}</pre>` : ""}
                 ${outOpen && p.tail ? `<pre class="code-box" data-key="out">${esc(p.tail)}</pre>` : ""}
 
@@ -2041,11 +2391,12 @@
 
   // ---------- 4. AI ACCESS ----------
   const PRESETS = {
-    readonly: { patch: "off", reboot: "off", command: "off", admin: false, approve: false },
-    approve: { patch: "ask", reboot: "ask", command: "off", admin: false, approve: false },
-    auto: { patch: "auto", reboot: "auto", command: "off", admin: false, approve: false },
+    readonly: { patch: "off", reboot: "off", command: "off", admin: false, approve: false, sort: false },
+    approve: { patch: "ask", reboot: "ask", command: "off", admin: false, approve: false, sort: true },
+    auto: { patch: "auto", reboot: "auto", command: "off", admin: false, approve: false, sort: true },
   };
-  const presetOf = (p) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => p[f] === x)) || "custom";
+  // Apps from before v0.16 may not sort updates and still count as "Ask me"
+  const presetOf = (p) => Object.keys(PRESETS).find((k) => Object.entries(PRESETS[k]).every(([f, x]) => f === "sort" || p[f] === x)) || "custom";
   const LEVEL_WORD = { off: "off", ask: "ask me", auto: "automatic" };
   const permSummary = (p) => [["Updates", p.patch], ["Reboots", p.reboot], ["Commands", p.command]]
     .map(([what, lvl]) => `${what}: <span class="${lvl === "auto" ? "warn-text" : lvl === "ask" ? "strong" : ""}">${LEVEL_WORD[lvl]}</span>`).join(" · ");
@@ -2072,8 +2423,31 @@
           <h1 class="h2">AI Access</h1>
           <p class="sub">Choose which AI apps may use PatchPilot, from where, and what each one may do.</p>
         </div>
-        ${agents.length ? `<div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>` : ""}
+        ${agents.length ? `<div class="btn-row"><button class="btn-acc" ${mcp.enabled === false ? "disabled" : ""} onclick="PP.openConnectAiModal()">Connect AI app</button></div>` : ""}
       </div>
+
+      ${callers().length ? `
+        <section class="section" data-key="calls">
+          <h2 class="section-label">Waiting for you (${callers().length})</h2>
+          <div class="card">
+            ${callers().map((i) => `
+              <div class="list-row wrap" data-key="${esc(i.id)}">
+                <div class="row-main" style="flex:1 1 260px;">
+                  <span class="host-tile" aria-hidden="true">${icon("chat", 20)}</span>
+                  <div class="row-text">
+                    <div class="row-title">${esc(callerName(i))} says hello</div>
+                    <div class="row-sub">${esc(i.hello.place)} · ${relSpan(i.hello.t)}</div>
+                  </div>
+                </div>
+                <div class="row-right">
+                  <button class="ghost-btn danger sm" onclick="PP.declineHello(${jsArg(i.id)})">Decline</button>
+                  <button class="btn-acc sm" onclick="PP.openHello(${jsArg(i.id)})">Review</button>
+                </div>
+              </div>
+            `).join("")}
+          </div>
+        </section>
+      ` : ""}
 
       ${mcp.error ? `
         <div class="warn-box" data-key="mcp-error">
@@ -2110,7 +2484,7 @@
             ${dotHtml(mcp.trusted ? "dot-ok" : "dot-warn")}
             <div class="row-text">
               <div class="row-title">Certificate</div>
-              <div class="row-sub">${mcp.trusted ? "This PC trusts PatchPilot's certificate." : "This PC does not trust PatchPilot's own certificate yet. Claude Code and apps that use the address need that. The Claude desktop app and Antigravity do not."}</div>
+              <div class="row-sub">${mcp.trusted ? "This PC trusts PatchPilot's certificate." : "This PC does not trust PatchPilot's own certificate yet. Only apps that use the address above need that, not those that start PatchPilot's link, such as Claude and Antigravity."}</div>
             </div>
           </div>
           <div class="row-right">
@@ -2163,8 +2537,8 @@
           ${agents.length === 0 ? `
             <div class="empty-state">
               <div class="empty-title">No AI apps connected</div>
-              <div class="empty-sub">Connect Claude, Antigravity or any other MCP client. Each app gets its own token, which you can limit or revoke.</div>
-              <div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>
+              <div class="empty-sub">${mcp.enabled === false ? "Turn on the MCP server above, then connect Claude, Antigravity or any other MCP client." : "Connect Claude, Antigravity or any other MCP client. Each app gets its own token, which only works for that one app."}</div>
+              ${mcp.enabled === false ? "" : `<div class="btn-row"><button class="btn-acc" onclick="PP.openConnectAiModal()">Connect AI app</button></div>`}
             </div>
           ` : agents.map((a) => {
             const daysLeft = Math.ceil((a.expires - nowSec()) / 86400);
@@ -2180,11 +2554,18 @@
                   </div>
                   <div class="row-sub">${permSummary(a.perms)}</div>
                   <div class="row-sub">${a.hosts === "*" ? "All machines" : esc((a.hosts || []).join(", ") || "No machines")} · ${a.expired ? "expired" : "expires"} ${fmtDate(a.expires)}</div>
+                  <div class="row-sub">${a.lock ? `Only works for ${esc(a.lock.place)}${a.lock.key ? ", with the app's own key" : ""}` : "Its token works for every program that has it"} · ${a.used ? `last used ${relSpan(a.used.t)}${a.lock ? "" : ` by ${esc(a.used.place)}`}` : "not used yet"}</div>
                 </div>
                 <div class="row-right">
+                  ${!a.lock && a.used && !a.expired ? `<button class="btn sm" onclick="PP.lockAgent(${jsArg(a.id)}, 'used')">Lock to this app</button>` : ""}
                   ${a.expired ? `<span class="small muted">Revoke it and connect again</span>` : `<button class="btn sm" aria-label="Permissions of ${esc(a.name)}" onclick="PP.openPermissions(${jsArg(a.id)})">Permissions</button>`}
                   <button class="ghost-btn danger sm" aria-label="Revoke ${esc(a.name)}" onclick="PP.revokeAgent(${jsArg(a.id)}, ${jsArg(a.name)})">Revoke</button>
                 </div>
+                ${a.blocked ? `
+                  <div class="warn-box full" data-key="blocked">
+                    <div>Refused ${relSpan(a.blocked.t)}: ${esc(a.blocked.place)} used this token${a.blocked.key ? "" : " without the app's own key"}. If you do not know why, somebody has the token: revoke it and connect the app again.</div>
+                    <div class="btn-row"><button class="btn sm" onclick="PP.lockAgent(${jsArg(a.id)}, 'blocked')">This was my app</button></div>
+                  </div>` : ""}
               </div>
             `;
           }).join("")}
@@ -2194,7 +2575,8 @@
       <div class="card card-pad" data-key="limits">
         <div class="row-sub" style="line-height:1.65;">
           Every app can look: list machines, scan them and see snapshots. Everything else is off, asks you, or runs by itself, as you set it.<br />
-          PatchPilot never gives an app your stored passwords and keys, and no app can change its own permissions.
+          PatchPilot never gives an app your stored passwords and keys, and no app can change its own permissions.<br />
+          A lock protects against a token that got into the wrong hands. It cannot stop a harmful program that already runs under your Windows account.
         </div>
       </div>
     `;
@@ -2232,6 +2614,7 @@
         ${level("command", "Run commands", "Any shell command, for everything PatchPilot has no button for.")}
         ${flag("admin", "Admin rights for commands", p.command === "off" ? "Turn on Run commands first." : "Commands may use root or sudo. When off, they run without admin rights, even where PatchPilot logs in as root.", p.command === "off")}
         ${flag("approve", "Approve requests", "The app may approve or reject waiting requests for you, for example when you tell it to from another device.")}
+        ${flag("sort", "Sort updates", "The app may say what an update is for, where the system does not. Planned updates follow that.")}
         ${network ? flag("network", "Use from other devices", ui.state?.mcp?.lan ? "The token also works from your local network." : "The token also works from your local network, once that is turned on under AI Access.") : ""}
         <div class="${risks.length ? "caution-box" : "hidden"}" data-key="risks" role="status">${risks.map((r) => `<div>${esc(r)}</div>`).join("")}</div>
       `;
@@ -2436,6 +2819,7 @@
     openModal("Change folders", "The vault moves to its new folder. The old file is removed only after the new one has been checked.", `
       <form id="flForm" class="form-stack" novalidate>
         ${placeFields("fl", ui.state.folders)}
+        ${OWN_FOLDERS}
         <div id="fl_err" class="err-text" role="alert"></div>
         <div class="btn-row" style="justify-content:space-between;">
           <button type="button" id="fl_std" class="ghost-btn flush">Use the standard folders</button>
@@ -2572,6 +2956,7 @@
           <dl class="facts">
             ${[["Vault", st.vault_path], ["Backups", st.folders?.backups], ["Log file", st.log_path]].map(([k, v]) => `<div class="fact"><dt>${k}</dt><dd class="mono">${esc(v)}</dd></div>`).join("")}
           </dl>
+          ${ownVault() ? `<div class="card-more row-sub">Your vault is in a folder of your own. After a new Windows, on another PC, or when that folder moves, show PatchPilot the right folder again.</div>` : ""}
         </div>
         <div class="card" data-key="backup">
           <div class="list-row wrap">
@@ -2646,7 +3031,7 @@
                   <div class="row-main">
                     ${dotHtml(a.ack ? "dot-muted" : a.level === "high" ? "dot-bad" : a.level === "warn" || a.level === "medium" ? "dot-warn" : "dot-muted")}
                     <div class="row-text">
-                      <div class="row-title">${esc(a.host === "*" ? "Blocked request" : a.host)} <span class="small faint" style="font-weight:400;">${fmtDateTime(a.t)}</span></div>
+                      <div class="row-title">${esc(alertTitle(a))} <span class="small faint" style="font-weight:400;">${fmtDateTime(a.t)}</span></div>
                       <div class="row-sub">${esc(a.msg)}</div>
                     </div>
                   </div>
@@ -2678,149 +3063,309 @@
     `;
   }
 
-  // ---------- Token form (used by the welcome guide and by Connect AI app) ----------
+  // ---------- Connecting an AI app (used by the welcome guide and by AI Access) ----------
+  // First an invitation to give to the app; as soon as an app says hello, the question who it is and what it may do.
+  // Draws into #id and follows the state by itself. only: just this app, which is waiting already.
+  function connectPanel(id, { only = null, onDone = () => {} } = {}) {
+    const box = $(id);
+    const p = { network: false, way: "self", tool: "Claude desktop app", inv: null, err: "", busy: false, form: null, done: false };
+    const put = (html) => { const t = document.createElement("template"); t.innerHTML = html; patchChildren(box, t.content); };
+    const open = () => p.inv && (ui.state.invites || []).some((i) => i.id === p.inv.id);
+    const seg = (what, now, label, options) => `<div class="seg" role="group" aria-label="${label}">${options.map(([v, l]) => `<button type="button" data-${what}="${v}" class="${now === v ? "active" : ""}" aria-pressed="${now === v}">${l}</button>`).join("")}</div>`;
 
-  function tokenFormHtml(prefix) {
-    const hosts = ui.state?.hosts || [];
+    function invitation() {
+      const cfg = p.inv?.configs || {}, tools = Object.keys(cfg), tool = cfg[p.tool] ? p.tool : tools[0];
+      const self = p.way === "self", mcp = ui.state.mcp || {};
+      return `
+        <div class="form-stack" data-key="invitation">
+          <div class="perm-editor plain" data-key="how">
+            <div class="perm-row">
+              <div class="row-text"><div class="strong">Where does the app run?</div></div>
+              ${seg("net", p.network ? "lan" : "here", "Where the app runs", [["here", "On this PC"], ["lan", "On another device"]])}
+            </div>
+            <div class="perm-row">
+              <div class="row-text"><div class="strong">Who sets it up?</div><div class="row-sub">${self ? "For Claude Code, Antigravity, Codex, Cursor and others that can run commands." : "For the Claude desktop app, and for apps that cannot set themselves up."}</div></div>
+              ${seg("way", p.way, "Who sets it up", [["self", "The app itself"], ["me", "I paste it in"]])}
+            </div>
+          </div>
+          ${p.network && !mcp.lan ? `<div class="caution-box" data-key="lan">Access from other devices is still off. Turn it on at the top of AI Access, or the app cannot reach PatchPilot.</div>` : ""}
+          ${p.busy ? `<div class="hello-wait" data-key="busy">${SPIN}<span>Making an invitation…</span></div>`
+            : p.err ? `<div class="warn-box" data-key="err">${esc(p.err)}<div class="btn-row"><button type="button" class="btn sm" data-new="1">Try again</button></div></div>`
+            : !open() ? `<div class="caution-box" data-key="over">${p.inv ? "This invitation is over." : "No invitation is open any more."}<div class="btn-row"><button type="button" class="btn sm" data-new="1">Make a new one</button></div></div>` : `
+            ${self ? "" : `
+              <div data-key="tool">
+                <label class="field-label" for="${id}_tool">AI app</label>
+                <select id="${id}_tool" class="select" data-tool="1">${tools.map((x) => `<option value="${esc(x)}" ${x === tool ? "selected" : ""}>${x === "Other / generic" ? "Another MCP client" : esc(x)}</option>`).join("")}</select>
+                <div class="field-hint">${esc(cfg[tool]?.hint || "")}</div>
+              </div>`}
+            <div data-key="text">
+              <div class="section-head" style="margin-bottom:6px;">
+                <span class="field-label" style="margin:0;">${self ? "Paste this into a chat with your app" : "Paste this into the app"}</span>
+                <button type="button" class="btn-acc sm" data-copy="1">Copy</button>
+              </div>
+              <pre class="code-box invitation" tabindex="0">${esc(self ? p.inv.prompt : cfg[tool]?.text || "")}</pre>
+            </div>
+            <div class="hello-wait" data-key="wait" role="status">${SPIN}<span>Waiting for the app to say hello. This invitation works for one app, until ${fmtTime(p.inv.expires)}.</span></div>`}
+        </div>`;
+    }
+
+    async function invite() {
+      Object.assign(p, { busy: true, err: "", inv: null });
+      draw();
+      try { p.inv = (await api("POST", "/api/agents/invite", { network: p.network })).result; } catch (ex) { p.err = ex.message; }
+      p.busy = false;
+      if (box.isConnected) draw();
+    }
+
+    function draw() {
+      if (p.done) return;
+      const caller = callers().find((i) => !only || i.id === only);
+      if (caller) {
+        if (p.form === caller.id) return;
+        p.form = caller.id;
+        box.innerHTML = helloHtml(id, caller);
+        wireHello(id, caller, (name) => {
+          p.done = true;
+          box.innerHTML = `
+            <div class="form-stack">
+              <div class="info-box"><strong>${esc(name)} is connected.</strong> Its token only works for ${esc(caller.hello.place)} from now on.</div>
+              <p class="row-sub">Go back to the app and ask it something, for example: Which machines need security updates?</p>
+            </div>`;
+          onDone(name);
+        });
+        $(`${id}_name`).focus({ preventScroll: true });
+        box.scrollIntoView({ block: "nearest" });
+      } else {
+        p.form = null;
+        put(only ? `<div class="caution-box" data-key="gone">This app is not waiting any more.</div>` : invitation());
+      }
+    }
+
+    box.addEventListener("click", (e) => {
+      const b = e.target.closest("button");
+      if (!b || p.form) return;
+      if (b.dataset.net) { const lan = b.dataset.net === "lan"; if (lan !== p.network) { p.network = lan; invite(); } }
+      else if (b.dataset.way) { p.way = b.dataset.way; draw(); }
+      else if (b.dataset.new) invite();
+      else if (b.dataset.copy) copyText(box.querySelector(".invitation").textContent, p.way === "self" ? "Copied. Paste it into a chat with your AI app." : "Copied");
+    });
+    box.addEventListener("change", (e) => { if (e.target.dataset.tool) { p.tool = e.target.value; draw(); } });
+    ui.panels.add({ box, refresh: draw });
+    if (only || callers().length) draw(); else invite();
+  }
+
+  // Who says hello, and the owner's decision
+  function helloHtml(pre, i) {
+    const hosts = ui.state?.hosts || [], h = i.hello;
     return `
-      <div id="${prefix}_form" class="form-stack">
+      <form id="${pre}_form" class="form-stack" novalidate>
+        <div class="card">
+          <div class="list-row">
+            <div class="row-main"><span class="host-tile" aria-hidden="true">${icon("chat", 20)}</span>
+              <div class="row-text"><div class="row-title">${esc(callerName(i))} says hello</div><div class="row-sub">${relSpan(h.t)}${h.version ? ` · version ${esc(h.version)}` : ""}</div></div></div>
+          </div>
+          <dl class="facts">
+            <div class="fact"><dt>It comes from</dt><dd>${esc(h.place)}</dd></div>
+            <div class="fact"><dt>Its own key</dt><dd>${h.key ? "Yes. Without it, the token is useless for anybody else." : "None. The token is tied only to where the app comes from."}</dd></div>
+          </dl>
+        </div>
+        <p class="row-sub">Is this the app you invited? If not, decline it: then somebody else has your invitation.</p>
         <div class="form-grid">
-          <div>
-            <label class="field-label" for="${prefix}_tool">AI app</label>
-            <select id="${prefix}_tool" class="select">
-              <option value="Antigravity">Antigravity</option>
-              <option value="Claude Code">Claude Code</option>
-              <option value="Claude desktop app">Claude desktop app</option>
-              <option value="Other / generic">Another MCP client</option>
-            </select>
-          </div>
-          <div>
-            <label class="field-label" for="${prefix}_days">Valid for (days)</label>
-            <input id="${prefix}_days" type="number" min="1" max="365" value="90" class="input" />
-          </div>
+          <div><label class="field-label" for="${pre}_name">Name</label><input id="${pre}_name" class="input" maxlength="40" value="${esc(callerName(i) === "An AI app" ? "" : callerName(i))}" autocomplete="off" /></div>
+          <div><label class="field-label" for="${pre}_days">Valid for (days)</label><input id="${pre}_days" type="number" min="1" max="365" value="90" class="input" /></div>
         </div>
         <div>
-          <label class="field-label" for="${prefix}_where">Where it runs</label>
-          <select id="${prefix}_where" class="select">
-            <option value="here" selected>On this PC</option>
-            <option value="network">On another device in my network</option>
-          </select>
-          <div id="${prefix}_netoff" class="caution-box hidden" role="status" style="margin-top:8px;">Access from other devices is still off. Turn it on at the top of AI Access before you use this app.</div>
-        </div>
-        <div>
-          <label class="field-label" for="${prefix}_policy">What it may do</label>
-          <select id="${prefix}_policy" class="select">
-            <option value="approve" selected>Ask me: updates and reboots wait for my approval</option>
+          <label class="field-label" for="${pre}_policy">What it may do</label>
+          <select id="${pre}_policy" class="select">
+            <option value="approve" selected>Ask me: updates and restarts wait for my approval</option>
             <option value="readonly">Look only: scan and see, no changes</option>
-            <option value="auto">Automatic updates: patch and reboot without asking</option>
+            <option value="auto">Automatic updates: patch and restart without asking</option>
             <option value="custom">Choose each permission, including commands…</option>
           </select>
-          <div id="${prefix}_perms" class="hidden" style="margin-top:8px;"></div>
-          <div id="${prefix}_full" class="caution-box hidden" role="alert" style="margin-top:8px;">Updates and reboots run without asking you first.</div>
+          <div id="${pre}_perms" class="hidden" style="margin-top:8px;"></div>
         </div>
         ${hosts.length ? `
           <fieldset class="fieldset">
             <legend class="field-label">Machines it may use</legend>
-            <label class="checkbox-label"><input type="radio" name="${prefix}_scope" value="all" checked /><span>All machines, including ones you add later</span></label>
-            <label class="checkbox-label"><input type="radio" name="${prefix}_scope" value="some" /><span>Only the ones I choose</span></label>
-            <div id="${prefix}_hosts" class="pick-list hidden">
-              ${hosts.map((h) => `<label class="checkbox-label" ${h.parent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" value="${esc(h.name)}" /><span>${esc(h.name)}</span></label>`).join("")}
+            <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="all" checked /><span>All machines, including ones you add later</span></label>
+            <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="some" /><span>Only the ones I choose</span></label>
+            <div id="${pre}_hosts" class="pick-list hidden">
+              ${hosts.map((x) => `<label class="checkbox-label" ${x.parent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" value="${esc(x.name)}" /><span>${esc(x.name)}</span></label>`).join("")}
             </div>
-          </fieldset>
-        ` : `<p class="row-sub" style="margin:0;">It may use every machine you add. To limit it, add your machines first and connect the app under AI Access.</p>`}
-        <div id="${prefix}_err" class="field-err hidden" role="alert"></div>
-        <div class="btn-row"><button id="${prefix}_create" type="button" class="btn-acc">Create token</button></div>
-      </div>
-      <div id="${prefix}_result" class="hidden form-stack">
-        <div id="${prefix}_status"></div>
-        <div id="${prefix}_trust" class="card list-row wrap hidden">
-          <div class="row-text" style="flex:1 1 240px;">
-            <div class="row-title">First, trust PatchPilot's certificate</div>
-            <div class="row-sub">This app checks it, and this PC does not know it yet. Windows asks you to confirm; its window can open behind this one.</div>
-          </div>
-          <button id="${prefix}_trustgo" type="button" class="btn">Trust on this PC</button>
+          </fieldset>` : `<p class="row-sub">It may use every machine you add.</p>`}
+        <div id="${pre}_risk" class="caution-box hidden" role="alert"></div>
+        <div id="${pre}_err" class="field-err hidden" role="alert"></div>
+        <div class="btn-row" style="justify-content:space-between;">
+          <button type="button" id="${pre}_no" class="btn-danger">Decline</button>
+          <button type="submit" id="${pre}_ok" class="btn-acc">Allow this app</button>
         </div>
-        <div id="${prefix}_hint" class="row-sub"></div>
-        <pre id="${prefix}_code" class="code-box" tabindex="0"></pre>
-        <div class="caution-box">This is shown only once. Copy it now.</div>
-        <div class="btn-row"><button id="${prefix}_copy" type="button" class="btn-acc">Copy config</button></div>
-      </div>
-    `;
+      </form>`;
   }
 
-  function wireTokenForm(prefix, onChange = () => {}) {
-    const f = (name) => $(`${prefix}_${name}`);
-    let created = false, copied = false, armedFull = false;
-    const some = () => document.querySelector(`input[name="${prefix}_scope"]:checked`)?.value === "some";
+  function wireHello(pre, i, done) {
+    const f = (x) => $(`${pre}_${x}`);
     const fail = (msg) => { f("err").textContent = msg; f("err").classList.toggle("hidden", !msg); };
-
-    document.querySelectorAll(`input[name="${prefix}_scope"]`).forEach((r) =>
-      r.addEventListener("change", () => { f("hosts").classList.toggle("hidden", !some()); fail(""); }));
-    const disarm = () => { armedFull = false; f("create").textContent = "Create token"; };
-    let custom = null;
+    const some = () => document.querySelector(`input[name="${pre}_scope"]:checked`)?.value === "some";
+    let custom = null, armed = false;
+    const chosen = () => ({ ...(f("policy").value === "custom" ? custom : PRESETS[f("policy").value]), network: i.network });
+    // Whatever goes beyond "ask me first" is said in plain words, and needs a second click
+    const calm = () => {
+      armed = false;
+      f("ok").textContent = "Allow this app";
+      const risks = f("policy").value === "custom" ? [] : permRisks(chosen());      // the permission editor shows its own
+      f("risk").innerHTML = risks.map((r) => `<div>${esc(r)}</div>`).join("");
+      f("risk").classList.toggle("hidden", !risks.length);
+    };
+    document.querySelectorAll(`input[name="${pre}_scope"]`).forEach((r) => r.addEventListener("change", () => { f("hosts").classList.toggle("hidden", !some()); fail(""); }));
     f("policy").addEventListener("change", () => {
-      const pick = f("policy").value;
-      if (pick === "custom" && !custom) custom = permEditor(`${prefix}_perms`, { ...PRESETS.approve, network: false }, { network: false, onChange: disarm });
-      f("perms").classList.toggle("hidden", pick !== "custom");
-      f("full").classList.toggle("hidden", pick !== "auto");
-      disarm();
+      const own = f("policy").value === "custom";
+      if (own && !custom) custom = permEditor(`${pre}_perms`, { ...PRESETS.approve, network: i.network }, { network: false, onChange: calm });
+      f("perms").classList.toggle("hidden", !own);
+      calm();
     });
-    f("where").addEventListener("change", () => {
-      f("netoff").classList.toggle("hidden", f("where").value !== "network" || Boolean(ui.state?.mcp?.lan));
-      disarm();
-    });
-    const chosen = () => ({ ...(f("policy").value === "custom" ? custom : PRESETS[f("policy").value]), network: f("where").value === "network" });
-
-    f("create").addEventListener("click", async () => {
-      const perms = chosen();
-      const days = Number(f("days").value);
+    f("no").addEventListener("click", () => attempt(async () => {
+      await withBusy(f("no"), "Declining…", () => api("POST", "/api/agents/decline", { id: i.id }));
+      toast("Declined. Its token does not work any more.");
+    }));
+    f("form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = f("name").value.trim(), days = Number(f("days").value), perms = chosen();
       const hosts = some() ? [...f("hosts").querySelectorAll("input:checked")].map((c) => c.value) : "*";
       fail("");
-      if (!Number.isInteger(days) || days < 1 || days > 365) { fail("Enter how many days the token stays valid, from 1 to 365."); f("days").focus(); return; }
+      if (!name) { fieldError(`${pre}_name`, "Give this app a name."); f("name").focus(); return; }
+      if (!Number.isInteger(days) || days < 1 || days > 365) { fieldError(`${pre}_days`, "Enter 1 to 365 days."); f("days").focus(); return; }
       if (hosts !== "*" && !hosts.length) { fail("Choose at least one machine, or pick All machines."); return; }
-      if (permRisks(perms).length && !armedFull) {
-        armedFull = true;
-        f("create").textContent = "Yes, allow this and create the token";
-        if (f("policy").value !== "custom") fail(permRisks(perms).join(" "));
-        return;
-      }
+      if (permRisks(perms).length && !armed) { armed = true; f("ok").textContent = "Yes, allow this"; return; }
       try {
-        const r = await withBusy(f("create"), "Creating…", () => api("POST", "/api/agents", { tool: f("tool").value, hosts, days, perms }));
-        created = true;
-        const cfg = r.result.configs[f("tool").value] || r.result.configs["Other / generic"];
-        const test = r.result.self_test || {};
-        f("code").textContent = cfg.text;
-        f("hint").textContent = cfg.hint;
-        f("status").innerHTML = test.ok
-          ? `<div class="info-box">Token created. The connection test passed.</div>`
-          : `<div class="caution-box">Token created, but the connection test failed: ${esc(test.detail || "see the live log")}</div>`;
-        f("trust").classList.toggle("hidden", perms.network || ui.state.mcp?.trusted || !["Claude Code", "Other / generic"].includes(f("tool").value));
-        f("form").classList.add("hidden");
-        f("result").classList.remove("hidden");
-        f("copy").focus();
-        onChange();
-      } catch (ex) {
-        fail(ex.message);
-      }
+        await withBusy(f("ok"), "Saving…", () => api("POST", "/api/agents/confirm", { id: i.id, name, days, hosts, perms }));
+        done(name);
+      } catch (ex) { if (f("err")) fail(ex.message); }
     });
-    f("trustgo").addEventListener("click", () => attempt(async () => {
-      await withBusy(f("trustgo"), "Answer Windows…", () => api("POST", "/api/mcp/trust", { enabled: true }));
-      f("trust")?.classList.add("hidden");
-      toast("This PC now trusts PatchPilot's certificate");
-    }));
-    f("copy").addEventListener("click", async () => {
-      if (!(await copyText(f("code").textContent, "Config copied"))) return;
-      copied = true;
-      f("copy").textContent = "Copy again";
-      onChange();
-    });
-    return { created: () => created, copied: () => copied };
   }
 
+  // ---------- Schedule dialog ----------
+  const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  const opts = (list, now) => list.map(([v, l]) => `<option value="${esc(v)}" ${String(v) === String(now) ? "selected" : ""}>${esc(l)}</option>`).join("");
+
+  function openSchedule(s = null, preset = {}) {
+    const st = ui.state, hosts = (st.hosts || []).filter((h) => h.kind !== "portainer");
+    const d = { name: "", all: true, hosts: [], groups: [], types: [], when: {}, patch: true, cats: ["security"], apps: false, age: 0, restart: "needed", hours: 0, together: 1, stop: true, late: false, locked: true, ...(s || {}), ...preset };
+    if ([d.hosts, d.groups, d.types].filter((x) => x.length).length > 1) Object.assign(d, { hosts: s?.machines || d.hosts, groups: [], types: [] });
+    const w = { every: "week", time: "03:00", days: [6], nth: 1, day: 6, date: "", ...d.when };
+    if (!w.days?.length) w.days = [6];
+    const scope = d.all ? "all" : d.groups.length ? "groups" : d.types.length ? "types" : "hosts";
+    const pickCats = CATS().filter((c) => c.id !== "optional");
+    const cats = d.cats.join(","), kind = !cats ? "all" : cats === "security" ? "security" : cats === "security,fix" ? "both" : "custom";
+    const tick = (name, value, label, on, indent = false) => `<label class="checkbox-label" ${indent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" name="${name}" value="${esc(value)}" ${on ? "checked" : ""} /><span>${label}</span></label>`;
+
+    openModal(s ? (s.proposed ? "Review this proposal" : "Edit schedule") : "New schedule", s?.proposed ? `${s.by} proposes this. Change what you like, then turn it on.` : "", `
+      <form id="scForm" class="form-stack" novalidate>
+        <div><label class="field-label" for="sc_name">Name</label><input id="sc_name" class="input" maxlength="60" value="${esc(d.name)}" placeholder="e.g. Weekend updates" autocomplete="off" /></div>
+        <div>
+          <label class="field-label" for="sc_scope">Machines</label>
+          <select id="sc_scope" class="select">${opts([["all", "All machines, including ones you add later"], ...((st.groups || []).length ? [["groups", "Folders…"]] : []), ["types", "Kinds of machines…"], ["hosts", "Only the ones I choose…"]], scope)}</select>
+          <div class="pick-list hidden" data-scope="groups" style="margin-top:8px;">${(st.groups || []).map((g) => tick("sc_groups", g, esc(g), d.groups.includes(g))).join("")}</div>
+          <div class="pick-list hidden" data-scope="types" style="margin-top:8px;">${(st.categories || []).map((c) => tick("sc_types", c.id, esc(c.title), d.types.includes(c.id))).join("")}</div>
+          <div class="pick-list hidden" data-scope="hosts" style="margin-top:8px;">${hosts.length ? hosts.map((h) => tick("sc_hosts", h.name, esc(h.name), d.hosts.includes(h.name), h.parent)).join("") : `<span class="row-sub">No machines yet</span>`}</div>
+        </div>
+        <div class="form-grid">
+          <div><label class="field-label" for="sc_every">How often</label><select id="sc_every" class="select">${opts([["day", "Every day"], ["week", "Every week"], ["month", "Every month"], ["once", "Once"]], w.every)}</select></div>
+          <div><label class="field-label" for="sc_time">Time</label><input id="sc_time" type="time" class="input" value="${esc(w.time)}" /></div>
+        </div>
+        <div class="days hidden" data-every="week" role="group" aria-label="Days of the week">${WEEKDAYS.map((x, i) => `<button type="button" class="day ${w.days.includes(i) ? "active" : ""}" data-day="${i}" aria-pressed="${w.days.includes(i)}" aria-label="${x}">${x.slice(0, 3)}</button>`).join("")}</div>
+        <div class="form-grid hidden" data-every="month">
+          <div><label class="field-label" for="sc_nth">Which one</label><select id="sc_nth" class="select">${opts([[1, "First"], [2, "Second"], [3, "Third"], [4, "Fourth"], [-1, "Last"]], w.nth)}</select></div>
+          <div><label class="field-label" for="sc_day">Day of the month</label><select id="sc_day" class="select">${opts(WEEKDAYS.map((x, i) => [i, x]), w.day)}</select></div>
+        </div>
+        <div class="hidden" data-every="once"><label class="field-label" for="sc_date">Date</label><input id="sc_date" type="date" class="input" value="${esc(w.date || new Date(Date.now() + 86400000 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10))}" /></div>
+        <div class="form-grid">
+          <div><label class="field-label" for="sc_kind">Install</label><select id="sc_kind" class="select">${opts([["security", "Security updates only"], ["both", "Security updates and fixes"], ["all", "All updates"], ["custom", "Choose the kinds…"], ["none", "Nothing, only restart"]], d.patch ? kind : "none")}</select></div>
+          <div><label class="field-label" for="sc_restart">Afterwards</label><select id="sc_restart" class="select">${opts([["needed", "Restart if an update needs it"], ["always", "Always restart"], ["no", "Do not restart"]], d.restart)}</select></div>
+        </div>
+        <div id="sc_cats" class="pick-list tall hidden">${pickCats.map((c) => tick("sc_cat", c.id, `${esc(c.title)} <span class="muted">${esc(c.text)}</span>`, d.cats.includes(c.id))).join("")}</div>
+        ${tick("sc_locked", "1", `Also run while this window is locked <span class="muted">The vault then stays open in this PC's memory after the window locks. AI apps are locked out all the same.</span>`, d.locked)}
+        <div id="sc_hint" class="caution-box hidden" role="status"></div>
+        <details class="more">
+          <summary>More options</summary>
+          <div class="form-stack">
+            <div class="form-grid">
+              <div><label class="field-label" for="sc_together">Machines at the same time</label><select id="sc_together" class="select">${opts([[1, "One after the other"], [2, "Up to 2"], [4, "Up to 4"], [8, "Up to 8"]], d.together)}</select></div>
+              <div><label class="field-label" for="sc_hours">Start no further machine after</label><select id="sc_hours" class="select">${opts([[0, "No limit"], ...[1, 2, 3, 4, 6, 8, 12].map((n) => [n, plural(n, "hour")])], d.hours)}</select></div>
+            </div>
+            <div data-patch="1"><label class="field-label" for="sc_age">Wait after an update came out</label><select id="sc_age" class="select">${opts([[0, "Do not wait"], ...[...new Set([3, 7, 14, 30, d.age])].filter(Boolean).sort((a, b) => a - b).map((n) => [n, `${plural(n, "day")}, so that others find its faults first`])], d.age)}</select></div>
+            <div class="fieldset">
+              <div data-patch="1">${tick("sc_apps", "1", "Also update Docker containers (Compose), Snap, Flatpak and Windows apps", d.apps)}</div>
+              ${tick("sc_stop", "1", "If an update or a restart fails on one machine, do not start the others", d.stop)}
+              ${tick("sc_late", "1", "If PatchPilot was closed at that time, do it as soon as it is open again", d.late)}
+            </div>
+          </div>
+        </details>
+        <div class="modal-foot">
+          <div id="sc_err" class="err-text" role="alert"></div>
+          ${s ? `<button type="button" id="sc_del" class="btn-danger">${s.proposed ? "Discard" : "Delete"}</button>` : "<span></span>"}
+          <div class="btn-row"><button type="button" class="btn" onclick="PP.closeModal()">Cancel</button><button id="sc_save" type="submit" class="btn-acc">${s ? (s.proposed ? "Turn on" : "Save") : "Create schedule"}</button></div>
+        </div>
+      </form>`, dirtyGuard("scForm"), true);
+
+    const form = $("scForm"), v = (x) => $(`sc_${x}`).value, on = (x) => form.querySelector(`input[name="sc_${x}"]`).checked;
+    const ticked = (x) => [...form.querySelectorAll(`input[name="sc_${x}"]:checked`)].map((c) => c.value);
+    const days = () => [...form.querySelectorAll(".day.active")].map((b) => Number(b.dataset.day));
+    const picked = () => ({ security: ["security"], both: ["security", "fix"], all: [], none: [], custom: ticked("cat") })[v("kind")];
+    const names = () => ({ all: hosts, groups: hosts.filter((h) => ticked("groups").includes(groupOf(h))), types: hosts.filter((h) => ticked("types").includes(CATEGORY_OF(h))), hosts: hosts.filter((h) => ticked("hosts").includes(h.name)) })[v("scope")];
+    function look() {
+      form.querySelectorAll("[data-scope]").forEach((x) => x.classList.toggle("hidden", x.dataset.scope !== v("scope")));
+      form.querySelectorAll("[data-every]").forEach((x) => x.classList.toggle("hidden", x.dataset.every !== v("every")));
+      form.querySelectorAll("[data-patch]").forEach((x) => x.classList.toggle("hidden", v("kind") === "none"));
+      $("sc_cats").classList.toggle("hidden", v("kind") !== "custom");
+      const list = names(), say = [];
+      const pve = list.filter((h) => h.kind === "proxmox").map((h) => h.name), whole = list.filter((h) => h.whole).map((h) => h.name);
+      const net = list.filter((h) => CATEGORY_OF(h) === "network").map((h) => h.name), owrt = list.filter((h) => h.kind === "openwrt").map((h) => h.name);
+      if (pve.length && v("restart") !== "no") say.push(`A restart of ${someNames(pve)} takes down every VM and container on it for a few minutes.`);
+      if (net.length) say.push(`While ${someNames(net)} ${net.length === 1 ? "is" : "are"} updated or restarted, your network can be down. PatchPilot does routers last.`);
+      if (owrt.length && v("kind") === "all") say.push(`OpenWrt advises against upgrading all packages at once, because it can fill or break a small router (${someNames(owrt)}).`);
+      const kept = list.filter((h) => h.parent && h.snapshot).map((h) => h.name);
+      if (kept.length && v("kind") !== "none" && v("every") !== "once") say.push(`Before each update PatchPilot takes a safety snapshot of ${someNames(kept)}. They stay on your Proxmox storage until you delete them under Snapshots.`);
+      if (whole.length && (picked().length || Number(v("age"))) && v("kind") !== "none") say.push(`${someNames(whole)} can only be updated as a whole. ${whole.length === 1 ? "It is" : "They are"} left out while updates of other kinds wait there.`);
+      $("sc_hint").innerHTML = say.map((x) => `<div>${esc(x)}</div>`).join("");
+      $("sc_hint").classList.toggle("hidden", !say.length);
+    }
+    form.addEventListener("click", (e) => {
+      const b = e.target.closest(".day");
+      if (!b) return;
+      b.classList.toggle("active");
+      b.setAttribute("aria-pressed", String(b.classList.contains("active")));
+      form.dataset.dirty = "1";
+    });
+    form.addEventListener("change", look);
+    trackDirty("scForm");
+    look();
+    $("sc_del")?.addEventListener("click", () => window.PP.deleteSchedule(s.id, s.proposed));
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      $("sc_err").textContent = "";
+      if (!v("name").trim()) { fieldError("sc_name", "Give the schedule a name."); $("sc_name").focus(); return; }
+      const when = { every: v("every"), time: v("time"), days: days(), nth: Number(v("nth")), day: Number(v("day")), date: v("date") }, how = v("scope");
+      if (v("kind") === "custom" && !picked().length) { $("sc_err").textContent = "Choose at least one kind of update."; return; }
+      const body = {
+        ...(s ? { id: s.id } : {}), name: v("name").trim(), on: s && !s.proposed ? s.on : true, when, all: how === "all", hosts: how === "hosts" ? ticked("hosts") : [], groups: how === "groups" ? ticked("groups") : [], types: how === "types" ? ticked("types") : [],
+        patch: v("kind") !== "none", cats: picked(), apps: on("apps"), age: Number(v("age")), restart: v("restart"), hours: Number(v("hours")), together: Number(v("together")), stop: on("stop"), late: on("late"), locked: on("locked"),
+      };
+      try {
+        const r = await withBusy($("sc_save"), "Saving…", () => api("POST", "/api/schedules", body));
+        closeModal();
+        const x = (ui.state.schedules || []).find((y) => y.id === r.id);
+        toast(x?.on ? `Saved. Next run: ${fmtWhen(x.next)}` : "Saved. It is turned off.");
+        if (ui.view !== "schedule") go("schedule");
+      } catch (ex) { if ($("sc_err")) $("sc_err").textContent = ex.message; else toast(ex.message, "bad"); }
+    });
+  }
+
+
   // ---------- Modals ----------
-  function openModal(title, sub, html, guard = null) {
+  function openModal(title, sub, html, guard = null, wide = false) {
     const back = $("modalBackdrop");
     if (back.classList.contains("hidden")) ui.modalReturn = document.activeElement;
+    $("modalCard").classList.toggle("wide", wide);
     $("modalTitle").textContent = title;
     $("modalSub").textContent = sub || "";
     $("modalBody").innerHTML = html;
@@ -3282,20 +3827,24 @@
     });
   }
 
+  // Both dialogs end with a Done button once the app is in
+  const finishConnect = () => {
+    $("modalBody").insertAdjacentHTML("beforeend", `<div class="btn-row" style="justify-content:flex-end; margin-top:14px;"><button type="button" id="connectDone" class="btn-acc">Done</button></div>`);
+    $("connectDone").addEventListener("click", closeModal);
+    $("connectDone").focus();
+  };
   function openConnectAiModal() {
-    let form = null;
-    openModal(
-      "Connect an AI app",
-      "Each app gets its own token, which you can limit or revoke at any time.",
-      `<div class="form-stack">${tokenFormHtml("modal")}</div>`,
-      () => (form?.created() && !form.copied() ? "You have not copied the config yet, and it is shown only once." : "")
-    );
-    form = wireTokenForm("modal");
+    openModal("Connect an AI app", "Each app gets its own token, which only works for that one app.", `<div id="modal_connect"></div>`, null, true);
+    connectPanel("modal_connect", { onDone: finishConnect });
+  }
+  function openHello(id) {
+    openModal("An AI app says hello", "Give it a name and decide what it may do.", `<div id="hello_box"></div>`, null, true);
+    connectPanel("hello_box", { only: id, onDone: finishConnect });
   }
 
   // ---------- Live Activity Log Drawer ----------
   const logVisible = (l) => ui.logFilter !== "warn" || l.level === "warn" || l.level === "bad";
-  const JOB_WORD = { waiting: "waiting", running: "running", done: "done", failed: "failed" };
+  const JOB_WORD = { waiting: "waiting", running: "running", done: "done", failed: "failed", skipped: "left out" };
   const logText = (l) => `<span class="log-ts">${esc(l.ts)}</span> <span class="log-${esc(l.level)}">${esc(l.text)}</span>`;
 
   // The log as blocks: one per piece of work (executor => machines), plus blocks for what the app itself says
@@ -3315,7 +3864,7 @@
     return out;
   }
   const jobState = (j, name) => j.hosts.find((x) => x.name === name)?.status || "done";
-  const jobCount = (j) => `${j.hosts.filter((x) => x.status === "done" || x.status === "failed").length}/${j.hosts.length}`;
+  const jobCount = (j) => `${j.hosts.filter((x) => x.status !== "waiting" && x.status !== "running").length}/${j.hosts.length}`;
 
   function hackerHtml() {
     const lines = (list, cls = "") => list.map((l) => `<div class="log-line ${cls}" data-key="l${l.seq}">${logText(l)}</div>`).join("");
@@ -3337,7 +3886,7 @@
   function simpleHtml() {
     const list = [...ui.jobs.values()].filter((j) => !j.end || j.id > ui.clearedJobs).sort((a, b) => Number(Boolean(a.end)) - Number(Boolean(b.end)) || b.id - a.id).slice(0, 20);
     const last = (j, name) => ui.logs.findLast((l) => l.job === j.id && l.host === name && l.level !== "dim" && !/^(\$|scanning )/.test(l.text))?.text || "";
-    const mark = { waiting: '<span class="dot dot-muted" aria-hidden="true"></span>', running: SPIN, done: '<span class="dot dot-ok" aria-hidden="true"></span>', failed: '<span class="dot dot-bad" aria-hidden="true"></span>' };
+    const mark = { waiting: '<span class="dot dot-muted" aria-hidden="true"></span>', running: SPIN, done: '<span class="dot dot-ok" aria-hidden="true"></span>', failed: '<span class="dot dot-bad" aria-hidden="true"></span>', skipped: '<span class="dot dot-muted" aria-hidden="true"></span>' };
     return list.map((j) => `
       <section class="card work-card" data-key="w${j.id}">
         <div class="work-head"><div><span class="strong">${esc(j.by)}</span> <span class="muted">· ${esc(j.action)}</span></div>
@@ -3345,7 +3894,7 @@
         ${j.hosts.map((x) => `
           <div class="work-dev" data-key="${esc(x.name)}">${mark[x.status]}
             <div class="row-text"><span>${esc(x.name)}</span>${last(j, x.name) ? `<span class="row-sub">${esc(last(j, x.name).slice(0, 160))}</span>` : ""}</div>
-            <span class="small ${x.status === "failed" ? "work-bad" : "muted"}">${{ waiting: "Waiting", running: "Working…", done: "Done", failed: "Failed" }[x.status]}</span></div>`).join("")}
+            <span class="small ${x.status === "failed" ? "work-bad" : "muted"}">${{ waiting: "Waiting", running: "Working…", done: "Done", failed: "Failed", skipped: "Left out" }[x.status]}</span></div>`).join("")}
       </section>`).join("") || `<div class="empty-state"><div class="empty-title">Nothing is running</div><div class="empty-sub">Scans, patches and what your AI apps do show up here.</div></div>`;
   }
 
@@ -3399,26 +3948,30 @@
     if (errors.length) toast(errors.join("\n"), "bad");
   };
 
-  // When one machine has updates from several places, ask which of them to install.
+  // Which updates to install, asked where there is a choice. run(parts, cats): null means everything, or for parts just the system.
   function choosePatch(names, label, run) {
-    const h = names.length === 1 ? hostByName(names[0]) : null;
-    const found = h ? (h.patch_parts || []).filter((p) => patchable(h).some((u) => srcOf(u) === p)) : [];
-    if (!h || !found.length || (found.length === 1 && found[0] === h.patch_parts[0])) return run(null);
-    openModal(`What should be updated on ${h.name}?`, "", `
+    const hosts = names.map(hostByName).filter(Boolean), one = hosts.length === 1 ? hosts[0] : null, all = hosts.flatMap(patchable);
+    const found = one ? (one.patch_parts || []).filter((p) => all.some((u) => srcOf(u) === p)) : [];
+    const cats = catCounts(all), whole = hosts.filter((h) => h.whole && patchable(h).length).map((h) => h.name);
+    const places = found.length > 1 || (found.length === 1 && found[0] !== one.patch_parts[0]);
+    if (!places && (cats.length < 2 || (one && one.whole))) return run(null, null);
+    const row = (name, value, title, n) => `<label class="checkbox-label"><input type="checkbox" name="${name}" value="${value}" checked /><span>${esc(title)} <span class="muted">(${n})</span></span></label>`;
+    openModal(`What should be updated on ${one ? one.name : plural(hosts.length, "machine")}?`, "", `
       <div class="form-stack">
-        <div class="fieldset">
-          ${found.map((p) => `<label class="checkbox-label"><input type="checkbox" value="${p}" checked /><span>${SOURCES[p]} <span class="muted">(${plural(patchable(h).filter((u) => srcOf(u) === p).length, "update")})</span></span></label>`).join("")}
-        </div>
+        ${cats.length > 1 ? `<fieldset class="fieldset"><legend class="field-label">Kinds of updates</legend>${cats.map(([c, n]) => row("cat", c.id, c.title, n)).join("")}</fieldset>` : ""}
+        ${places ? `<fieldset class="fieldset"><legend class="field-label">Where from</legend>${found.map((p) => row("part", p, SOURCES[p], all.filter((u) => srcOf(u) === p).length)).join("")}</fieldset>` : ""}
+        ${whole.length && cats.length > 1 ? `<p class="row-sub">${esc(someNames(whole))} can only be updated as a whole, so ${whole.length === 1 ? "it needs" : "they need"} all kinds.</p>` : ""}
         <div id="partErr" class="field-err hidden" role="alert">Choose at least one.</div>
         <div class="btn-row" style="justify-content:flex-end;"><button id="partCancel" class="btn">Cancel</button><button id="partOk" class="btn-acc">${esc(label)}</button></div>
       </div>
     `);
+    const ticked = (name) => [...$("modalBody").querySelectorAll(`input[name=${name}]:checked`)].map((x) => x.value);
     $("partCancel").addEventListener("click", closeModal);
     $("partOk").addEventListener("click", () => {
-      const parts = [...$("modalBody").querySelectorAll("input:checked")].map((x) => x.value);
-      if (!parts.length) { $("partErr").classList.remove("hidden"); return; }
+      const c = ticked("cat"), p = ticked("part");
+      if ((cats.length > 1 && !c.length) || (places && !p.length)) { $("partErr").classList.remove("hidden"); return; }
       closeModal();
-      run(parts);
+      run(places ? p : one ? found : null, cats.length > 1 && c.length < cats.length ? c : null);
     });
     return undefined;
   }
@@ -3454,6 +4007,7 @@
     openAddMachineStep2,
     openEditMachine,
     openConnectAiModal,
+    openHello,
 
     setSearch(val) { ui.machineSearch = val; renderScreen(); },
     setMachineFilter(f) { ui.machineFilter = f; renderScreen(); },
@@ -3549,7 +4103,63 @@
       });
     },
     requestPatch(names) {
-      return choosePatch(names, "Queue patch", (parts) => attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names, parts }), "Patch")));
+      return choosePatch(names, "Queue patch", (parts, cats) => attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names, parts, cats }), "Patch")));
+    },
+
+    // Updates page
+    setUpdCat(c) { ui.updCat = c; ui.updSkip.clear(); renderScreen(); },
+    setUpdType(t) { ui.updType = t; ui.updSkip.clear(); renderScreen(); },
+    setUpdView(v) { ui.updView = v; renderScreen(); },
+    updTick(name, on) { if (on) ui.updSkip.delete(name); else ui.updSkip.add(name); renderScreen(); },
+    sortUpdate(id, category) {
+      return attempt(async () => {
+        await api("POST", "/api/updates/sort", { items: [{ id, category }] });
+        toast(category === "unsorted" ? "Not sorted any more" : `Sorted: ${catInfo(category).title}`);
+      });
+    },
+    installCat(now) {
+      const names = updateNames(), cats = [ui.updCat], many = catInfo(ui.updCat).many;
+      if (!names.length) return undefined;
+      if (!now) return attempt(async () => sayQueued(await api("POST", "/api/approvals/request-patch", { names, cats }), cap(many)));
+      const bare = names.map(hostByName).filter((h) => h?.parent && !h.snapshot).map((h) => h.name);
+      openConfirm(`Install ${many} now?`, `On ${names.join(", ")}, right away and without the approval step. Nothing else is installed.${bare.length ? `\n\nSafety snapshots are off for ${bare.join(", ")}, so this cannot be rolled back there.` : ""}`, "Install now", false, async () => {
+        await api("POST", "/api/hosts/patch-now", { names, cats });
+        toast(`Installing ${many} on ${plural(names.length, "machine")}…`);
+      });
+      return undefined;
+    },
+    planCat() {
+      const some = ui.updSkip.size > 0, type = ui.updType;
+      openSchedule(null, { name: catInfo(ui.updCat).title, cats: [ui.updCat], all: !some && type === "all", types: !some && type !== "all" ? [type] : [], hosts: some ? updateNames() : [] });
+    },
+
+    // Schedule
+    newSchedule() { openSchedule(); },
+    editSchedule(id) { const s = (ui.state.schedules || []).find((x) => x.id === id); if (s) openSchedule(s); },
+    toggleRun(id) { toggleIn(ui.openRuns, id); },
+    switchSchedule(id, on) {
+      return attempt(async () => {
+        await api("POST", `/api/schedules/${encodeURIComponent(id)}/${on ? "on" : "off"}`);
+        const s = (ui.state.schedules || []).find((x) => x.id === id);
+        toast(on ? `On. Next run: ${fmtWhen(s.next)}` : `${s.name} is off`);
+      });
+    },
+    runSchedule(id) {
+      const s = (ui.state.schedules || []).find((x) => x.id === id);
+      if (!s) return;
+      openConfirm(`Run ${s.name} now?`, `${cap(s.what_text)} on ${s.machines.join(", ")}.${s.restart === "no" ? "" : "\n\nA restart interrupts everything that runs on the machine."}`, "Run now", s.restart === "always", async () => {
+        await api("POST", `/api/schedules/${encodeURIComponent(id)}/run`);
+        toast(`${s.name} is running`);
+      });
+    },
+    stopSchedule() { return attempt(async () => { await api("POST", "/api/schedules/stop"); toast("No further machine is started"); }); },
+    deleteSchedule(id, proposed) {
+      const s = (ui.state.schedules || []).find((x) => x.id === id);
+      if (!s) return;
+      openConfirm(proposed ? `Discard ${s.name}?` : `Delete ${s.name}?`, proposed ? `The proposal of ${s.by} is removed.` : "It does not run any more. What it did so far stays in the list below.", proposed ? "Discard" : "Delete", true, async () => {
+        await api("DELETE", `/api/schedules/${encodeURIComponent(id)}`);
+        toast(proposed ? "Proposal discarded" : `${s.name} deleted`);
+      });
     },
     requestReboot(names) {
       closeMoreMenu();
@@ -3563,8 +4173,9 @@
       const router = { openwrt: "\nOpenWrt advises against upgrading all packages at once: it can fill a small router's storage or break it.",
         opnsense: "\nYour internet connection can drop, and OPNsense may restart by itself. Download a configuration backup first.",
         mikrotik: "\nThe router restarts by itself, so the network is down for a minute or two. Make a backup first." }[h?.kind] || "";
-      choosePatch(names, "Continue", (parts) => openConfirm("Patch now?", `Install ${parts ? parts.map((p) => SOURCES[p].toLowerCase()).join(" and ") : "all system updates"} on ${names.join(", ")} right away, without the approval step.${snap}${router}`, "Patch now", Boolean(router), async () => {
-        await api("POST", "/api/hosts/patch-now", { names, parts });
+      const what = (parts, cats) => (cats ? `only ${cats.map((c) => catInfo(c).many).join(" and ")}` : parts?.length ? parts.map((p) => SOURCES[p].toLowerCase()).join(" and ") : "all system updates");
+      choosePatch(names, "Continue", (parts, cats) => openConfirm("Patch now?", `Install ${what(parts, cats)} on ${names.join(", ")} right away, without the approval step.${snap}${router}`, "Patch now", Boolean(router), async () => {
+        await api("POST", "/api/hosts/patch-now", { names, parts, cats });
         toast(`Patching ${names.join(", ")}…`);
       }));
     },
@@ -3690,6 +4301,25 @@
     },
 
     // AI Access
+    declineHello(id) {
+      const i = callers().find((x) => x.id === id);
+      if (!i) return;
+      openConfirm(`Decline ${callerName(i)}?`, `It came from ${i.hello.place}. Its token stops working at once. You can make a new invitation at any time.`, "Decline", true, async () => {
+        await api("POST", "/api/agents/decline", { id });
+        toast("Declined. Its token does not work any more.");
+      });
+    },
+    lockAgent(key, to) {
+      const a = (ui.state.agents || []).find((x) => x.id === key), who = a?.[to];
+      if (!who) return;
+      openConfirm(to === "used" ? `Lock ${a.name}?` : `Let ${who.place} use this token?`,
+        to === "used" ? `Its token then only works for ${who.place}, the app that used it last.${who.key ? "" : "\n\nIt brought no key of its own, so the lock only checks where the app comes from. Connecting the app again is safer."}`
+          : `Do this only if you know that it is ${a.name}, for example after an update of the app.\n\nThe token then works for ${who.place} and no longer for ${a.lock?.place || "the old one"}.`,
+        to === "used" ? "Lock" : "Yes, this is my app", to !== "used", async () => {
+          await api("PUT", `/api/agents/${encodeURIComponent(key)}/lock`, { to });
+          toast(`${a.name} now belongs to ${who.place}`);
+        });
+    },
     openPermissions(key) {
       const agent = (ui.state?.agents || []).find((a) => a.id === key);
       if (!agent) return;
@@ -3866,7 +4496,7 @@
         ui.lockedByUser = true;
         await api("POST", "/api/vault/lock");
       };
-      if (ui.state?.mcp_keep && ui.state.mcp?.enabled !== false) return attempt(run);      // only the window locks, connections stay open
+      if ((ui.state?.mcp_keep && ui.state.mcp?.enabled !== false) || ui.state?.plans_next || ui.state?.plans_now) return attempt(run);      // only the window locks, connections stay open
       const active = (ui.state?.hosts || []).filter((h) => Object.values(WORKING).includes(hostJob(h))).map((h) => h.name);
       if (!active.length) return attempt(run);
       openConfirm("Lock while work is running?", `Locking cuts the connection to ${active.join(", ")} in the middle of a patch, reboot or command. That can leave updates half installed.`, "Lock anyway", true, run);

@@ -9,7 +9,7 @@ Security guarantees:
 import asyncio, base64, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, backup, certs, engine, firewall, folders, link, mcp_server, scan, ssh, theme
+from . import __version__, backup, certs, engine, firewall, folders, link, mcp_server, pairing, scan, schedule, sorting, ssh, theme
 
 log = logging.getLogger("patchpilot.ui")
 
@@ -47,6 +47,7 @@ TYPES = [
     {"id": "portainer", "kind": "portainer", "cat": "virtual", "icon": "container", "title": "Portainer", "desc": "Shows containers through the Portainer API, read-only"},
 ]
 KIND_ICON = {"proxmox": "hypervisor", "openwrt": "router", "docker": "container", "portainer": "container", "windows": "desktop", "opnsense": "shield", "pfsense": "shield", "mikrotik": "router", "unifi": "router"}
+UPDATE_CATS = [{"id": c, "title": x[0], "text": x[1], "one": x[2], "many": x[3], "choice": c in sorting.CHOICES} for c, x in sorting.CATS.items()]
 
 def web_dir():
     """Locate bundled web UI assets in both dev/editable installs and PyInstaller --onefile builds."""
@@ -67,28 +68,39 @@ def link_command():
     return (sys.executable, ["--link"]) if getattr(sys, "frozen", False) else (sys.executable, ["-m", "patchpilot.link"])
 
 
+def _env(tok):
+    return {"PATCHPILOT_TOKEN": tok, **{k: os.environ[k] for k in ("PATCHPILOT_DIR",) if os.environ.get(k)}}
+
+
+def _claude_code(tok, name="patchpilot"):
+    """The command that adds the link to Claude Code, for all projects."""
+    exe, args = link_command()
+    env = [f'-e "{k}={x}"' if " " in x else f"-e {k}={x}" for k, x in _env(tok).items()]
+    return " ".join(["claude mcp add --scope user", name, *env, "--", f'"{exe}"', *args])
+
+
 def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
-    """Ready-to-paste client configuration snippets for each AI tool. remote: the app runs on another device."""
+    """What the owner pastes into an app that cannot set itself up. remote: the app runs on another device."""
     hdr = f"Bearer {tok}"
     exe, args = link_command()
-    env = {"PATCHPILOT_TOKEN": tok, **{k: os.environ[k] for k in ("PATCHPILOT_DIR",) if os.environ.get(k)}}
-    link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": env}}}, indent=2)
+    link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": _env(tok)}}}, indent=2)
     keep = " It starts PatchPilot.exe from where it is now, so do not move or rename that file."
     antigravity = "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers."
-    cert = (f"First copy {certs.CA_FILE} to that device and let it trust the file (AI Access > Certificate > Show file). " if remote else
-            "" if trusted else "First let this PC trust PatchPilot's certificate (Trust on this PC, here or under AI Access > Certificate). ")
+    cert = f"First copy {certs.CA_FILE} to that device and let it trust the file (AI Access > Certificate > Show file). " if remote else ""
     out = {
+        "Claude Code": {
+            "hint": cert + "Run this in a terminal, then start a new Claude Code session. If it says that patchpilot already exists, run this first: claude mcp remove --scope user patchpilot",
+            "text": f'claude mcp add --scope user --transport http {name} {url} --header "Authorization: {hdr}"' if remote else _claude_code(tok, name),
+        },
         "Antigravity": {
             "hint": cert + antigravity if remote else antigravity + keep,
             "text": json.dumps({"mcpServers": {name: {"serverUrl": url, "headers": {"Authorization": hdr}}}}, indent=2) if remote else link,
         },
-        "Claude Code": {
-            "hint": cert + "Run this in a terminal:",
-            "text": f'claude mcp add --transport http {name} {url} --header "Authorization: {hdr}"',
-        },
         "Other / generic": {
-            "hint": cert + "Any client that supports Streamable HTTP MCP servers:",
-            "text": f"URL:      {url}\nHeader:   Authorization: {hdr}",
+            "hint": cert + "Any client that supports Streamable HTTP MCP servers:" if remote else
+                    "Most apps can start a program as their MCP server; use the first part then. An app that only takes an address needs the second part, and this PC must trust "
+                    + ("PatchPilot's certificate (it does)." if trusted else "PatchPilot's certificate (AI Access > Certificate)."),
+            "text": ("" if remote else f"{link}\n\n") + f"URL:      {url}\nHeader:   Authorization: {hdr}",
         },
     }
     if not remote:
@@ -98,6 +110,27 @@ def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
             "text": link,
         }
     return out
+
+
+def invitation(url, tok, until, remote=False, ca=""):
+    """The text the owner gives to an AI app that can set itself up."""
+    exe, args = link_command()
+    env = "\n".join(f"   environment variable: {k}={x}" for k, x in _env(tok).items())
+    last = ("Tell me to confirm you in the PatchPilot window. Then call its tool \"capabilities\" and tell me what you may do.\n\n"
+            f"The token is an invitation for one app. It works once and only until {until}; after that it belongs to you alone. Do not save it anywhere else.")
+    restart = "If I have to restart you or refresh something for that, tell me exactly what to do."
+    if not remote:
+        return (f"Please connect yourself to PatchPilot. It runs on this PC, looks after the updates of my machines, and is an MCP server.\n\n"
+                f"1. Add it to your own MCP servers, for all projects (if there is one named patchpilot already, replace it):\n   name: patchpilot\n   command: {exe}\n   arguments: {' '.join(args)}\n{env}\n"
+                f"   In Claude Code that is: {_claude_code(tok)}\n"
+                f"2. Start it once, so that it says hello to PatchPilot. In Claude Code: claude mcp list\n   {restart}\n3. {last}")
+    return (f"Please connect yourself to PatchPilot. It runs on another PC in my network ({certs.pc_name()}), looks after the updates of my machines, and is an MCP server.\n\n"
+            f"1. Make a key of your own: 40 random letters and digits. Use a command for it, for example \"openssl rand -hex 20\", and do not show it in this chat.\n"
+            f"2. PatchPilot uses a certificate of its own. Save the one below as a file and let your app trust it (Claude Code: set NODE_EXTRA_CA_CERTS to that file). "
+            f"Ask me before you change anything for the whole device.\n"
+            f"3. Add PatchPilot to your own MCP servers, for all projects (if there is one named patchpilot already, replace it):\n   name: patchpilot\n   type: Streamable HTTP\n   address: {url}\n"
+            f"   header: Authorization: Bearer {tok}.<your own key>\n   Your key follows directly after the token and a dot.\n"
+            f"4. Connect once, so that you say hello to PatchPilot. {restart}\n5. {last}\n\n{ca.strip()}")
 
 
 def downloads_dir():
@@ -145,6 +178,7 @@ class AppController:
         self.scanning = set()                    # machine names being scanned right now
         self.scan_errors = {}                    # machine name -> {"t", "msg"} of a failed scan, until the next good one
         self.rescanning = set()                  # machines being rescanned because their patch just finished
+        self.plans = schedule.Planner(self.v)    # planned updates and restarts
         self._work_seen = 0                      # last time the auto-lock check saw a patch running
         self._lock_waiting = False
         self.on_quit = None                      # set by the desktop window: closes it without asking again
@@ -157,6 +191,7 @@ class AppController:
 
         if enable_timers and not smoke:
             threading.Thread(target=self._watchdog_loop, daemon=True).start()
+            threading.Thread(target=self._plan_loop, daemon=True).start()
 
     def _attach_log_listener(self):
         if not self._lh:
@@ -328,12 +363,24 @@ class AppController:
             self.settings["lan"] = False
             self.add_log("*", "warn", "use from other devices was turned off: choose which addresses may connect, then turn it on again")
             self.save_settings()
+        self._tidy_keys()
         if self.srv is None and self.settings.get("mcp", True):
             self._serve()
             threading.Thread(target=self._wait_servers, daemon=True).start()
         if not self._auto_started and not self.smoke:
             self._auto_started = True
             threading.Thread(target=self._auto_scan_loop, daemon=True).start()
+
+    def _tidy_keys(self):
+        """Keys the link made for apps that are not connected any more."""
+        folder = os.path.dirname(link.key_file(self.appdir, ""))
+        try: files = os.listdir(folder)
+        except OSError: return
+        for f in set(files) - {os.path.basename(link.key_file(self.appdir, k)) for k in self.v.data["agents"]}:
+            path = os.path.join(folder, f)
+            try:
+                if f.endswith(".key") and time.time() - os.path.getmtime(path) > 86400: os.remove(path)      # younger ones may belong to an open invitation
+            except OSError: pass
 
     def _serve(self, port=mcp_server.TLS_PORT):
         self.srv = mcp_server.serve_in_thread(self.v, port=port, lan=bool(self.settings.get("lan", False)), tls=True, allow=self.settings.get("allow", []))
@@ -454,19 +501,29 @@ class AppController:
             except Exception:
                 log.exception("could not renew the certificate")
 
+    def _plan_loop(self):
+        while not self._stop.wait(15):
+            try: self.plans.tick()
+            except Exception: log.exception("could not look for planned work")
+
+    def _planned_hosts(self):
+        """Machines a schedule is working on right now."""
+        run = self.plans.current
+        return {r["name"] for r in run["hosts"] if r["status"] == "running"} if run else set()
+
     def running_requests(self):
-        """Names of the machines on which an approved patch, reboot or command (from the app or an AI tool) is running right now."""
+        """Names of the machines on which an approved patch, reboot or command (from the app or an AI tool), or a schedule, is at work right now."""
         with self.v.lock:
             if self.v.locked:
                 return []
-            return sorted({p["host"] for p in self.v.data["pending"].values() if p["status"] == "running"})
+            return sorted({p["host"] for p in self.v.data["pending"].values() if p["status"] == "running"} | self._planned_hosts())
 
     def _patch_running(self):
-        """True while an approved patch, reboot or command, or the rescan right after a patch, is running."""
+        """True while an approved patch, reboot or command, the rescan right after a patch, or a schedule is running."""
         with self._lock:
             if self.rescanning:
                 return True
-        return bool(self.running_requests())
+        return self.plans.current is not None or bool(self.running_requests())
 
     def _autolock_due(self, now):
         """Idle long enough to lock? Locking closes every SSH connection, so a running patch is finished first."""
@@ -496,15 +553,20 @@ class AppController:
         """Minutes the MCP server outlives the app's lock; 0 = not at all, -1 = until PatchPilot is closed."""
         return int(self.settings.get("mcp_keep", 0)) if self.settings.get("mcp", True) else 0
 
+    def _plans_open(self):
+        """Does the vault have to stay open behind the locked window, because planned work is going on or due later?"""
+        return not self.v.locked and (self.plans.current is not None or schedule.next_locked(self.v) is not None)
+
     def _lock_check(self, now):
         if self.app_locked:
             keep = self._keep()
-            if keep >= 0 and now - self.app_locked_at >= keep * 60:
-                if not self._patch_running(): self.lock(everything=True)
+            if not self.v.apps_closed and keep >= 0 and now - self.app_locked_at >= keep * 60:      # the time of the AI apps is over
+                if not self._patch_running(): self.v.apps_closed = True
                 elif not self._lock_waiting:
                     self._lock_waiting = True
                     self.add_log("*", "warn", "locking the MCP server is waiting for running work to finish")
-        elif self._keep() and not self.v.locked:     # connections stay open, so running work is no reason to wait
+            if self.v.apps_closed and not self._plans_open() and not self._patch_running(): self.lock(everything=True)
+        elif not self.v.locked and (self._keep() or self._plans_open()):     # connections stay open, so running work is no reason to wait
             mins = int(self.settings.get("autolock", 30))
             if mins > 0 and now - self.last_active > mins * 60: self.lock()
         elif self._autolock_due(now): self.lock()
@@ -531,8 +593,9 @@ class AppController:
                     pass
 
     # ---------- Vault lifecycle
-    def create_vault(self, pw: str, given=None):
-        """given: folders to use, as in _chosen(). Never while there is a vault: a locked app must not get another one behind its owner's back."""
+    def create_vault(self, pw: str, given=None, mcp=True):
+        """given: folders to use, as in _chosen(). mcp=False: the MCP server stays off until the owner says that AI apps should use PatchPilot.
+        Never while there is a vault: a locked app must not get another one behind its owner's back."""
         if self.vault_there(): raise VaultError("This PC already has a vault")
         chosen, made = self._chosen(given or {}), False
         before, path, private = dict(self.settings), self.vault_path, self.v.private
@@ -540,7 +603,8 @@ class AppController:
         try:
             self.v.create(pw); made = True
             self._use(chosen)
-            if given: self._remember()
+            if not mcp: self.settings["mcp"] = False
+            if given or not mcp: self._remember()
         except BaseException:                    # nothing half done: no vault whose place is forgotten, and no place without a vault
             if made:
                 self.v.lock_now()
@@ -558,25 +622,29 @@ class AppController:
         if self.app_locked and not self.v.locked:
             if not self.v.check(pw): raise VaultError("wrong passphrase or corrupt vault")
             self.touch()
-            self.app_locked = False
+            self.app_locked = self.v.apps_closed = self.plans.window_locked = False
+            self.plans.window_since = time.time()
             self.add_log("*", "info", "app unlocked")
             return
         self.v.unlock(pw)
         self._seen = [time.time(), True]
-        engine.fail_interrupted(self.v)
+        engine.fail_interrupted(self.v); schedule.fail_interrupted(self.v)
         self.touch()
+        self.plans.window_since = time.time()
         self.start_mcp()
         self.add_log("*", "info", "vault unlocked")
 
     def lock(self, everything=False):
-        """Lock the window. The vault closes with it, and with that the MCP server, unless the owner lets the MCP server stay longer."""
-        if not everything and self._keep() and not self.v.locked:
+        """Lock the window. The vault closes with it, and with that the MCP server, unless the owner lets the MCP server stay longer or
+        planned updates are due: then it stays open in memory, and only for them."""
+        if not everything and not self.v.locked and (self._keep() or self._plans_open()):
             if not self.app_locked:
                 self.app_locked, self.app_locked_at = True, time.time()
+                self.v.apps_closed, self.plans.window_locked = not self._keep(), True
                 self._lock_waiting = False
-                self.add_log("*", "info", "app locked; the MCP server stays available")
+                self.add_log("*", "info", "app locked; planned updates still run, AI apps are locked out" if self.v.apps_closed else "app locked; the MCP server stays available")
             return
-        self.app_locked = self._lock_waiting = False
+        self.app_locked = self._lock_waiting = self.plans.window_locked = False
         if not self.v.locked:
             self.v.lock_now()
             ssh.close_all()
@@ -610,7 +678,7 @@ class AppController:
         """mode "replace" or "add". Without a vault (a new PC) this creates one in the folders given, protected by new_master."""
         b = backup.unpack(blob, pw)
         fresh = not self.vault_there()
-        if fresh: self.create_vault(new_master, given); mode = "replace"
+        if fresh: self.create_vault(new_master, given, mcp=bool(b["data"].get("agents"))); mode = "replace"
         self.require_unlocked()
         if self.running_requests(): raise VaultError("Wait until the running patch, reboot or command has finished")
         if mode not in ("replace", "add"): raise VaultError("Choose how to import")
@@ -693,11 +761,14 @@ class AppController:
             logs, log_seq, busy_list = [], since_log_seq, []
 
         there = self.vault_there()
+        with self.v.lock: plans_next = (schedule.next_locked(self.v) or 0) if not self.v.locked else 0
         base = {
             "version": __version__,
             "locked": self.locked,
-            "mcp_open": self.app_locked,         # locked window, MCP server still available
+            "mcp_open": self.app_locked and not self.v.apps_closed,      # locked window, MCP server still available
             "mcp_until": (self.app_locked_at + self._keep() * 60 if self._keep() > 0 else 0) if self.app_locked else 0,
+            "plans_next": plans_next,            # the next planned run that also works while the window is locked
+            "plans_now": self.plans.current is not None,
             "mcp_keep": int(self.settings.get("mcp_keep", 0)),
             "backup_dir": self.backup_dir(),
             "vault_exists": there,
@@ -714,6 +785,8 @@ class AppController:
             "mcp": mcp_info,
             "types": TYPES,
             "categories": CATEGORIES,
+            "update_cats": UPDATE_CATS,
+            "sort_request": mcp_server.SORT_PROMPT,
             "busy": busy_list,
             "work_seq": work_seq,
             "jobs": [] if self.locked else self.v.jobs.public(),
@@ -726,7 +799,8 @@ class AppController:
         if self.locked:
             return base
 
-        now = time.time()
+        now, planned = time.time(), self._planned_hosts()
+        seen = lambda w: {"t": w.get("t"), "place": pairing.place(w), "key": bool(w.get("key"))} if w else None
         with self.v.lock:
             hosts_out = []
             for n in self._ordered_host_names():
@@ -753,13 +827,14 @@ class AppController:
                     "tls_insecure": bool(ex.get("tls_insecure", False)),
                     "last_scan": h.get("last_scan"),
                     "access": h.get("access"),
-                    "job": "Scanning" if n in scanning else "",
+                    "job": "Scanning" if n in scanning else "Planned work" if n in planned else "",
                     "scan_error": err,
                     "group": ex.get("group") or "",
                     "icon": ex.get("icon") or "",
                     "auto_icon": next((t["icon"] for t in TYPES if t["id"] == ex.get("type")), None) or ("container" if ex.get("via") == "pct" else KIND_ICON.get(h["kind"], "server")),
                     "checks": self._checks(h),
                     "patch_parts": engine.patch_parts(h),
+                    "whole": engine.whole(h),    # can only be updated all at once
                     "last_patch": h.get("last_patch"),
                 })
 
@@ -784,6 +859,9 @@ class AppController:
                     "snapshot": p.get("snapshot", ""),
                     "tail": p.get("tail", ""),
                     "will_snapshot": bool(ex.get("parent") and ex.get("snapshot", True) and p.get("action", "patch") == "patch"),
+                    "what": p.get("what", ""),
+                    "items": p.get("items", []),
+                    "chosen": bool(p.get("chosen")),
                     "reason": p.get("reason", ""),
                     "run_as": p.get("run_as", ""),
                     "admin": bool(p.get("admin")),
@@ -803,18 +881,25 @@ class AppController:
                     "hosts": a["hosts"],
                     "expires": a["expires"],
                     "expired": a["expires"] <= now,
+                    "lock": seen(a.get("lock")),
+                    "used": seen(a.get("used")),
+                    "blocked": seen(a.get("blocked")),
                 })
 
             alerts_out = [
-                {"idx": i, "t": a["t"], "host": a["host"], "level": a["level"], "msg": a["msg"], "ack": bool(a.get("ack"))}
+                {"idx": i, "t": a["t"], "host": a["host"], "level": a["level"], "msg": a["msg"], "ack": bool(a.get("ack")), "about": a.get("about", "")}
                 for i, a in enumerate(self.v.data["alerts"])
             ]
             alerts_out.reverse()
 
             memory_out = [{"idx": i, "text": m} for i, m in enumerate(self.v.data["memory"])]
             audit_out = list(reversed(self.v.data["audit"][-150:]))
+            schedules, runs = schedule.public(self.v), [json.loads(json.dumps(r)) for r in reversed(self.v.data["runs"][-30:])]
 
         base.update({
+            "schedules": schedules,
+            "runs": runs,
+            "invites": self.v.pairing.public(),
             "groups": list(self.v.data["groups"]),
             "hosts": hosts_out,
             "pending": pending_out,
@@ -945,6 +1030,7 @@ class AppController:
                 if n in self.v.data["hosts"]:
                     del self.v.data["hosts"][n]
                     removed.append(n)
+            for s in self.v.data["schedules"].values(): s["hosts"] = [n for n in s["hosts"] if n not in removed]
         if removed:
             with self._lock:
                 for n in removed:
@@ -974,6 +1060,10 @@ class AppController:
                             self.v.emit(n, "switched to PatchPilot SSH key; password forgotten", "info")
                         except Exception as e:
                             self.v.emit(n, f"kept password (SSH key adopt skipped: {e})", "warn")
+                except engine.Off as e:          # somebody turned it off on purpose; that is no failure
+                    with self._lock:
+                        self.scan_errors[n] = {"t": int(time.time()), "msg": str(e), "off": True}
+                    self.v.emit(n, "turned off, so it was not scanned", "warn")
                 except Exception as e:
                     log.warning("scan %s failed: %s", n, e)
                     with self._lock:
@@ -1031,22 +1121,43 @@ class AppController:
 
         self._run_bg(f"Installing SSH key on {', '.join(valid)}...", task, "Installing an SSH key", valid)
 
-    def request_patch(self, names: list, parts=None):
+    def request_patch(self, names: list, parts=None, cats=None):
         self.require_unlocked()
         queued, errors = [], []
         for n in names:
             try:
-                queued.append(engine.request_patch(self.v, n, "you", parts))
+                queued.append(engine.request_patch(self.v, n, "you", parts, cats))
             except VaultError as e:
                 errors.append(f"{n}: {e}")
         self.v.save()
         return {"queued": queued, "errors": errors}
 
-    def request_patch_all_guests(self, parent_name: str):
+    def request_patch_all_guests(self, parent_name: str, cats=None):
         self.require_unlocked()
-        res = engine.request_patch_all(self.v, parent_name, "you")
+        res = engine.request_patch_all(self.v, parent_name, "you", cats=cats)
         self.v.save()
         return res
+
+    def sort_updates(self, items: list):
+        """The owner says what an update is for, where the system does not."""
+        self.require_unlocked()
+        res = sorting.sort(self.v, items, "you", list(self.v.data["hosts"]))
+        if res["not_sorted"]: raise VaultError(next(iter(res["not_sorted"].values())).capitalize())
+        return res
+
+    # ---------- Planned updates and restarts
+    def run_schedule(self, sid: str):
+        """Run now, in the background."""
+        self.require_unlocked()
+        if sid not in self.v.data["schedules"]: raise VaultError("This schedule is not there any more")
+        if self.plans.current is not None: raise VaultError("Another schedule is running. Try again when it is finished.")
+
+        def work():
+            try: self.plans.run(sid)
+            except Exception as e: self.add_log("*", "bad", f"the schedule did not run: {e}")
+        t = threading.Thread(target=work, daemon=True); t.start()
+        end = time.time() + 2                    # so that the answer to this very click already shows the run
+        while t.is_alive() and self.plans.current is None and time.time() < end: time.sleep(0.02)
 
     def request_reboot(self, names: list):
         self.require_unlocked()
@@ -1083,7 +1194,7 @@ class AppController:
         elif action == "move": self.v.move_hosts([str(n) for n in body.get("names") or []], name)
         else: raise VaultError("Unknown folder action")
 
-    def patch_now(self, names: list, parts=None):
+    def patch_now(self, names: list, parts=None, cats=None):
         self.require_unlocked()
         valid = [n for n in names if n in self.v.data["hosts"]]
         if not valid:
@@ -1092,7 +1203,7 @@ class AppController:
         def task(job):
             for n in valid:
                 try:
-                    self._run_request(job, engine.request_patch(self.v, n, "you", parts), n)
+                    self._run_request(job, engine.request_patch(self.v, n, "you", parts, cats), n)
                 except Exception as e:
                     self.v.emit(n, f"patch failed: {e}", "bad")
 
@@ -1203,41 +1314,59 @@ class AppController:
 
         self._run_bg(f"Deleting {len(pairs)} snapshot(s)...", task, "Deleting snapshots", list(dict.fromkeys(g for g, _ in pairs)))
 
-    def create_agent(self, data: dict):
+    # ---------- Connecting an AI app (see pairing.py)
+    def invite_agent(self, network=False):
+        """An invitation for one app: the text to give it, and what to paste into an app that cannot set itself up. The token is shown here only."""
         self.require_unlocked()
-        tool = (data.get("tool") or "Antigravity").strip()
-        name = tool.lower().replace(" / generic", "").replace(" ", "-")
-        if tool == "Claude desktop app" and (data.get("perms") or {}).get("network"):
-            raise VaultError("The Claude desktop app can only be connected on the PC that runs PatchPilot. Choose \"On this PC\".")
-        raw_hosts = data.get("hosts", "*")
-        if isinstance(raw_hosts, list):
-            hosts = [str(h) for h in raw_hosts]
-        else:
-            raw_hosts = (raw_hosts or "*").strip()
-            hosts = "*" if raw_hosts == "*" else [h.strip() for h in raw_hosts.split(",") if h.strip()]
-        if hosts != "*":
-            unknown = [h for h in hosts if h not in self.v.data["hosts"]]
-            if unknown:
-                raise VaultError(f"No machine named {', '.join(unknown)}")
-            if not hosts:                        # an empty choice must never turn into "all machines"
-                raise VaultError("Choose at least one machine")
-        days = max(1, min(365, int(data.get("days") or 90)))
-        policy = data.get("policy") or "approve"
-        perms = None
-        if data.get("perms") is not None:
-            perms = self.v.clean_perms(data["perms"])
-        tok = self.v.create_agent(name, hosts, days, policy, perms)
-        url = getattr(self.srv, "url", "") or f"https://127.0.0.1:{mcp_server.TLS_PORT}/mcp"
-        remote = bool(perms and perms["network"])
-        if perms and perms["network"]:           # for another device: this PC's network address, also while the switch is still off
-            ips = mcp_server.lan_addresses()
-            if ips:
-                url = f"https://{ips[0]}:{getattr(self.srv, 'port', mcp_server.TLS_PORT)}/mcp"
-        cfgs = client_configs(url, tok, remote=remote, trusted=self.trusted())
-        test_ok, test_msg = (False, "MCP server not ready")
-        if self.srv is not None and self.srv.running:
-            test_ok, test_msg = mcp_server.self_test(self.srv.url, tok, ca=self.srv.ca)
-        return {"token_created": True, "configs": cfgs, "self_test": {"ok": test_ok, "detail": test_msg}}
+        if self.srv is None: raise VaultError("Turn on the MCP server first")
+        if self.srv.error: raise VaultError(f"The MCP server did not start: {self.srv.error}")
+        tok = self.v.new_token(); key = self.v.token_key(tok)
+        test = self.mcp_self_test()
+        inv, url = self.v.pairing.invite(key, network), self.srv.url
+        if network and (ips := mcp_server.lan_addresses()):      # this PC's network address, also while the switch is still off
+            url = f"https://{ips[0]}:{self.srv.port}/mcp"
+        until = time.strftime("%H:%M", time.localtime(inv["expires"]))
+        self.v.log("invitation for an AI app made")
+        return {"id": key, "expires": inv["expires"], "prompt": invitation(url, tok, until, network, self.srv.ca),
+                "configs": client_configs(url, tok, remote=bool(network), trusted=self.trusted()), "self_test": test}
+
+    def _scope(self, given):
+        """The machines an app may use. An empty or mistyped choice must never turn into "all machines"."""
+        if given == "*": return "*"
+        if not isinstance(given, list) or not given: raise VaultError("Choose at least one machine")
+        if odd := [str(h) for h in given if h not in self.v.data["hosts"]]: raise VaultError(f"No machine named {', '.join(odd)}")
+        return list(dict.fromkeys(given))
+
+    def confirm_agent(self, data: dict):
+        """The owner lets the app in that said hello: its name, what it may do, and from now on the token belongs to this app alone."""
+        self.require_unlocked()
+        key = str(data.get("id") or ""); inv = self.v.pairing.get(key)
+        if inv is None or not inv["hello"]: raise VaultError("This app is not waiting any more. Make a new invitation.")
+        name = " ".join(str(data.get("name") or "").split())
+        if not name or len(name) > 40: raise VaultError("Give the app a name of up to 40 characters")
+        if name.lower() in ("you", "chat", "selftest", "ci", *(a["name"].lower() for a in self.v.data["agents"].values())): raise VaultError(f"There is already an app named '{name}'. Choose another name.")
+        hosts, days = self._scope(data.get("hosts", "*")), max(1, min(365, int(data.get("days") or 90)))
+        perms = dict(self.v.clean_perms(data.get("perms") or {}), network=inv["network"])
+        self.v.add_agent(key, name, hosts, days, perms, {k: inv["hello"][k] for k in ("where", "program", "key")})
+        self.v.pairing.drop(key)
+        return key
+
+    def decline_agent(self, key: str):
+        self.require_unlocked()
+        inv = self.v.pairing.drop(key)
+        if inv and inv["hello"]: self.v.log(f"app declined: {pairing.place(inv['hello'])}")
+
+    def lock_agent(self, key: str, to: str):
+        """Tie a token to the app that used it last ("used"), or to the one that was refused last ("blocked"), for example after an update of the app."""
+        self.require_unlocked()
+        with self.v.lock:
+            a = self.v.data["agents"].get(key)
+            who = (a or {}).get(to) if to in ("used", "blocked") else None
+            if not who: raise VaultError("PatchPilot has not seen this app yet. Use it once, then try again.")
+            a["lock"] = {k: who[k] for k in ("where", "program", "key")}
+            a["perms"] = dict(self.v.perms_of(a), network=who["where"] != "here")
+            a.pop("blocked", None)
+        self.v.log(f"{a['name']} now belongs to {pairing.place(who)}")
 
     def set_agent_policy(self, key: str, policy: str):
         self.require_unlocked()
@@ -1262,6 +1391,8 @@ class AppController:
         with self.v.lock:
             a = self.v.data["agents"].pop(key, None)
         if a:
+            try: os.remove(link.key_file(self.appdir, key))      # the key the link kept for this app
+            except OSError: pass
             self.v.log(f"agent revoked: {a['name']}")
 
     def mcp_self_test(self):
@@ -1458,7 +1589,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
 
             if method == "POST" and path == "/api/vault/create":
                 given = body.get("folders") if isinstance(body.get("folders"), dict) else None
-                await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")), given)
+                await asyncio.to_thread(ctrl.create_vault, str(body.get("passphrase", "")), given, body.get("mcp") is not False)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/vault/unlock":
@@ -1514,11 +1645,11 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/patch-now":
-                ctrl.patch_now(body.get("names") or [], body.get("parts") or None)
+                ctrl.patch_now(body.get("names") or [], body.get("parts") or None, body.get("cats") or None)
                 await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/patch-all-guests":
-                res = ctrl.request_patch_all_guests(str(body.get("name") or ""))
+                res = ctrl.request_patch_all_guests(str(body.get("name") or ""), body.get("cats") or None)
                 await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/hosts/remove":
@@ -1546,8 +1677,33 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
 
             # Approvals
             if method == "POST" and path == "/api/approvals/request-patch":
-                res = ctrl.request_patch(body.get("names") or [], body.get("parts") or None)
+                res = ctrl.request_patch(body.get("names") or [], body.get("parts") or None, body.get("cats") or None)
                 await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/updates/sort":
+                res = ctrl.sort_updates([x for x in body.get("items") or [] if isinstance(x, dict)])
+                await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+
+            # Planned updates and restarts
+            if method == "POST" and path == "/api/schedules":
+                ctrl.require_unlocked()
+                sid = schedule.save(ctrl.v, body, sid=str(body["id"]) if body.get("id") else None)
+                await send_json(send, 200, {"ok": True, "id": sid, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/schedules/stop":
+                ctrl.require_unlocked()
+                ctrl.plans.stop()
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                return
+            if path.startswith("/api/schedules/"):
+                ctrl.require_unlocked()
+                sid, _, what = urllib.parse.unquote(path[len("/api/schedules/"):]).partition("/")
+                if method == "POST" and what in ("on", "off"): schedule.switch(ctrl.v, sid, what == "on")
+                elif method == "POST" and what == "run": await asyncio.to_thread(ctrl.run_schedule, sid)
+                elif method == "DELETE" and not what: schedule.delete(ctrl.v, sid)
+                else: raise VaultError("Unknown action")
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if method == "POST" and path == "/api/approvals/request-reboot":
                 res = ctrl.request_reboot(body.get("names") or [])
@@ -1577,12 +1733,24 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 return
 
             # AI Agents & MCP
-            if method == "POST" and path == "/api/agents":
-                res = await asyncio.to_thread(ctrl.create_agent, body)
+            if method == "POST" and path == "/api/agents/invite":
+                res = await asyncio.to_thread(ctrl.invite_agent, body.get("network") is True)
                 await send_json(send, 200, {"ok": True, "result": res, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/agents/confirm":
+                key = ctrl.confirm_agent(body)
+                await send_json(send, 200, {"ok": True, "id": key, "state": ctrl.get_state()})
+                return
+            if method == "POST" and path == "/api/agents/decline":
+                ctrl.decline_agent(str(body.get("id") or ""))
+                await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                 return
             if path.startswith("/api/agents/"):
                 rest = path[len("/api/agents/"):]
+                if method == "PUT" and rest.endswith("/lock"):
+                    ctrl.lock_agent(urllib.parse.unquote(rest[:-len("/lock")]), str(body.get("to") or ""))
+                    await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
+                    return
                 if method == "PUT" and rest.endswith("/policy"):
                     key = urllib.parse.unquote(rest[:-len("/policy")])
                     ctrl.set_agent_policy(key, str(body.get("policy") or "approve"))

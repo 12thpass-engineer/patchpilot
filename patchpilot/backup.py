@@ -10,7 +10,7 @@ from .scan import KINDS
 from .vault import Vault, VaultError, _derive
 
 MAGIC, FORMAT, HEAD = b"PPBACKUP", 1, 8 + 1 + 16 + 12
-PARTS = ("hosts", "groups", "memory", "agents", "alerts", "audit", "tls")
+PARTS = ("hosts", "groups", "memory", "agents", "alerts", "audit", "tls", "sorted", "schedules")
 SETTINGS = ("theme", "group_by", "autolock", "mcp_keep", "sidebar_mini", "split_view", "work_view", "allow")
 INTERNAL = ("chat", "selftest", "ci")
 MAX_FILE, MAX_DATA = 30_000_000, 300_000_000
@@ -47,7 +47,7 @@ def summary(b):
     """What the owner sees before importing. No secrets."""
     d = b["data"]
     return {"made": b["made"], "pc": b.get("pc", ""), "version": b.get("version", ""), "hosts": sorted(d["hosts"]), "folders": len(d.get("groups", [])),
-            "notes": len(d.get("memory", [])), "apps": [a["name"] for a in d.get("agents", {}).values() if a["expires"] > time.time()]}
+            "notes": len(d.get("memory", [])), "apps": [a["name"] for a in d.get("agents", {}).values() if a["expires"] > time.time()], "schedules": len(d.get("schedules", {}))}
 
 
 def replace(v, b):
@@ -55,6 +55,7 @@ def replace(v, b):
     with v.lock:
         if os.path.exists(v.path): shutil.copy2(v.path, v.path + ".before-import.bak")
         new = Vault.empty(); new.update({k: x for k, x in b["data"].items() if k in PARTS})
+        for s in new["schedules"].values(): s.update(on=False, next=None)         # two PCs must never patch the same machines without anybody knowing
         v.data = new
     v.log(f"backup imported (replaced everything): {len(new['hosts'])} machines")
     return {"added": len(new["hosts"]), "skipped": []}

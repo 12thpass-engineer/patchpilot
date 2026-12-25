@@ -4,6 +4,7 @@ Everything here is a constant or a pure function. The shell lines run on the rea
 Output is split into sections by lines that start with "@@". A check that fails must say so: it ends up under "problems" and is shown
 to the owner. "No updates" is only ever reported when the machine really answered."""
 import datetime, email.utils, json, re, shlex
+from . import sorting
 
 # ---------- machine families ("kind" of a machine). "linux" = find out at the first scan.
 LINUX = ("debian", "fedora", "arch", "suse", "alpine", "linux")
@@ -45,6 +46,8 @@ def family(osr, tools=()):
 
 
 # ---------- facts: one quick read of what the machine is
+# @@reboot: Debian, Proxmox and small installations of other systems do not say that a restart is due. A kernel that was put into /boot after the
+# machine started says it as well (not in a container, which uses the kernel of its host).
 TOOLS = ("apt-get dnf pacman zypper apk opkg docker podman snap flatpak npm pip3 fwupdmgr systemctl rc-status pct ubnt-device-info")
 FACTS = r"""export LC_ALL=C
 echo @@os; cat /etc/os-release 2>/dev/null
@@ -57,8 +60,8 @@ echo @@disk; df -h / 2>/dev/null | tail -1
 echo @@uptime; cut -d. -f1 /proc/uptime
 echo @@model; cat /tmp/sysinfo/model 2>/dev/null || cat /sys/class/dmi/id/product_name 2>/dev/null
 echo @@tools; for t in """ + TOOLS + r"""; do command -v $t >/dev/null 2>&1 && echo $t; done
-echo @@reboot
-if [ -f /var/run/reboot-required ]; then echo REBOOT
+echo @@reboot; b=$(($(date +%s) - $(cut -d. -f1 /proc/uptime || echo 0)))
+if [ -f /var/run/reboot-required ] || { ! systemd-detect-virt -cq 2>/dev/null && [ -n "$(find /boot -maxdepth 1 -type f -name 'vmlinuz-*' -newerct "@$b" 2>/dev/null)" ]; }; then echo REBOOT
 elif command -v dnf >/dev/null 2>&1; then dnf -C needs-restarting -r 2>/dev/null | grep -qi 'reboot is required' && echo REBOOT
 elif command -v zypper >/dev/null 2>&1; then zypper needs-rebooting >/dev/null 2>&1; [ $? = 102 ] && echo REBOOT
 elif command -v pacman >/dev/null 2>&1 && [ -d /usr/lib/modules ] && [ ! -d "/usr/lib/modules/$(uname -r)" ] && ! systemd-detect-virt -cq 2>/dev/null; then echo REBOOT
@@ -95,27 +98,41 @@ def parse_facts(text):
 
 # ---------- system updates. $r / $o: result of refreshing the package lists, reported under @@refresh
 _REFRESH = 'echo @@refresh; echo "rc=$r"; [ "$r" = 0 ] || echo "$o" | tail -5; echo "$o" | grep -E \'^(E:|W: .*(ailed|not signed|expired|NO_PUBKEY)|(ERROR|WARNING): .*(etch|rror|navailable))\' | head -4'
-# Release date of a .deb = when the server published the file. Asked from the machine itself, eight at a time, 40 seconds at most.
-# One "package url" pair per line goes in, "package|date" comes out.
-_DEB_DATES = r"""echo @@dates
-u=$(apt-get --print-uris -qq dist-upgrade 2>/dev/null | sed -n "s/^'\([^']*\)' \([^_ ]*\)_.*/\2 \1/p" | head -120)
+
+
+def _refresh(cmd, locked):
+    """Refresh the package lists. The system's own automatic updates may be at work, and only one program can do this at a time: then try again
+    for two minutes."""
+    return f'for n in 1 2 3 4 5 6 7 8 9 10 11 12 13; do o=$({cmd} 2>&1); r=$?; case $o in *"{locked}"*) [ $n = 13 ] || sleep 10;; *) break;; esac; done; ' + _REFRESH
+
+
+# Where each .deb comes from ("package url"), and its release date = when the server published the file. The dates are asked from the machine
+# itself, eight at a time, 40 seconds at most: "package url" goes in, "package|date" comes out. Debian's cloud images name a file with the
+# servers instead of a server (mirror+file:/etc/apt/mirrors/debian.list/pool/...), so the first one in it takes its place.
+_DEB_DATES = r"""u=$(apt-get --print-uris -qq dist-upgrade 2>/dev/null | sed -n "s/^'\([^']*\)' \([^_ ]*\)_.*/\2 \1/p")
+case $u in *mirror+file:*) u=$(echo "$u" | while read -r p l; do case $l in mirror+file:*.list/*) f=${l#mirror+file:}; f=${f%%.list/*}.list
+if [ "$f" != "$g" ]; then g=$f; m=$(sed -n 's/^\(https\{0,1\}:[^[:space:]]*\).*/\1/p' "$f" 2>/dev/null | head -1); fi; [ -z "$m" ] || l="${m%/}/${l#*.list/}";; esac; echo "$p $l"; done);; esac
+echo @@from; echo "$u"; u=$(echo "$u" | head -120); echo @@dates
 t=; command -v timeout >/dev/null 2>&1 && t='timeout 40'
 if [ -z "$u" ]; then :
 elif command -v curl >/dev/null 2>&1; then echo "$u" | $t xargs -P 8 -n 2 sh -c 'd=$(curl -sIL --max-time 6 "$1" | tr -d "\r" | sed -n "s/^[Ll]ast-[Mm]odified: //p" | tail -1); [ -z "$d" ] || echo "$0|$d"'
 elif command -v wget >/dev/null 2>&1; then echo "$u" | $t xargs -P 8 -n 2 sh -c 'd=$(wget -S --spider -T 6 -t 1 "$1" 2>&1 | sed -n "s/^ *[Ll]ast-[Mm]odified: //p" | tail -1); [ -z "$d" ] || echo "$0|$d"'
 else echo "$u" | $t perl -MIO::Socket::INET -ne 'my($p,$h,$f)=/^(\S+) http:\/\/([^\/]+)(\/\S+)/ or next; my $s=IO::Socket::INET->new(PeerAddr=>$h=~/:/?$h:"$h:80",Timeout=>5) or next; print $s "HEAD $f HTTP/1.1\r\nHost: $h\r\nConnection: close\r\n\r\n"; while(my $l=<$s>){ print "$p|$1\n" if $l=~/^Last-Modified:\s*(.+?)\r?$/i }' 2>/dev/null
 fi"""
-_APT = r"""export LC_ALL=C
-o=$(apt-get update -qq 2>&1); r=$?; """ + _REFRESH + r"""
+# @@secure: a newer version from the ordinary source can stand in front of a security update that was never installed (kernels do that often).
+# So look at every version above "***", the installed one. Ubuntu counts its security updates in the same way.
+_APT = "export LC_ALL=C\n" + _refresh("apt-get update -qq", "Could not get lock") + r"""
 echo @@updates; apt list --upgradable 2>/dev/null
 echo @@src; apt list --upgradable 2>/dev/null | sed -n 's/\/.*//p' | head -400 | xargs dpkg-query -W -f '${Package}|${source:Package}|${source:Version}\n' 2>/dev/null
+echo @@held; apt-mark showhold 2>/dev/null
+echo @@secure; apt list --upgradable 2>/dev/null | sed -n 's/\/.*//p' | head -400 | xargs apt-cache policy 2>/dev/null | awk '/^[^ ]/{p=$1;sub(/:$/,"",p);t=0} /^  Version table/{t=1} /^ \*\*\*/{t=0} t&&/-security\//{print p}' | sort -u
 """ + _DEB_DATES + "\necho @@end"
 SYSTEM = {
     "debian": _APT, "proxmox": _APT,
     "fedora": r"""export LC_ALL=C
 o=$(dnf -q --refresh makecache 2>&1); r=$?; """ + _REFRESH + r"""
 echo @@updates; dnf -q check-update 2>/dev/null
-echo @@security; dnf -q updateinfo list --security 2>/dev/null | head -3000
+echo @@notes; dnf -q updateinfo list 2>/dev/null | head -6000
 echo @@meta; dnf -q repoquery --upgrades --qf '%{name}|%{buildtime}\n' 2>/dev/null | head -800
 echo @@old; rpm -qa --qf '%{NAME}|%{EVR}\n'
 echo @@end""",
@@ -125,10 +142,11 @@ o=$(pacman -Sy --dbpath "$D" --logfile /dev/null --noconfirm 2>&1); r=$?; """ + 
 echo @@updates; pacman -Qu --dbpath "$D" 2>/dev/null
 echo @@meta; l=$(pacman -Qu --dbpath "$D" 2>/dev/null | cut -d' ' -f1 | head -300); [ -z "$l" ] || pacman -Si --dbpath "$D" $l 2>/dev/null | grep -E '^(Name|Build Date)'
 echo @@end""",
-    "suse": r"""export LC_ALL=C
-o=$(zypper -n -q refresh 2>&1); r=$?; """ + _REFRESH + r"""
+    "suse": "export LC_ALL=C\n" + _refresh("zypper -n -q refresh", "System management is locked") + r"""
 echo @@updates; zypper -n -q --xmlout list-updates 2>/dev/null
-echo @@security; zypper -n -q --xmlout list-patches --category security 2>/dev/null
+echo @@patches; x=$(zypper -n -q --xmlout list-patches 2>/dev/null); echo "$x"
+l=$(echo "$x" | sed -n 's/^.*<update kind="patch" name="\([^"]*\)".*/\1/p' | head -200)
+echo @@info; [ -z "$l" ] || zypper -n -q patch-info $l 2>/dev/null | grep -E '^Name  *: |^ +[^ ]+ < [^ ]+$'
 echo @@end""",
     "alpine": r"""o=$(apk update 2>&1); r=$?; """ + _REFRESH + r"""
 echo @@updates; apk list -u 2>/dev/null
@@ -174,11 +192,14 @@ def parse_system(kind, text):
     s = sections(text); body = s.get("updates", s[""]); problem = refresh_problem(s.get("refresh", ""))
     if kind in ("debian", "proxmox"):
         up, src, dates = parse_apt(body), {p[0]: p[1:] for p in pairs(s.get("src", ""))}, {p[0]: when(p[1]) for p in pairs(s.get("dates", ""))}
+        urls = dict(l.split(" ", 1) for l in s.get("from", "").splitlines() if " " in l); held, secure = set(s.get("held", "").split()), set(s.get("secure", "").split())
         for u in up:
+            if u["pkg"] in held: u.update(held=True, note="Held on this machine, so it stays as it is")
             if u["pkg"] in dates: u["released"] = dates[u["pkg"]]
             if src.get(u["pkg"]): u["source"] = src[u["pkg"]][0]; u["source_old"] = src[u["pkg"]][1]
+            u["cat"] = "security" if u["pkg"] in secure else sorting.apt(u["suite"], urls.get(u["pkg"], ""))
     elif kind == "fedora":
-        up, dates, old = parse_dnf(body, s.get("security", "")), {p[0]: when(p[1]) for p in pairs(s.get("meta", ""))}, dict(p[:2] for p in pairs(s.get("old", "")))
+        up, dates, old = parse_dnf(body, s.get("notes", "")), {p[0]: when(p[1]) for p in pairs(s.get("meta", ""))}, dict(p[:2] for p in pairs(s.get("old", "")))
         for u in up:
             u["old"] = old.get(u["pkg"], "?").removeprefix("0:").removeprefix("(none):")
             if dates.get(u["pkg"]): u["released"] = dates[u["pkg"]]
@@ -190,7 +211,7 @@ def parse_system(kind, text):
             elif k.strip() == "Build Date": dates[name] = when(x)
         for u in up:
             if dates.get(u["pkg"]): u["released"] = dates[u["pkg"]]
-    elif kind == "suse": up = parse_zypper(body, s.get("security", ""))
+    elif kind == "suse": up = parse_zypper(body, s.get("patches", ""), s.get("info", ""))
     elif kind == "alpine" or kind == "openwrt" and s.get("tool") == "apk": up = parse_apk(body)
     elif kind == "openwrt": up = parse_opkg(body)
     else: raise ValueError(f"no update check for '{kind}'")
@@ -217,14 +238,18 @@ def parse_apt(text):
     return out
 
 
-def parse_dnf(check_update, security_list=""):
-    """`dnf check-update` lines are `name.arch  version-release  repo`. Security advisories name the package in full (dnf 4 marks them
-    "Severity/Sec.", dnf 5 "security"); compare by name, because the version there can be an earlier fix or lack the epoch."""
-    sec = set()
-    for l in security_list.splitlines():
+def parse_dnf(check_update, notes=""):
+    """`dnf check-update` lines are `name.arch  version-release  repo`. The advisories say what an update is for and name the package in full
+    (dnf 4: "id type package", security as "Severity/Sec."; dnf 5: "id type severity package date"); compare by name, because the version
+    there can be an earlier fix or lack the epoch."""
+    cats = {}
+    for l in notes.splitlines():
         f = l.split()
-        full = f[2] if len(f) >= 3 and "/Sec." in f[1] else f[3] if len(f) >= 4 and f[1] == "security" else ""
-        if full.count("-") >= 2: sec.add(full.rsplit("-", 2)[0])
+        if len(f) < 3: continue
+        kind = "security" if f[1] == "security" or f[1].endswith("/Sec.") else f[1]
+        full = f[2] if len(f) == 3 else f[3]
+        if kind in sorting.DNF and full.count("-") >= 2:
+            name = full.rsplit("-", 2)[0]; cats[name] = sorting.best(cats.get(name), sorting.DNF[kind])
     out = []
     for l in check_update.splitlines():
         if l.startswith("Obsoleting"):
@@ -233,7 +258,7 @@ def parse_dnf(check_update, security_list=""):
         if len(f) == 3 and "." in f[0] and f[1][:1].isdigit():
             name = f[0].rsplit(".", 1)[0]
             if not any(u["pkg"] == name for u in out):
-                out.append({"pkg": name, "old": "?", "new": f[1], "security": name in sec})
+                out.append({"pkg": name, "old": "?", "new": f[1], "security": cats.get(name) == "security", "cat": cats.get(name, "unsorted")})
     return out
 
 
@@ -246,17 +271,25 @@ def _xml_items(text, tag):
         yield dict(re.findall(r'([\w-]+)="([^"]*)"', m[1])), m[2]
 
 
-def parse_zypper(updates, patches=""):
-    """zypper names security fixes as patches, not per package, so each open security patch is listed as an entry of its own."""
-    out = []
+def parse_zypper(updates, patches="", info=""):
+    """openSUSE says what an update is for in its patches, and the details of a patch say which packages it brings. A patch that none of the
+    listed updates belongs to is listed as an entry of its own, so an open security patch can never be missed."""
+    open_, brings, name = {}, {}, ""
     for a, inner in _xml_items(patches, "update"):
-        if a.get("category") != "security": continue               # zypper lists other categories too, whatever it is asked
         d = re.search(r'<issue-date[^>]*time_t="(\d+)"', inner)
-        out.append({"pkg": a.get("name", "?"), "old": "", "new": "security patch", "security": True, "note": a.get("severity", ""),
-                    **({"released": int(d[1])} if d else {})})
+        open_[a.get("name", "?")] = (sorting.ZYPPER.get(a.get("category"), "unsorted"), int(d[1]) if d else None, a.get("severity", ""))
+    for l in info.splitlines():
+        if m := re.match(r"Name\s*: (\S+)", l): name = m[1]
+        elif (m := re.match(r"\s+(\S+)\.[^.\s]+ < \S+$", l)) and name in open_: brings.setdefault(m[1], []).append(name)
+    out, used = [], set()
     for a, _ in _xml_items(updates, "update"):
-        out.append({"pkg": a.get("name", "?"), "old": a.get("edition-old", "?"), "new": a.get("edition", "?"), "security": False})
-    return out
+        pkg = a.get("name", "?"); mine = sorted(brings.get(pkg, []), key=lambda p: sorting.RANK[open_[p][0]]); used.update(mine)
+        cat, date, severity = open_[mine[0]] if mine else ("unsorted", None, "")
+        out.append({"pkg": pkg, "old": a.get("edition-old", "?"), "new": a.get("edition", "?"), "security": cat == "security", "cat": cat,
+                    **({"released": date} if date else {}), **({"note": severity} if cat == "security" and severity else {})})
+    alone = [{"pkg": n, "old": "", "new": f"{'security ' if c == 'security' else ''}patch", "security": c == "security", "cat": c, "note": severity,
+              **({"released": date} if date else {})} for n, (c, date, severity) in open_.items() if n not in used]
+    return alone + out
 
 
 def parse_apk(text):
@@ -266,7 +299,8 @@ def parse_apk(text):
         m = re.match(r"^(\S+)\s.*\[upgradable from: (\S+)\]", l)
         n = m and re.match(r"^(.+)-(\d[^-]*(?:-r\d+)?)$", m[1])
         if n and m[2].startswith(n[1] + "-"):
-            out.append({"pkg": n[1], "old": m[2][len(n[1]) + 1:], "new": n[2], "security": False})
+            origin = re.search(r"\s\{([^}\s]+)\}", l)
+            out.append({"pkg": n[1], "old": m[2][len(n[1]) + 1:], "new": n[2], "security": False, **({"source": origin[1].split("/")[-1]} if origin else {})})
     return out
 
 
@@ -292,7 +326,7 @@ def openwrt_firmware(release, versions):
     best = same[-1] if same and not ended else stable if stable and stable > here else None
     if not best: return None
     note = "This OpenWrt series no longer gets fixes." if ended else f"The newest series is {text(stable)}." if stable and stable[:2] != here[:2] else ""
-    return {"pkg": "OpenWrt firmware", "old": release, "new": text(best), "security": False, "src": "firmware", "note": note}
+    return {"pkg": "OpenWrt firmware", "old": release, "new": text(best), "security": False, "cat": "release", "src": "firmware", "note": note}
 
 
 # ---------- optional checks the owner can switch on or off per machine
@@ -386,8 +420,8 @@ def parse_check(check, text):
         else:
             for d in data.get("Devices", []):
                 if d.get("Releases"):
-                    r = d["Releases"][0]
-                    add(d.get("Name", "device"), d.get("Version"), r.get("Version"), security=r.get("Urgency") in ("high", "critical"),
+                    r = d["Releases"][0]; urgent = r.get("Urgency") in ("high", "critical")
+                    add(d.get("Name", "device"), d.get("Version"), r.get("Version"), security=urgent, cat="security" if urgent else "driver",
                         **({"released": r["Created"]} if r.get("Created") else {}))
     return out
 
@@ -446,21 +480,40 @@ def parse_apps(text):
 
 # ---------- patching. "system" is the operating system; the other parts only run when asked for
 PATCH = {
-    "debian": "DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold upgrade",
+    # A new kernel is a new package, and without --with-new-pkgs apt-get would leave it waiting forever. Nothing is ever removed.
+    "debian": "DEBIAN_FRONTEND=noninteractive apt-get -y --with-new-pkgs -o Dpkg::Options::=--force-confold upgrade",
     "proxmox": "DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold dist-upgrade",
     "fedora": "dnf -y upgrade",
     "arch": "pacman -Syu --noconfirm",
-    "suse": "if grep -q tumbleweed /etc/os-release; then zypper -n dup; else zypper -n update; fi",
+    # 102 and 103: it worked, and a restart (of the machine, or of zypper itself) is due
+    "suse": "if grep -q tumbleweed /etc/os-release; then zypper -n dup; else zypper -n update; fi; r=$?; case $r in 102|103) r=0;; esac; exit $r",
     "alpine": "apk update && apk upgrade",
     "openwrt": ("if command -v apk >/dev/null 2>&1; then apk update && apk upgrade; "
                 "else opkg update && l=$(opkg list-upgradable | cut -d' ' -f1) && { [ -z \"$l\" ] || opkg upgrade $l; }; fi"),
 }
+# Only some packages. Systems that are missing here are only ever updated as a whole (engine.whole).
+PATCH_SOME = {
+    # apt then counts these packages as wanted by the owner and would never tidy them up again, so that is put back as it was
+    "debian": ("a=$(apt-mark showauto {0}); DEBIAN_FRONTEND=noninteractive apt-get -y -o Dpkg::Options::=--force-confold install --only-upgrade {0}; r=$?; "
+               "[ -z \"$a\" ] || apt-mark auto $a >/dev/null; exit $r"),
+    "fedora": "dnf -y upgrade {}",
+    "suse": "zypper -n update {}; r=$?; case $r in 102|103) r=0;; esac; exit $r",
+    "alpine": "apk update && apk upgrade {}",
+    "openwrt": "if command -v apk >/dev/null 2>&1; then apk update && apk upgrade {0}; else opkg update && opkg upgrade {0}; fi",
+}
+PATCH_SOME["proxmox"] = PATCH_SOME["debian"]
 PART_LABEL = {"system": "System updates", "docker": "Docker containers (Compose)", "snap": "Snap apps", "flatpak": "Flatpak apps", "winget": "Windows apps (winget)"}
 PART_CMD = {"snap": "snap refresh", "flatpak": "flatpak update -y --noninteractive"}
 PATCH_WARN = {"openwrt": "OpenWrt advises against upgrading all packages at once: it can fill a small router's storage or break it. "
                          "For a new release, install the firmware image instead."}
 # Reboot is the only power action PatchPilot can perform by itself, and only as far as the owner allows it.
 REBOOT = "reboot"
+
+
+def names(items):
+    """Names of packages for a command line. They come from the machine's own answer, so anything unusual is an error."""
+    if bad := [x for x in items if not re.fullmatch(r"[\w@][\w@+.:~-]*", x)]: raise ValueError(f"unexpected package name {bad[0]!r}")
+    return " ".join(shlex.quote(x) for x in dict.fromkeys(items))
 
 
 def compose_patch_cmd(containers):

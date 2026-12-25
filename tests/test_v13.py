@@ -116,14 +116,12 @@ def test_upgrade_keeps_apps_and_closes_the_network(tmp_path):
 
 
 def test_configs(ctrl):
-    make = lambda tool, network=False: ctrl.create_agent({"tool": tool, "perms": {"network": network}})["configs"]
-    here = make("Claude desktop app")
+    here = ctrl.invite_agent()["configs"]
     for tool in ("Claude desktop app", "Antigravity"):
         entry = json.loads(here[tool]["text"])["mcpServers"]["patchpilot"]
         assert entry["command"] == sys.executable and entry["env"]["PATCHPILOT_TOKEN"].startswith("pp_")
-    assert "https://127.0.0.1" in here["Claude Code"]["text"] and "Trust on this PC" in here["Claude Code"]["hint"]
-    with pytest.raises(VaultError): make("Claude desktop app", True)
-    away = make("Antigravity", True)
+    assert here["Claude Code"]["text"].endswith(f'-- "{sys.executable}" -m patchpilot.link') and "https://127.0.0.1" in here["Other / generic"]["text"]
+    away = ctrl.invite_agent(True)["configs"]
     assert "Claude desktop app" not in away and "https://" in away["Antigravity"]["text"] and certs.CA_FILE in away["Antigravity"]["hint"]
 
 

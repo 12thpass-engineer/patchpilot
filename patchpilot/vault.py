@@ -5,6 +5,7 @@ import base64, hashlib, hmac, json, os, secrets, shutil, subprocess, threading, 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from .jobs import Jobs
+from .pairing import Pairing
 from .scan import KINDS
 
 KDF_N, KDF_R, KDF_P = 2**17, 8, 1          # ~128 MiB, a few tenths of a second
@@ -61,6 +62,9 @@ class Vault:
         self.private = False                         # True in PatchPilot's own folder: only there may it change access rights (folders.py)
         self.lock = threading.RLock()
         self.jobs = Jobs()                           # running and recent work, for the activity window
+        self.pairing = Pairing()                     # AI apps that are being connected
+        self.apps_closed = False                     # True: the vault is only open for planned updates, AI apps are locked out
+        self._at = {}                                # machine -> lock, see at()
         self.listeners = []                          # callables(host, level, text): live log feed for the UI (never persisted)
 
     def emit(self, host, text, level="info"):
@@ -68,13 +72,18 @@ class Vault:
             try: cb(host, level, text)
             except Exception: pass
 
+    def at(self, name):
+        """`with v.at(name):` one scan or update at a time on the same machine; package managers do not share."""
+        with self.lock: return self._at.setdefault(name, threading.RLock())
+
     @property
     def locked(self):
         return self.data is None
 
     @staticmethod
     def empty():
-        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": [], "chat": [], "groups": []}
+        return {"hosts": {}, "memory": [], "pending": {}, "audit": [], "agents": {}, "alerts": [], "chat": [], "groups": [],
+                "sorted": {}, "schedules": {}, "runs": []}       # what updates are for (sorting.py), planned updates and what they did (schedule.py)
 
     def _new_kdf(self):
         return {"name": "scrypt", "n": KDF_N, "r": KDF_R, "p": KDF_P, "salt": base64.b64encode(secrets.token_bytes(16)).decode()}
@@ -113,8 +122,7 @@ class Vault:
                 plain = AESGCM(key).decrypt(nonce, ct, b"patchpilot-v1"); legacy = True
         except Exception:
             raise VaultError("wrong passphrase or corrupt vault") from None
-        self.data = json.loads(plain)
-        for k, dv in (("agents", {}), ("alerts", []), ("chat", []), ("groups", [])): self.data.setdefault(k, dv)
+        self.data = {**self.empty(), **json.loads(plain)}        # vaults from older versions miss the newer parts
         if legacy or (blob["kdf"]["n"], blob["kdf"]["r"], blob["kdf"]["p"]) != (KDF_N, KDF_R, KDF_P):
             self._kdf = self._new_kdf(); self._key = _derive(pw, base64.b64decode(self._kdf["salt"]))
             shutil.copy2(self.path, self.path + ".v1.bak") if legacy else None
@@ -132,6 +140,8 @@ class Vault:
         """Forget the key and the decrypted data (auto-lock). Python cannot wipe memory, but nothing references it afterwards."""
         with self.lock:
             self.data, self._key = None, None
+        self.apps_closed = False
+        self.pairing.clear()
 
     def save(self):
         with self.lock:
@@ -233,6 +243,7 @@ class Vault:
             self.data["groups"][self.data["groups"].index(old)] = new
             for h in self.data["hosts"].values():
                 if h.get("extra", {}).get("group") == old: h["extra"]["group"] = new
+            for s in self.data["schedules"].values(): s["groups"] = [new if g == old else g for g in s["groups"]]
         self.log(f"folder renamed: {old} -> {new}")
 
     def delete_group(self, name):
@@ -242,6 +253,7 @@ class Vault:
             self.data["groups"].remove(name)
             for h in self.data["hosts"].values():
                 if h.get("extra", {}).get("group") == name: h["extra"].pop("group")
+            for s in self.data["schedules"].values(): s["groups"] = [g for g in s["groups"] if g != name]
         self.log(f"folder removed: {name}")
 
     def move_group(self, name, step):
@@ -290,9 +302,10 @@ class Vault:
             self.save()
         self.emit("*", event)
 
-    def alert(self, host, level, msg):
+    def alert(self, host, level, msg, about=""):
+        """about: for an alert that is not about a machine (host "*"), what it is about: "token", "schedule", or "" for a refused request."""
         with self.lock:
-            self.data["alerts"].append({"t": int(time.time()), "host": host, "level": level, "msg": msg, "ack": False})
+            self.data["alerts"].append({"t": int(time.time()), "host": host, "level": level, "msg": msg, "ack": False, **({"about": about} if about else {})})
             self.data["alerts"] = self.data["alerts"][-500:]
         self.emit(host, f"ALERT [{level}] {msg}", "bad" if level == "high" else "warn")
 
@@ -303,8 +316,8 @@ class Vault:
                "approve": {"patch": "ask", "reboot": "ask", "command": "off"},
                "auto": {"patch": "auto", "reboot": "auto", "command": "off"}}
     POLICIES = tuple(PRESETS)
-    # admin = commands may use root/sudo; approve = may decide waiting requests; network = works from other devices
-    FLAGS = ("admin", "approve", "network")
+    # admin = commands may use root/sudo; approve = may decide waiting requests; network = works from other devices; sort = may say what updates are for
+    FLAGS = ("admin", "approve", "network", "sort")
 
     @classmethod
     def perms_of(cls, a):
@@ -341,13 +354,20 @@ class Vault:
     def create_agent(self, name, hosts="*", days=30, policy="approve", perms=None):
         if perms is None and policy not in self.POLICIES:
             raise VaultError("policy must be readonly, approve or auto")
-        p = self.perms_of({"policy": policy}) if perms is None else self.clean_perms(perms)
-        tok = "pp_" + secrets.token_urlsafe(32)
-        with self.lock:
-            self.data["agents"][self.token_key(tok)] = {
-                "name": name, "hosts": hosts, "expires": int(time.time() + days * 86400), "policy": self.policy_name(p), "perms": p}
-        self.log(f"agent token created: {name} ({self.perms_text(p)})")
+        tok = self.new_token()
+        self.add_agent(self.token_key(tok), name, hosts, days, self.perms_of({"policy": policy}) if perms is None else self.clean_perms(perms))
         return tok
+
+    @staticmethod
+    def new_token():
+        return "pp_" + secrets.token_urlsafe(32)
+
+    def add_agent(self, key, name, hosts, days, perms, lock=None):
+        """key: hash of its token. lock: the only app that may use the token (pairing.py); None: whoever has it."""
+        with self.lock:
+            self.data["agents"][key] = {"name": name, "hosts": hosts, "expires": int(time.time() + days * 86400), "policy": self.policy_name(perms),
+                                        "perms": perms, "since": int(time.time()), **({"lock": lock} if lock else {})}
+        self.log(f"agent token created: {name} ({self.perms_text(perms)})")
 
     def set_policy(self, key, policy):
         """key = the stored token hash (as listed in the app)."""

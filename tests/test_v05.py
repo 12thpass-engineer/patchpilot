@@ -29,7 +29,7 @@ def test_token_permissions(tmp_path, monkeypatch):
     for _ in range(50):
         if ran: break
         time.sleep(0.1)
-    assert "started now" in str(au) and ran == ["reboot"]
+    assert "started now" in str(au) and [c for c in ran if "/proc/uptime" not in c] == ["reboot"]      # it asks first whether the machine is there
     assert v.agent_for(toks["readonly"])["policy"] == "readonly"
     srv.should_exit = True
 

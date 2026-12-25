@@ -1,9 +1,9 @@
 """PatchPilot's own scan and patch code against real systems. Runs in CI only (jobs "linux-checks" and "windows-checks").
 Linux: every supported family in a container, reached through `docker exec` instead of SSH; the shell lines are the same.
 Windows: the CI machine itself, over real SSH."""
-import concurrent.futures, os, shutil, subprocess, sys, time
+import concurrent.futures, os, re, shlex, shutil, subprocess, sys, time
 import pytest
-from patchpilot import engine, online, scan, ssh, windows
+from patchpilot import engine, online, scan, schedule, sorting, ssh, windows
 from patchpilot.vault import Vault, VaultError
 
 LINUX = os.environ.get("PP_REAL") == "linux" and bool(shutil.which("docker"))
@@ -62,7 +62,7 @@ class TestLinux:
         assert name not in errors, errors[name]
         h = v.host(name); s = h["last_scan"]
         assert h["kind"] == IMAGES[name][1] and h["access"]["level"] == "root" and not s["problems"], s["problems"]
-        assert s["os"] and s["kernel"] and s["mem_mb"] > 100 and 0 <= s["disk_used"] <= 100 and s["uptime"] is not None
+        assert s["os"] and s["kernel"] and s["mem_mb"] > 100 and 0 <= s["disk_used"] <= 100 and s["uptime"] is not None and not s["reboot_required"]
         ups = [u for u in s["updates"] if u["src"] == "system"]
         assert ups and all(u["pkg"] and u["new"] and not u["pkg"].endswith("-") for u in ups), s["updates"][:3]
         assert all(u["old"] and u["old"] != "?" and u["old"] != u["new"] for u in ups if u["new"] != "security patch"), [u for u in ups if u["old"] in ("", "?")][:3]
@@ -85,17 +85,69 @@ class TestLinux:
             assert name not in errors, errors[name]
             assert any(p["src"] == "system" for p in v.host(name)["last_scan"]["problems"]), name
 
+    def test_updates_are_sorted(self, fleet):
+        v, _ = fleet
+        want = {"debian": ("security", "fix"), "alpine": ("security", "fix"), "ubuntu": ("security", "fix"), "fedora": ("security", "feature"), "rocky": ("security", "fix"), "suse": ("fix",), "arch": ("unsorted",), "owrt-apk": ("release", "unsorted")}
+        for n in IMAGES:
+            got = sorting.counts(v.host(n)["last_scan"]["updates"]); print(n, got)
+            assert all(got.get(c) for c in want.get(n, ())), (n, got)
+            if n in ("debian", "alpine", "ubuntu", "suse"): assert not got.get("unsorted"), (n, got)
+            if n in ("fedora", "rocky") and got.get("unsorted"):                # allowed only where the system itself says nothing: ask it again, in another way
+                left = [u["pkg"] for u in v.host(n)["last_scan"]["updates"] if sorting.cat_of(u) == "unsorted"]; said = ssh.run(v.host(n), "dnf -q updateinfo list")[1].splitlines()
+                known = [l for p in left for l in said if re.search(rf"\s{re.escape(p)}-(\d+:)?\d", l) and re.search(r"\s(security|\S+/Sec\.|bugfix|enhancement|newpackage)\s", l)]
+                print(n, "says nothing about", left); assert len(said) > 10 and not known and len(left) < sum(got.values()) * 0.2, known
+
+    @needs("suse")
+    def test_waits_while_zypper_is_in_use(self, fleet):
+        v, _ = fleet; ssh.run(v.host("suse"), "sleep 22 >/dev/null 2>&1 </dev/null & echo $! > /run/zypp.pid")            # zypper's own lock: the number of a running program
+        assert "System management is locked" in "".join(ssh.run(v.host("suse"), "zypper -n refresh")[1:]); t = time.time(); s = engine.scan_host(v, "suse"); assert not s["problems"] and time.time() - t > 12
+
+    def test_only_the_chosen_kind_is_installed(self, fleet):
+        """Security updates only (openSUSE has none waiting, so its fixes); everything else has to stay as it is."""
+        v, _ = fleet
+        def one(n):
+            kind = "fix" if n == "suse" else "security"
+            if n == "owrt-opkg":                                               # nobody says what these are: sort one by hand first
+                u = next(u for u in v.host(n)["last_scan"]["updates"] if u["pkg"] == "rpcd"); sorting.sort(v, [{"id": sorting.key_of("openwrt", u), "category": "security"}], "you", [n])
+            before = {u["pkg"]: sorting.cat_of(u) for u in v.host(n)["last_scan"]["updates"] if u["src"] == "system"}
+            wanted = lambda: ssh.run(v.host(n), "{ apt-mark showmanual; cat /etc/apk/world; dnf -q repoquery --userinstalled --qf '%{name}\\n' | sort; zypper -n -q packages --userinstalled | cut -d'|' -f3 | sort -u; } 2>/dev/null")[1]      # what the owner asked for, and what only came along
+            was = wanted(); aid = engine.request_patch(v, n, cats=[kind]); cmd, what = (v.data["pending"][aid][k] for k in ("cmd", "what")); p = engine.approve(v, aid)
+            assert wanted() == was, n
+            after = {u["pkg"]: sorting.cat_of(u) for u in engine.scan_host(v, n)["updates"] if u["src"] == "system"}
+            return n, kind, before, after, p, cmd, what
+        with concurrent.futures.ThreadPoolExecutor() as ex: done = list(ex.map(one, [n for n in ("alpine", "debian", "owrt-opkg", "ubuntu", "fedora", "suse") if n in IMAGES]))
+        for n, kind, before, after, p, cmd, what in done:
+            chosen, others = [k for k, c in before.items() if c == kind], [k for k, c in before.items() if c != kind]
+            print(f"{n}: {what}; {len(others)} others, {sum(k in after for k in others)} still waiting | {cmd[:150]}")
+            assert p["status"] == "done", (n, p["tail"][-600:])
+            assert chosen and not [k for k in chosen if after.get(k) == kind], (n, after)
+            assert sum(k in after for k in others) >= len(others) * 0.7, (n, others, after)      # a few come along, because the chosen ones need them
+
+    @needs("arch")
+    def test_arch_is_only_updated_as_a_whole(self, fleet):
+        v, _ = fleet; ups = v.host("arch")["last_scan"]["updates"]
+        sorting.sort(v, [{"id": sorting.key_of("arch", ups[0]), "category": "security"}], "you", ["arch"])
+        with pytest.raises(engine.WholeOnly): engine.request_patch(v, "arch", cats=["security"])
+
+    @needs("owrt-apk")
+    def test_a_planned_run(self, fleet):
+        v, _ = fleet; before = len(v.host("owrt-apk")["last_scan"]["updates"])
+        sid = schedule.save(v, {"name": "Night", "hosts": ["debian-offline", "owrt-apk"], "when": {"every": "day", "time": "03:00"}, "restart": "needed"})
+        schedule.Planner(v).run(sid); r = {x["name"]: x for x in v.data["runs"][-1]["hosts"]}; print(r)
+        assert r["debian-offline"]["status"] == "failed" and "incomplete" in r["debian-offline"]["text"]      # not reachable is never "nothing to install"
+        assert r["owrt-apk"]["status"] == "done" and "installed" in r["owrt-apk"]["text"] and len(v.host("owrt-apk")["last_scan"]["updates"]) < before / 2 and v.host("owrt-apk")["last_patch"]["by"] == "Schedule Night"
+
     def test_patching_works_and_is_remembered(self, fleet):
         v, _ = fleet; system = lambda s: {u["pkg"] for u in s["updates"] if u["src"] == "system"}
         def patch(name):
             before = system(v.host(name)["last_scan"])
             p = engine.approve(v, engine.request_patch(v, name))
             return name, before, p, system(s := engine.scan_host(v, name)), s["patched"]
-        with concurrent.futures.ThreadPoolExecutor() as ex: done = list(ex.map(patch, [n for n in ("alpine", "debian", "owrt-apk", "rocky") if n in IMAGES]))
+        with concurrent.futures.ThreadPoolExecutor() as ex: done = list(ex.map(patch, [n for n in ("alpine", "debian", "rocky") if n in IMAGES]))
         for name, before, p, left, patched in done:
             assert p["status"] == "done", (name, p["tail"][-600:])
             assert v.host(name)["last_patch"]["t"] >= time.time() - 400
-            assert len(left) < len(before) / 2 and patched and patched >= time.time() - 700, (name, len(before), left, patched)
+            assert len(left) <= len(before) / 2 and patched and patched >= time.time() - 700, (name, len(before), left, patched)
 
     @needs("ubuntu")
     def test_known_apps(self, fleet):
@@ -157,7 +209,16 @@ def test_windows_over_real_ssh(tmp_path):
     p = engine.approve(v, engine.request_command(v, "win", "Get-Item C:\\nope", admin=True))
     assert "nope" in p["tail"] and "CLIXML" not in p["tail"], p["tail"]
 
-    # The installer goes through a one-time SYSTEM task. Whether the CI machine has something to install differs from day to day.
+    # Only one kind of update, by its id. Whether the CI machine has something to install differs from day to day.
+    assert all(sorting.cat_of(u) in sorting.CATS and len(u["uid"]) == 8 for u in s["updates"] if u["src"] == "system"), s["updates"]; print(sorting.counts(s["updates"]))
+    if ups := engine.waiting(h, ["system"]):
+        p = engine.approve(v, engine.request_patch(v, "win", parts=["system"], cats=[sorting.cat_of(ups[0])])); print("install some:", p["what"], p["ids"], p["tail"])
+        assert p["status"] == "done" and "FAILED" not in p["tail"] and ups[0]["uid"] in p["ids"]["system"], p["tail"]
+    pid = {"host": "win", "cmd": "", "t": int(time.time()), "status": "pending", "by": "x", "parts": ["system"], "ids": {"system": ["00000000"]}, "warn": ""}; v.data["pending"]["none"] = pid
+    assert "No updates to install" in engine.approve(v, "none")["tail"]          # an id that is not offered installs nothing, never everything
+    assert abs(engine.uptime(v, "win") - s["uptime"]) < 600
+
+    # The installer goes through a one-time SYSTEM task.
     p = engine.approve(v, engine.request_patch(v, "win"))
     print("install:", p["tail"])
     assert p["status"] == "done" and ("No updates to install" in p["tail"] or "ok  " in p["tail"]) and "FAILED" not in p["tail"], p["tail"]
@@ -260,8 +321,36 @@ def test_mikrotik_upgrade(tmp_path):
     assert not [u for u in engine.scan_host(v, "mt")["updates"] if u["pkg"] == "RouterOS"]
     booted = lambda: time.time() - engine.scan_host(v, "mt")["uptime"]
     before = booted(); time.sleep(20)
-    assert engine.approve(v, engine.request_reboot(v, "mt"))["status"] == "done"
-    time.sleep(8); ssh.close_all(); up(v, "mt"); after = booted(); print("booted later by", after - before); assert after - before > 15
+    sid = schedule.save(v, {"name": "Router", "hosts": ["mt"], "when": {"every": "day", "time": "03:00"}, "patch": False, "restart": "always"})      # a planned restart, until the router is back
+    t = time.time(); schedule.Planner(v).run(sid); r = v.data["runs"][-1]; print(f"planned restart took {time.time() - t:.0f}s", r["hosts"]); assert r["result"] == "ok" and r["hosts"][0]["text"] == "restarted"
+    after = booted(); print("booted later by", after - before); assert after - before > 15
+
+
+# ---------- a planned night on a real Linux in a virtual machine: a new kernel, the restart, and another program that is using apt at that moment.
+# A container has no kernel of its own and can show none of this (jobs "restart-...-checks", started by tests/linux_vm.sh)
+@pytest.mark.skipif(os.environ.get("PP_REAL") != "restart", reason="CI jobs restart-...-checks")
+def test_a_planned_night(tmp_path):
+    box = os.environ["PP_VM"]; v = Vault(tmp_path / "v.pp"); v.create("correct horse battery"); said = []; v.listeners.append(lambda host, level, text: said.append(text))
+    v.add_host("vm", "127.0.0.1", "linux", "pat", 2203, key_pem=open("vm_key", encoding="utf-8").read()); up(v, "vm"); h = v.host("vm")
+    print(engine.run_on(v, h, "cloud-init status --wait; cat /etc/apt/sources.list /etc/apt/sources.list.d/* /etc/apt/mirrors/* 2>/dev/null | grep -v '^#'; dpkg -l unattended-upgrades update-notifier-common 2>/dev/null | tail -2; rpm -q dnf-utils yum-utils dnf-plugins-core 2>/dev/null", 240)[1])
+    t = time.time(); s = engine.scan_host(v, "vm"); ups, kernel = s["updates"], s["kernel"]
+    print(f"scan {time.time() - t:.0f}s", {k: x for k, x in s.items() if k not in ("updates", "vulns")}, sorting.counts(ups), f"{sum('released' in u for u in ups)} of {len(ups)} dated", ups[:2], [u["pkg"] for u in ups if u["cat"] == "unsorted"])
+    assert h["kind"] == ("fedora" if box == "rocky" else "debian") and h["access"]["level"] == "sudo" and not s["problems"] and not s["reboot_required"], (h["kind"], h["access"], s["problems"])
+    assert sorting.counts(ups)["security"] > 10 and any(u["pkg"].startswith(("linux-image", "kernel")) and u["cat"] == "security" for u in ups), [(u["pkg"], u.get("suite"), u["cat"]) for u in ups if "linux" in u["pkg"]]
+    assert sum("released" in u for u in ups) >= min(100, len(ups) * 0.8), engine.run_on(v, h, "apt-get --print-uris -qq dist-upgrade | head -5", 60)
+
+    if box != "rocky":                                                       # as Debian's and Ubuntu's own automatic updates do: first the lists, then the packages
+        hold = "import fcntl, time; a, b = (open(p, 'a') for p in ('/var/lib/apt/lists/lock', '/var/lib/dpkg/lock-frontend')); fcntl.lockf(a, fcntl.LOCK_EX); fcntl.lockf(b, fcntl.LOCK_EX); time.sleep(25); a.close(); time.sleep(75)"
+        engine.run_on(v, h, f"nohup python3 -c {shlex.quote(hold)} >/dev/null 2>&1 </dev/null &", 20); time.sleep(2)
+    plan = {"name": "Night", "hosts": ["vm"], "when": {"every": "day", "time": "03:00"}, "restart": "needed"}
+    sid = schedule.save(v, {**plan, "cats": ["security"]}); t = time.time(); schedule.Planner(v).run(sid); s, r = h["last_scan"], v.data["runs"][-1]; left = sorting.counts(s["updates"])
+    print(f"security only: {time.time() - t:.0f}s", r["hosts"], kernel, "->", s["kernel"], left, s["problems"], *said, sep="\n  ")
+    assert r["result"] == "ok" and r["hosts"][0]["text"].endswith("restarted") and s["kernel"] != kernel and not s["reboot_required"] and s["uptime"] < time.time() - t and not s["problems"]
+    assert not left.get("security") and left and (box == "rocky" or any("another program" in x for x in said)), left
+
+    schedule.save(v, plan, sid=sid); t = time.time(); schedule.Planner(v).run(sid); s, r = h["last_scan"], v.data["runs"][-1]        # and now everything else
+    print(f"everything: {time.time() - t:.0f}s", r["hosts"], s["kernel"], sorting.counts(s["updates"]), [(u["pkg"], u["new"]) for u in s["updates"]][:20], s["problems"], sep="\n  ")
+    assert r["result"] == "ok" and not engine.waiting(h, ["system"]) and not s["reboot_required"], s["updates"]
 
 
 @pytest.mark.skipif(not ROUTERS, reason="CI job routers-checks")

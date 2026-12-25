@@ -73,7 +73,7 @@ def test_parsers():
     assert scan.parse_pacman("acl 2.3.2-2 -> 2.4.0-1") == [{"pkg": "acl", "old": "2.3.2-2", "new": "2.4.0-1", "security": False}]
     z = scan.parse_zypper('<update-list><update kind="package" name="bash" edition="5.2" arch="x" edition-old="5.1"><summary>s</summary></update><update kind="package" name="xz" edition="2" edition-old="1"/></update-list>',
                           '<update-list><update kind="patch" name="P-1" category="security" severity="important"><issue-date time_t="1782908085" text="x"/></update><update kind="patch" name="P-2" category="recommended"><issue-date time_t="1"/></update></update-list>')
-    assert [(u["pkg"], u["security"], u.get("released")) for u in z] == [("P-1", True, 1782908085), ("bash", False, None), ("xz", False, None)]
+    assert [(u["pkg"], u["security"], u.get("released")) for u in z] == [("P-1", True, 1782908085), ("P-2", False, 1), ("bash", False, None), ("xz", False, None)]
 
 
 def test_dates():

@@ -8,7 +8,7 @@ class Job:
     def __init__(self, jid, by, action, hosts, label, detail):
         self.id, self.by, self.action, self.label, self.detail = jid, by, action, label, detail
         self.t, self.end = time.time(), None
-        self.hosts = {h: "waiting" for h in hosts}               # waiting | running | done | failed
+        self.hosts = {h: "waiting" for h in hosts}               # waiting | running | done | failed | skipped
 
     def set(self, host, status):
         self.hosts[host] = status
@@ -21,7 +21,7 @@ class Job:
             yield
             if self.hosts[host] == "running": self.set(host, "done")
         except BaseException:
-            self.set(host, "failed"); raise
+            self.set(host, "failed"); raise                      # whoever left it out on purpose sets "skipped" afterwards
 
     def public(self):
         return {"id": self.id, "by": self.by, "action": self.action, "detail": self.detail, "t": int(self.t),

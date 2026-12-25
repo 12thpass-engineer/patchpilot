@@ -59,7 +59,7 @@ def session(url, tok, work):
 def test_old_tokens_never_gain_new_powers(v):
     for policy, patch in (("readonly", "off"), ("approve", "ask"), ("auto", "auto")):
         p = v.perms_of({"name": "old", "policy": policy})
-        assert p == {"patch": patch, "reboot": patch, "command": "off", "admin": False, "approve": False, "network": False}
+        assert p == {"patch": patch, "reboot": patch, "command": "off", "admin": False, "approve": False, "network": False, "sort": False}
     assert v.perms_of({"name": "ancient"})["patch"] == "ask"
 
 
@@ -363,11 +363,11 @@ def test_network_switch_keeps_the_address_and_survives_restart(tmp_path):
         assert c.srv.url == url and post(url, tok, ca=c.srv.ca) == 200 and c.settings["lan"] is True
         m = c.get_state()["mcp"]
         assert m["lan"] and all(u.endswith(f":{c.srv.port}/mcp") for u in m["lan_urls"])
-        r = c.create_agent({"tool": "Claude Code", "hosts": "*", "perms": {"network": True, "command": "ask"}})
-        if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"]
+        r = c.invite_agent(True)
+        if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"] and m["lan_urls"][0] in r["prompt"]
         assert r["self_test"]["ok"]
         c.set_network(False)
-        r = c.create_agent({"tool": "Claude Code", "hosts": "*", "perms": {"network": True}})     # made for later use on another device
+        r = c.invite_agent(True)                                                                  # made for later use on another device
         if m["lan_urls"]: assert m["lan_urls"][0] in r["configs"]["Claude Code"]["text"]
         assert r["self_test"]["ok"]
         assert c.srv.url == url and post(url, tok, ca=c.srv.ca) == 200 and c.get_state()["mcp"]["lan_urls"] == []

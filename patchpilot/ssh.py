@@ -62,6 +62,14 @@ def close_all():
         _pool.clear()
 
 
+def forget(host):
+    """Drop the kept connection to one machine, for example because it is restarting."""
+    with _plock: ent = _pool.pop(_key(host), None)
+    if ent:
+        try: ent[0].close()
+        except Exception: pass
+
+
 def run(host: dict, command: str, timeout=120):
     if winrm.uses(host): return winrm.run(host, command, timeout)
     for attempt in (0, 1):

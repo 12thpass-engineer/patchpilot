@@ -1,8 +1,9 @@
-"""`PatchPilot.exe --link`: lets AI apps that start their MCP servers themselves (the Claude desktop app, Antigravity) use the running PatchPilot.
+"""`PatchPilot.exe --link`: lets AI apps that start their MCP servers themselves (Claude, Antigravity and most others) use the running PatchPilot.
 It passes messages between the app (stdin/stdout, one JSON message per line) and PatchPilot's HTTPS address on this PC, and accepts only
 PatchPilot's own certificate, so nothing has to be trusted in Windows. The token comes from the app's config (PATCHPILOT_TOKEN) and all
-checks are made by PatchPilot, as for any other app. Standard library only, so it starts quickly."""
-import json, os, ssl, sys, threading, time, urllib.error, urllib.request
+checks are made by PatchPilot, as for any other app. The app's own key (see pairing.py) is made here, at random, and kept in a file that only
+this Windows account can open; it never shows up in a chat or in the app's config. Standard library only, so it starts quickly."""
+import ctypes, hashlib, json, os, secrets, ssl, sys, threading, time, urllib.error, urllib.request
 
 CLOSED = "PatchPilot is not open or is locked. Ask the owner to open and unlock PatchPilot on this PC, then try again."
 
@@ -14,6 +15,42 @@ class Unavailable(Exception):
 def folder():
     """PatchPilot's own folder. PATCHPILOT_DIR gives it another one, for example to try things out beside the real setup."""
     return os.environ.get("PATCHPILOT_DIR") or os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "PatchPilot")
+
+
+def key_file(where, token_hash):
+    return os.path.join(where, "apps", token_hash[:32] + ".key")
+
+
+def _dpapi(name, data, extra):
+    """Encrypt or decrypt with this Windows account's own key."""
+    class Blob(ctypes.Structure): _fields_ = [("n", ctypes.c_ulong), ("p", ctypes.POINTER(ctypes.c_char))]
+    blob = lambda b: Blob(len(b), ctypes.cast(ctypes.create_string_buffer(b, len(b)), ctypes.POINTER(ctypes.c_char)))
+    out = Blob()
+    if not getattr(ctypes.WinDLL("crypt32"), name)(ctypes.byref(blob(data)), None, ctypes.byref(blob(extra)), None, None, 1, ctypes.byref(out)):
+        raise OSError(name)
+    try: return ctypes.string_at(out.p, out.n)
+    finally: ctypes.WinDLL("kernel32").LocalFree(ctypes.cast(out.p, ctypes.c_void_p))
+
+
+def own_key(token, where):
+    """The app's own key that belongs to this token: made on first use, the same one from then on. "" if Windows cannot protect it."""
+    path, win = key_file(where, hashlib.sha256(token.encode()).hexdigest()), os.name == "nt"
+    try:
+        for _ in range(20):
+            try:
+                with open(path, "rb") as f: data = f.read()
+                if data: return (_dpapi("CryptUnprotectData", data, token.encode()) if win else data).decode("ascii")
+            except FileNotFoundError:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                new = secrets.token_urlsafe(32)
+                data = _dpapi("CryptProtectData", new.encode(), token.encode()) if win else new.encode()
+                try: fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+                except FileExistsError: continue
+                with os.fdopen(fd, "wb") as f: f.write(data)
+                return new
+            time.sleep(0.05)                     # another link process is just writing it
+    except (OSError, ValueError): pass
+    return ""
 
 
 def streams():
@@ -29,7 +66,8 @@ def streams():
 
 class Link:
     def __init__(self, out, token, where):
-        self.out, self.token, self.where = out, token, where
+        own = own_key(token, where) if token else ""
+        self.out, self.token, self.where = out, f"{token}.{own}" if own else token, where
         self.lock = threading.Lock()
         self.version = None                      # protocol version both sides agreed on
         self.waiting = False
@@ -43,7 +81,7 @@ class Link:
         try:                                     # read every time: the address can change when PatchPilot restarts
             with open(os.path.join(self.where, "link.json"), encoding="ascii") as f: at = json.load(f)
         except (OSError, ValueError): raise Unavailable from None
-        hdr = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {self.token}"}
+        hdr = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream", "Authorization": f"Bearer {self.token}", "X-PatchPilot-Link": "1"}
         if self.version: hdr["MCP-Protocol-Version"] = self.version
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
                                              urllib.request.HTTPSHandler(context=ssl.create_default_context(cadata=at["ca"])))

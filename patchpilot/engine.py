@@ -1,8 +1,27 @@
-import json, logging, re, shlex, ssl, time, urllib.request, uuid
-from . import online, routers, scan, ssh, vulns, windows, winrm
+import contextlib, json, logging, re, shlex, ssl, time, urllib.request, uuid
+from . import online, routers, scan, sorting, ssh, vulns, windows, winrm
 from .vault import VaultError
 
 log = logging.getLogger("patchpilot.scan")
+
+
+class NothingToDo(VaultError):
+    """The chosen kind of update is not waiting on this machine."""
+
+
+class WholeOnly(VaultError):
+    """Only some updates were chosen for a system that can only be updated all at once."""
+
+
+class Off(VaultError):
+    """This container is turned off, so nothing can be said about its updates."""
+
+
+def no_answer(h, name, rc, out, err):
+    """The error for a machine that could not do what was asked. Proxmox says so when a container is turned off."""
+    said = (err or out).strip()[-200:]
+    if h.get("extra", {}).get("via") == "pct" and "not running" in said: return Off(f"{name or 'This container'} is turned off")
+    return VaultError(f"the machine did not answer: {said or f'code {rc}'}")
 
 
 def new_ssh_key():
@@ -151,7 +170,7 @@ def guests_of(v, parent_name):
     return [n for n, h in v.data["hosts"].items() if h.get("extra", {}).get("via") == "pct" and h["extra"].get("parent") == parent_name]
 
 
-def request_patch_all(v, parent_name, by="", allowed=lambda name: True):
+def request_patch_all(v, parent_name, by="", allowed=lambda name: True, cats=None):
     """Queue (not run) a patch for every guest of this Proxmox host that has pending updates. Returns {guest: id|error}."""
     out = {}
     for n in guests_of(v, parent_name):
@@ -160,7 +179,8 @@ def request_patch_all(v, parent_name, by="", allowed=lambda name: True):
         s = v.host(n)["last_scan"]
         if not s or not any(u.get("src", "system") == "system" for u in s["updates"]):
             out[n] = "skipped: no pending updates (scan first)"; continue
-        try: out[n] = request_patch(v, n, by)
+        try: out[n] = request_patch(v, n, by, cats=cats)
+        except NothingToDo as e: out[n] = f"skipped: {e}"
         except VaultError as e: out[n] = f"error: {e}"
     return out
 
@@ -194,14 +214,21 @@ def test_connection(address, kind, user="root", port=22, password=None, key_pem=
 
 
 def scan_host(v, name):
+    v.host(name)
+    with v.at(name): return _scan_host(v, name)
+
+
+def _scan_host(v, name):
     h = v.host(name)
     prev = (h["last_scan"] or {}).get("updates", []) if h["last_scan"] else None
     v.emit(name, f"scanning {h['address']} ({h['kind']}) ...")
     info = _scan(v, h, name)
-    info["security_updates"] = sum(u.get("security", False) for u in info["updates"])
+    now, seen = int(time.time()), {(u["pkg"], u["new"]): u.get("seen") for u in prev or []}
+    for u in info["updates"]: u["seen"] = seen.get((u["pkg"], u["new"])) or now      # since when PatchPilot knows it: its age, if no date is known
     with v.lock:
-        h["last_scan"] = {"t": int(time.time()), **info}
-    seen = {(u["pkg"], u["new"]) for u in prev or []}
+        sorting.settle(v, h["kind"], info["updates"])
+        info["security_updates"] = sum(u["security"] for u in info["updates"])
+        h["last_scan"] = {"t": now, **info}
     new = [u for u in info["updates"] if (u["pkg"], u["new"]) not in seen]
     sec = [u for u in new if u.get("security")]
     if sec:
@@ -278,7 +305,9 @@ def _checks(v, h, name, info, extra):
 def _scan_unix(v, h, name=""):
     check_access(v, name)
     v.emit(name, "reading system details", "dim")
-    facts = scan.parse_facts(run_on(v, h, scan.FACTS, 90)[1])
+    rc, out, err = run_on(v, h, scan.FACTS, 90)
+    if rc and "@@end" not in out: raise no_answer(h, name, rc, out, err)         # no answer is not "no updates"
+    facts = scan.parse_facts(out)
     known = "raw" not in facts
     _identify(v, h, name, facts)
     if h["kind"] == "unifi": return _scan_router(v, h, name)
@@ -293,11 +322,22 @@ def _scan_unix(v, h, name=""):
             problem = problem or "the check stopped early: " + ((err or out).strip()[-200:] or f"code {rc}")
         if problem: info["problems"].append({"src": "system", "msg": problem})
         if kind == "openwrt": _openwrt_extras(info, out)
-        if kind in ("debian", "proxmox"):
-            try: info["vulns"] = vulns.lookup(info["updates"], vulns.ecosystem(osrel))
-            except Exception as e: info["vulns"] = {}; info["vuln_lookup_error"] = str(e)[:120]
+        if kind in ("debian", "proxmox", "alpine"): _vulnerabilities(info, kind, vulns.ecosystem(osrel))
     _checks(v, h, name, info, {})
     return info
+
+
+def _vulnerabilities(info, kind, eco):
+    """Known holes in what is installed, and which updates close one: those are security updates, whatever the system calls them. Alpine says
+    nothing itself, but a finished Alpine release only gets security updates and corrections, so what closes no hole is a correction."""
+    info["vulns"] = {}
+    try:
+        info["vulns"] = vulns.lookup(info["updates"], eco)
+        gone = vulns.closed(info["updates"], info["vulns"], eco)
+    except Exception as e: info["vuln_lookup_error"] = str(e)[:120]; return
+    for u in info["updates"]:
+        if gone.get(u["pkg"]): u["cat"], u["closes"] = "security", gone[u["pkg"]][:20]
+        elif kind == "alpine" and eco: u["cat"] = "fix"
 
 
 def _openwrt_extras(info, out):
@@ -332,7 +372,7 @@ def _scan_router(v, h, name=""):
                 got = online.unifi_latest(code)
                 if not got: problem = f"Ubiquiti lists no firmware for the model {code}"
                 elif scan.version_tuple(got[0]) > scan.version_tuple(here):
-                    ups = [{"pkg": "UniFi OS", "old": here, "new": got[0], "released": got[1], "security": False, "src": "firmware", "note": "Install it in the UniFi console"}]
+                    ups = [{"pkg": "UniFi OS", "old": here, "new": got[0], "released": got[1], "security": False, "cat": "release", "src": "firmware", "note": "Install it in the UniFi console"}]
             except Exception as e: problem = f"The newest UniFi firmware could not be looked up ({type(e).__name__})"
         else:
             info, ups, problem = {"opnsense": routers.parse_opnsense, "pfsense": routers.parse_pfsense, "mikrotik": routers.parse_mikrotik}[kind](out)
@@ -401,29 +441,97 @@ def patch_parts(h):
     if any(c.get("compose") for c in s.get("containers", [])): parts.append("docker")
     return parts + [p for p in ("snap", "flatpak", "winget") if any(u.get("src") == p for u in s.get("updates", []))]
 
-def request_patch(v, name, by="", parts=None):
-    """AI may only *request*. A human must approve out-of-band. parts: see patch_parts(); the system alone if nothing is chosen."""
+
+def src_of(u):
+    return u.get("src") or "system"
+
+
+def waiting(h, parts=None, cats=None, min_age=0):
+    """Updates from the last scan that PatchPilot can install here and that fit the choice. min_age: only those that have been out for so many days."""
+    s, can, now = h["last_scan"] or {}, patch_parts(h), time.time()
+    composed = {c.get("image") for c in s.get("containers", []) if c.get("compose")}
+    return [u for u in s.get("updates", []) if src_of(u) in can and (not parts or src_of(u) in parts) and not u.get("optional") and not u.get("held")
+            and (src_of(u) != "docker" or u["pkg"] in composed) and (not cats or sorting.cat_of(u) in cats)
+            and (not min_age or (u.get("released") or u.get("seen") or now) <= now - min_age * 86400)]
+
+
+def whole(h):
+    """Can this system only be updated all at once? Then nothing may be picked out: a half-updated Arch Linux breaks."""
+    return h["kind"] in ("arch", "opnsense", "mikrotik") or h["kind"] == "suse" and "tumbleweed" in str((h["last_scan"] or {}).get("os")).lower()
+
+
+def _pick(v, name, h, parts, cats, min_age):
+    """The updates a choice covers. Packages built from one source go together. NothingToDo if there are none."""
+    if odd := [c for c in cats or [] if c not in sorting.CATS or c == "optional"]: raise VaultError(f"unknown category '{odd[0]}'")
+    pick = waiting(h, parts, cats, min_age)
+    if not pick:
+        what = " or ".join(sorting.CATS[c][3] for c in cats) if cats else "updates"
+        raise NothingToDo(f"no {what}{f' that are at least {min_age} days old' if min_age else ''} waiting on {name}")
+    sources = {u["source"] for u in pick if src_of(u) == "system" and u.get("source")}
+    pick = [u for u in waiting(h, parts) if u in pick or src_of(u) == "system" and u.get("source") in sources]
+    left = [u for u in waiting(h, ["system"]) if u not in pick]
+    if whole(h) and left and any(src_of(u) == "system" for u in pick):
+        raise WholeOnly(f"{name} can only be updated as a whole, and other updates are waiting there too ({sorting.text(left)}). Choose all kinds of updates for it")
+    return pick
+
+
+def request_patch(v, name, by="", parts=None, cats=None, min_age=0):
+    """AI may only *request*. A human must approve out-of-band. parts: see patch_parts(); the system alone if nothing is chosen.
+    cats and min_age limit it to some of the updates; without parts they apply to everything PatchPilot can update there."""
     h = v.host(name)
     if h["kind"] == "portainer":
         raise VaultError("Portainer is inventory-only for now; request the patch on the underlying Docker host")
-    can = patch_parts(h)
-    parts = list(dict.fromkeys(parts or can[:1]))
+    can, chosen = patch_parts(h), bool(cats or min_age)
+    parts = list(dict.fromkeys(parts or (can if chosen else can[:1])))
     if not parts: raise VaultError("nothing to patch is known yet; scan the machine first")
     if bad := [p for p in parts if p not in can]:
         raise VaultError(f"cannot patch {', '.join(map(str, bad))} here; possible: {', '.join(can) or 'nothing, scan first'}")
-    if h["kind"] == "windows":
-        text = {"system": "Windows Update: install all offered updates except optional ones, and accept their licence terms (runs once as SYSTEM)",
-                "winget": windows.WINGET_PATCH.split(";")[0]}
-        cmd = "\n".join(text[p] for p in parts)
-    else:
-        made = {"system": PATCH.get(h["kind"]), "docker": scan.compose_patch_cmd((h["last_scan"] or {}).get("containers", [])), **scan.PART_CMD}
-        cmd = scan.join_parts([made[p] for p in parts])
+    pick = _pick(v, name, h, parts, cats, min_age) if chosen else waiting(h, parts)
+    if chosen: parts = [p for p in parts if any(src_of(u) == p for u in pick)]
+    some = {p: [u for u in pick if src_of(u) == p] for p in parts} if chosen else {}
+    if "system" in some and whole(h): del some["system"]                         # everything that waits is chosen, so the usual command fits
+    try: cmd, ids = _commands(h, parts, some)
+    except ValueError as e: raise VaultError(f"{name}: {e}") from None
     aid = uuid.uuid4().hex[:8]
     with v.lock:
         v.data["pending"][aid] = {"host": name, "cmd": cmd, "t": int(time.time()), "status": "pending", "by": by, "parts": parts,
-                                  "warn": PATCH_WARN.get(h["kind"], "") if "system" in parts else ""}
-    v.log(f"patch requested {name} {aid} ({', '.join(parts)})")
+                                  "what": sorting.text(pick) if pick else "", "items": [f"{u['pkg']} {u.get('new', '')}".strip() for u in pick[:80]], "chosen": chosen, "ids": ids,
+                                  "warn": PATCH_WARN.get(h["kind"], "") if "system" in parts and not (chosen and h["kind"] == "openwrt") else ""}
+    v.log(f"patch requested {name} {aid} ({', '.join(parts)}{': ' + sorting.text(pick) if chosen else ''})")
     return aid
+
+
+def _commands(h, parts, some):
+    """-> (what will run, {part: ids} for Windows). some: {part: only these updates}; a part that is missing there is updated completely."""
+    if h["kind"] == "windows":
+        ids = {p: [u.get("uid", "") if p == "system" else u.get("note", "") for u in ups] for p, ups in some.items()}
+        if "system" in ids:
+            if "" in ids["system"]: raise ValueError("scan this machine again first")
+            windows.install(ids["system"])                                       # refuses ids it does not know
+        if "winget" in ids: windows.winget_some(ids["winget"])
+        text = {"system": "Windows Update: install all offered updates except optional ones, and accept their licence terms (runs once as SYSTEM)",
+                "winget": windows.WINGET_PATCH.split(";")[0]}
+        if "system" in some: text["system"] = "Windows Update: install these updates and accept their licence terms (runs once as SYSTEM):\n" + "\n".join(f"- {u['pkg']} ({u['new']})" for u in some["system"][:windows.MAX_PICK])
+        if "winget" in some: text["winget"] = "winget upgrade: " + ", ".join(ids["winget"])
+        return "\n".join(text[p] for p in parts), ids
+    s, names = h["last_scan"] or {}, lambda p: scan.names([u["pkg"] for u in some[p]])
+    images = {u["pkg"] for u in some.get("docker", [])}
+    made = {"system": PATCH.get(h["kind"]), "docker": scan.compose_patch_cmd([c for c in s.get("containers", []) if not images or c.get("image") in images]), **scan.PART_CMD}
+    if "system" in some: made["system"] = scan.PATCH_SOME[h["kind"]].format(names("system"))
+    for p in ("snap", "flatpak"):
+        if p in some: made[p] += " " + names(p)
+    return scan.join_parts([made[p] for p in parts]), {}
+
+
+def uptime(v, name):
+    """Seconds since the machine started, asked over a new connection. None if it did not say. Raises if it cannot be reached."""
+    h = v.host(name)
+    if h.get("extra", {}).get("via") != "pct": ssh.forget(h)                      # after a restart the old connection is dead but may not know it yet
+    ask = {"windows": windows.UPTIME, "mikrotik": routers.MIKROTIK_UPTIME, "opnsense": routers.BSD_UPTIME, "pfsense": routers.BSD_UPTIME}.get(h["kind"], "cut -d. -f1 /proc/uptime")
+    rc, out, err = run_on(v, h, ask, 20, admin=None)
+    if rc > 0: raise no_answer(h, name, rc, out, err)
+    if h["kind"] == "mikrotik": return routers.seconds(routers.values(out).get("uptime", "")) or None
+    return int(out) if (out := out.strip()).isdigit() else None
 
 
 def request_reboot(v, name, by=""):
@@ -503,10 +611,11 @@ def approve(v, aid, max_age=900):
         if time.time() - p["t"] > max_age: p["status"] = "expired"; v.save(); raise VaultError("approval expired")
         p["status"] = "running"; v.save()
     try:
-        _run_approved(v, aid, p); prune_finished(v)
+        with v.at(p["host"]) if p.get("action", "patch") == "patch" else contextlib.nullcontext(): _run_approved(v, aid, p)
+        prune_finished(v)
         return p
     except Exception as e:
-        p.update(status="failed", tail=f"{type(e).__name__}: {e}"[:500])
+        p.update(status="failed", tail=(str(e) if isinstance(e, VaultError) else f"{type(e).__name__}: {e}")[:500])
         if not v.locked: v.save()
         raise
 
@@ -520,6 +629,21 @@ def fail_interrupted(v):
             p.update(status="failed", tail="Interrupted: PatchPilot was locked or closed while this was running. Scan the machine to see its real state.")
     if n: v.save()
     return n
+
+
+LOCKED = re.compile(r"Could not get lock|System management is locked")           # apt and zypper; dnf waits by itself
+LOCK_WAIT, LOCK_PAUSE = 1800, 15
+
+
+def _when_free(v, name, run):
+    """Another program may be installing updates there right now, such as Debian's and Ubuntu's own automatic ones. Then nothing of ours has
+    started yet, so wait until it is done."""
+    end, told = time.time() + LOCK_WAIT, False
+    while True:
+        rc, out, err = run()
+        if rc == 0 or not LOCKED.search(out + err) or time.time() > end: return rc, out, err
+        if not told: v.emit(name, "another program is installing updates there right now, waiting until it is done", "warn"); told = True
+        time.sleep(LOCK_PAUSE)
 
 
 def _run_approved(v, aid, p):
@@ -537,10 +661,12 @@ def _run_approved(v, aid, p):
         p["snapshot"] = f"{tool} rollback {vm} {snap}"
         v.emit(p["host"], f"safety snapshot {snap} taken (remove it later under the Snapshots tab)", "warn")
     if p.get("action") == "reboot":
+        uptime(v, p["host"])                     # raises if the machine is not there, so that "sent" is only said when it was
         try: rc, out, err = run_on(v, h, p["cmd"], timeout=20)
         except Exception as e: rc, out, err = 0, f"connection closed while rebooting ({type(e).__name__})", ""
-        p.update(status="done", rc=rc, tail="reboot command sent: " + (out + err)[-300:])
-        v.log(f"reboot approved {aid}"); v.save(); return p
+        sent = rc <= 0 or 128 < rc < 160         # no exit code, or ended by a signal: the restart itself cut it off
+        p.update(status="done" if sent else "failed", rc=rc, tail=("reboot command sent: " if sent else "the restart could not be started: ") + (out + err).strip()[-300:])
+        v.log(f"reboot {'approved' if sent else 'failed'} {aid}"); v.save(); return p
     if p.get("action") == "command":
         v.emit(p["host"], f"$ {p['cmd'][:300]}   (as {p['run_as']})", "dim")
         rc, out, err = run_on(v, h, p["cmd"] + (WIN_EXIT if h["kind"] == "windows" else ""), p["timeout"], admin=p["admin"], run=ssh.run_limited)
@@ -549,15 +675,15 @@ def _run_approved(v, aid, p):
         v.emit(p["host"], f"command finished, exit code {rc}", "info" if rc == 0 else "warn")
         v.log(f"command finished {aid} rc={rc}"); return p
     v.emit(p["host"], "$ " + p["cmd"][:120], "dim")
-    parts = p.get("parts") or ["system"]
+    parts, ids = p.get("parts") or ["system"], p.get("ids") or {}
     if h["kind"] == "windows":
-        done = [run_on(v, h, windows.INSTALL if x == "system" else windows.WINGET_PATCH, timeout=1800) for x in parts]
+        done = [run_on(v, h, windows.install(ids.get(x, ())) if x == "system" else windows.winget_some(ids[x]) if x in ids else windows.WINGET_PATCH, timeout=10800) for x in parts]      # large Windows updates take their time
         rc, out, err = next((d[0] for d in done if d[0]), 0), "\n".join(d[1].strip() for d in done), "\n".join(d[2] for d in done if d[2])
     elif h["kind"] == "mikrotik": rc, out, err = _mikrotik_upgrade(v, h)
-    else: rc, out, err = run_on(v, h, p["cmd"], timeout=1800)
+    else: rc, out, err = _when_free(v, p["host"], lambda: run_on(v, h, p["cmd"], timeout=1800))
     v.emit(p["host"], f"patch finished rc={rc}", "info" if rc == 0 else "bad")
     if rc == 0:
-        with v.lock: h["last_patch"] = {"t": int(time.time()), "by": p.get("by") or "you", "parts": parts}
+        with v.lock: h["last_patch"] = {"t": int(time.time()), "by": p.get("by") or "you", "parts": parts, "what": p.get("what", "")}
     p.update(status="done" if rc == 0 else "failed", rc=rc, tail=(out + err)[-1500:])
     v.log(f"patch approved {aid} rc={rc}"); v.save()
     return p

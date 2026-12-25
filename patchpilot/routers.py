@@ -58,7 +58,7 @@ def parse_opnsense(text):
                                                     "security": False, **({"released": released} if main and released else {})})
     for u in updates: u["src"] = "system"
     if d.get("upgrade_major_version"):
-        updates.insert(0, {"pkg": "OPNsense, new series", "old": info["version"], "new": d["upgrade_major_version"], "security": False, "src": "firmware",
+        updates.insert(0, {"pkg": "OPNsense, new series", "old": info["version"], "new": d["upgrade_major_version"], "security": False, "cat": "release", "src": "firmware",
                            "note": "Install it in OPNsense itself, after reading its release notes"})
     return info, updates, problem
 
@@ -68,7 +68,7 @@ def parse_pfsense(text):
     if "check" not in s: raise ValueError("it did not answer like a pfSense firewall")
     info, said = _bsd_facts(s, "pfSense"), s["check"]
     m = re.search(r"(\d+\.\d+[\w.\-]*) version of \S+ is available", said)
-    if m: return info, [{"pkg": "pfSense", "old": info["version"], "new": m[1], "security": False, "src": "firmware", "note": "Install it in pfSense itself"}], ""
+    if m: return info, [{"pkg": "pfSense", "old": info["version"], "new": m[1], "security": False, "cat": "release", "src": "firmware", "note": "Install it in pfSense itself"}], ""
     return info, [], "" if re.search(r"up to date", said, re.I) else "pfSense did not say whether it is up to date: " + " ".join(said.split())[-200:]
 
 
@@ -82,10 +82,19 @@ MIKROTIK = (':do { /system package update check-for-updates once } on-error={}; 
 MIKROTIK_ACCESS = ':put ("group=" . [/user get [find name="%s"] group])'
 MIKROTIK_PATCH = "/system package update install"
 MIKROTIK_REBOOT = ":execute {/system reboot}"
+MIKROTIK_UPTIME = ':put ("uptime=" . [/system resource get uptime])'
+BSD_UPTIME = r"echo $(( $(date +%s) - $(sysctl -n kern.boottime | sed 's/.* sec = \([0-9]*\).*/\1/') ))"
 
 
 def values(text):
     return dict(l.strip().split("=", 1) for l in text.splitlines() if "=" in l)
+
+
+def seconds(text):
+    """MikroTik's way to write a time span: 1w2d03:04:05"""
+    up = sum(int(n) * {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}[c] for n, c in re.findall(r"(\d+)([wdhms])", text))
+    if m := re.search(r"(\d+):(\d+):(\d+)$", text.strip()): up += int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+    return up
 
 
 def parse_mikrotik(text):
@@ -93,17 +102,15 @@ def parse_mikrotik(text):
     if "end" not in d or "version" not in d: raise ValueError("it did not answer like a MikroTik router: " + " ".join(text.split())[-200:])
     def size(x):
         m = re.match(r"([\d.]+)\s*([KMG]?)", x or ""); return float(m[1]) * {"": 1, "K": 1024, "M": 1024**2, "G": 1024**3}[m[2]] if m else 0
-    up = sum(int(n) * {"w": 604800, "d": 86400, "h": 3600, "m": 60, "s": 1}[c] for n, c in re.findall(r"(\d+)([wdhms])", d.get("uptime", "")))
-    if m := re.search(r"(\d+):(\d+):(\d+)$", d.get("uptime", "")): up += int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
     total, free = size(d.get("total-hdd-space")), size(d.get("free-hdd-space"))
     here = d.get("pkg-installed-version") or d["version"].split()[0]
     info = {"os": f"RouterOS {d['version']}", "version": here, "kernel": "", "cpus": d.get("cpu-count", ""), "model": d.get("board-name", "")[:60],
             "mem_mb": round(size(d.get("total-memory")) / 1024**2) or None, "disk_used": round(100 - 100 * free / total) if total else None,
-            "uptime": up, "patched": None, "reboot_required": False, "tools": [], "channel": d.get("pkg-channel", "stable")}
+            "uptime": seconds(d.get("uptime", "")), "patched": None, "reboot_required": False, "tools": [], "channel": d.get("pkg-channel", "stable")}
     updates, new, status = [], d.get("pkg-latest-version", ""), d.get("pkg-status", "")
     if new and new != here: updates.append({"pkg": "RouterOS", "old": here, "new": new, "security": False, "src": "system"})
     if d.get("fw-current") and d.get("fw-upgrade") and d["fw-current"] != d["fw-upgrade"]:
-        updates.append({"pkg": "RouterBOARD firmware", "old": d["fw-current"], "new": d["fw-upgrade"], "security": False, "src": "firmware", "note": "Upgrade it under System > RouterBOARD, then restart"})
+        updates.append({"pkg": "RouterBOARD firmware", "old": d["fw-current"], "new": d["fw-upgrade"], "security": False, "cat": "driver", "src": "firmware", "note": "Upgrade it under System > RouterBOARD, then restart"})
     return info, updates, "" if new else f"MikroTik could not look up its newest version ({status or 'no answer'})"
 
 

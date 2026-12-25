@@ -104,16 +104,19 @@ def test_ui_server_security_and_workflows(tmp_path):
         assert code == 200 and all(a["ack"] for a in json.loads(raw)["state"]["alerts"])
         assert len(json.loads(raw)["state"]["audit"]) > 0
 
-        # 9. AI token create, policy change, revoke
-        code, _, raw = _req(
-            f"{srv.base_url}/api/agents", "POST", hdr,
-            {"tool": "Antigravity", "hosts": "*", "days": 30, "policy": "approve"},
-        )
+        # 9. AI app: invitation, hello, confirmation, policy change, revoke
+        code, _, raw = _req(f"{srv.base_url}/api/agents/invite", "POST", hdr, {})
         assert code == 200
         res = json.loads(raw)
-        assert res["result"]["self_test"]["ok"] is True
-        assert "Antigravity" in res["result"]["configs"]
-        agent_id = res["state"]["agents"][0]["id"]
+        assert res["result"]["self_test"]["ok"] is True and res["state"]["agents"] == [] and res["state"]["invites"][0]["hello"] is None
+        tok = json.loads(res["result"]["configs"]["Antigravity"]["text"])["mcpServers"]["patchpilot"]["env"]["PATCHPILOT_TOKEN"]
+        assert tok in res["result"]["prompt"] and tok not in json.dumps(res["state"])
+        assert mcp_server.self_test(ctrl.srv.url, tok, ca=ctrl.srv.ca)[0]
+        confirm = {"id": res["result"]["id"], "name": "Antigravity", "hosts": "*", "days": 30, "perms": {"patch": "ask", "reboot": "ask"}}
+        code, _, raw = _req(f"{srv.base_url}/api/agents/confirm", "POST", hdr, confirm)
+        assert code == 200, raw
+        agent_id = json.loads(raw)["state"]["agents"][0]["id"]
+        assert json.loads(raw)["state"]["agents"][0]["lock"]["place"].endswith("on this PC")
         code, _, raw = _req(f"{srv.base_url}/api/agents/{agent_id}/policy", "PUT", hdr, {"policy": "readonly"})
         assert code == 200 and json.loads(raw)["state"]["agents"][0]["policy"] == "readonly"
         code, _, raw = _req(f"{srv.base_url}/api/agents/{agent_id}", "DELETE", hdr)

@@ -3,7 +3,7 @@
 Falls back cleanly to Microsoft Edge / Chrome --app mode (or system browser) if WebView2 is unavailable.
 Secrets never leave the encrypted vault and are never returned to the UI or to AI tools.
 """
-import json, logging, logging.handlers, os, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
+import json, logging, logging.handlers, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
 from . import engine, folders, mcp_server, theme, ui_server
 
 APPDIR = ui_server.APPDIR
@@ -186,7 +186,7 @@ PAGE_CHECK = """(function () {
   function check(name, open, sel) {
     try { open(); if (!document.querySelector(sel)) bad.push(name); } catch (e) { bad.push(name + " (" + e.message + ")"); }
   }
-  ["home", "machines", "approvals", "ai", "snapshots", "settings"].forEach(function (v) {
+  ["home", "updates", "machines", "approvals", "ai", "schedule", "snapshots", "settings"].forEach(function (v) {
     check(v, function () { PP.go(v); }, "#viewRoot h1");
   });
   ["memory", "audit", "vault"].forEach(function (t) {
@@ -209,7 +209,8 @@ PAGE_CHECK = """(function () {
   check("guide from settings", function () { PP.closeModal(); PP.openGuide(); if (document.querySelectorAll(".guide-step").length !== 4) throw new Error("steps"); }, ".guide-title");
   document.getElementById("gd_other").click();
   check("edit machine", function () { PP.openEditMachine("demo"); }, "#editHostForm");
-  check("connect app", function () { PP.openConnectAiModal(); }, "#modal_create");
+  check("new schedule", function () { PP.closeModal(); PP.newSchedule(); if (document.querySelectorAll(".day").length !== 7) throw new Error("days"); }, "#sc_save");
+  check("connect app", function () { PP.closeModal(); PP.openConnectAiModal(); }, "#modal_connect .hello-wait");
   check("permissions", function () { PP.closeModal(); PP.go("ai"); document.querySelector("[aria-label='Permissions of demo-app']").click(); }, "#permBox [data-perm=command]");
   PP.closeModal();
   return bad.length ? bad.join(", ") : "ok";
@@ -230,6 +231,15 @@ def _first_start_check(win, ctrl, folder):
 
     def click(id):
         win.evaluate_js(f"document.getElementById('{id}').click()")
+
+    def get(js, what, timeout=15):
+        """The first value of this expression that is not empty."""
+        end = time.time() + timeout
+        while time.time() < end:
+            if got := win.evaluate_js(f"(function () {{ return {js}; }})()"):
+                return got
+            time.sleep(0.1)
+        raise AssertionError(f"{what} did not appear; on screen: {win.evaluate_js('document.body.innerText.slice(0, 250)')!r}")
     try:
         for title in ("Welcome to PatchPilot", "How it works", "What it can do", "Working with AI apps"):
             at(title)
@@ -241,7 +251,22 @@ def _first_start_check(win, ctrl, folder):
         at("Choose your master passphrase")
         win.evaluate_js("document.getElementById('gd_pw1').value = document.getElementById('gd_pw2').value = 'smoke-test-passphrase'")
         click("gd_next")
-        at("Connect your first AI app", 20)
+        at("Use PatchPilot with AI apps?", 20)
+        if ctrl.srv is not None:
+            return "the MCP server was on before anybody asked for it"
+        click("gd_mcp")
+        text = get("(document.querySelector('.invitation') || {}).textContent", "the invitation")
+        bearer = f"{re.search(r'pp_[A-Za-z0-9_-]+', text)[0]}.{'k' * 32}"          # an app with a key of its own says hello
+        if not mcp_server.self_test(ctrl.srv.url, bearer, ca=ctrl.srv.ca)[0]:
+            return "the invitation did not work"
+        who = get("document.getElementById('gd_connect_ok') && document.getElementById('gd_connect').innerText", "the question about the app")
+        if "says hello" not in who or ".exe on this PC" not in who:
+            return f"the window does not say who is calling: {who[:200]!r}"
+        click("gd_connect_ok")
+        get("document.getElementById('gd_connect').innerText.indexOf('is connected') >= 0", "the confirmation")
+        app = next(iter(ctrl.v.data["agents"].values()))
+        if not app["lock"]["key"] or not mcp_server.self_test(ctrl.srv.url, bearer, ca=ctrl.srv.ca)[0] or mcp_server.self_test(ctrl.srv.url, bearer.split(".")[0], ca=ctrl.srv.ca)[0]:
+            return "the token is not tied to the app that said hello"
         click("gd_next")
         at("PatchPilot is ready")
         if ctrl.v.locked or not os.path.isfile(os.path.join(folder, folders.VAULT)):
