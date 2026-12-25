@@ -88,7 +88,7 @@ jobs:
         id: tests
         timeout-minutes: 5
         continue-on-error: true
-        run: python -m pytest -q -rs tests/check_unix.py tests/test_v13.py tests/test_v15.py tests/test_v16.py
+        run: python -u -m pytest -v -rs --durations=12 -o faulthandler_timeout=60 tests/check_unix.py tests/test_v13.py tests/test_v15.py tests/test_v16.py
       - run: bash packaging/mac.sh
       - name: The built app checks itself in a real window
         id: window

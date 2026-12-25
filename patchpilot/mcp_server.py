@@ -364,8 +364,12 @@ def lan_addresses():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("10.255.255.255", 1)); found.append(s.getsockname()[0])      # UDP connect sends nothing
     except OSError: pass
-    try: found += [i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
-    except OSError: pass
+    if os.name != "nt":
+        from . import unix
+        found += unix.addresses()
+    else:
+      try: found += [i[4][0] for i in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)]
+      except OSError: pass
     ok = lambda a: not (a.is_loopback or a.is_link_local or a.is_global or a.is_unspecified)
     return list(dict.fromkeys(ip for ip in found if ok(ipaddress.ip_address(ip))))
 

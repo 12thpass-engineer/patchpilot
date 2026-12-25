@@ -50,7 +50,7 @@ print(run("--version"))
 inv = c.invite_agent(); line = inv["configs"]["Claude Code"]["text"]; assert line in inv["prompt"]
 print(hide(line)); print(run(line, shell=True))
 conf = pathlib.Path.home() / ".claude.json"; d = json.loads(conf.read_text("utf-8"))                       # as if the owner had said "yes, I trust this folder"
-for p in (str(work), str(work).replace("\\", "/")): d.setdefault("projects", {}).setdefault(p, {})["hasTrustDialogAccepted"] = True
+for p in (str(work), os.path.realpath(work), str(work).replace("\\", "/")): d.setdefault("projects", {}).setdefault(p, {})["hasTrustDialogAccepted"] = True
 conf.write_text(json.dumps(d), "utf-8")
 out = run("mcp", "list"); print("before it is confirmed:", out); assert "Connected" in out                  # it may say hello and look at the list of tools
 i = confirm("Claude Code"); assert i["hello"]["app"] == "Claude Code" and i["hello"]["place"] == on(CLAUDE) and i["hello"]["key"], i

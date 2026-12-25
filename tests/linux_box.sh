@@ -8,7 +8,7 @@ if [ "$1" = deb ]; then
   useradd -m owner; app=/opt/patchpilot/PatchPilot; test "$(readlink -f /usr/bin/patchpilot)" = $app
 else
   for i in 1 2 3; do dnf makecache -q > /dev/null 2>&1 && break; sleep 5; done      # its servers are sometimes busy
-  dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth mesa-libEGL mesa-libGL mesa-dri-drivers libglvnd-opengl libwayland-server libwayland-client libwayland-cursor libwayland-egl fontconfig alsa-lib tar xz which findutils > /tmp/dnf.txt 2>&1 || { tail -20 /tmp/dnf.txt; exit 1; }
+  dnf install -y -q xorg-x11-server-Xvfb xorg-x11-xauth mesa-libEGL mesa-libGL mesa-dri-drivers gtk3 nss libglvnd-opengl libwayland-server libwayland-client libwayland-cursor libwayland-egl fontconfig alsa-lib tar xz which findutils > /tmp/dnf.txt 2>&1 || { tail -20 /tmp/dnf.txt; exit 1; }
   useradd -m owner; cd /home/owner; tar xJf /pp/PatchPilot-linux.tar.xz; chown -R owner PatchPilot
   su owner -c './PatchPilot/install.sh'; rm -rf PatchPilot; app=/home/owner/.local/opt/patchpilot/PatchPilot; test -f /home/owner/.local/share/applications/PatchPilot.desktop
 fi

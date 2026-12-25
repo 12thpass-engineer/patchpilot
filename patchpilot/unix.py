@@ -128,6 +128,13 @@ def pc_name():
     return _name[0]
 
 
+def addresses():
+    """This PC's IPv4 addresses, without those of networks that only exist inside it (containers, virtual machines)."""
+    try: import psutil
+    except ImportError: return []
+    return [a.address for name, all in psutil.net_if_addrs().items() if not re.match(r"docker|br-|veth|virbr|vmnet|bridge|lxc|cni|podman", name) for a in all if a.family == socket.AF_INET]
+
+
 def _listeners(port):
     """User ids of the programs that wait for connections at this port."""
     out = set()
@@ -395,7 +402,7 @@ def answer_dialog(win):
         if MAC:
             from AppKit import NSApp
             w = NSApp.modalWindow()
-            if w is not None: seen.append(1); w.ok_(None)
+            if w is not None: seen.append(1); w.ok_(None); w.orderOut_(None); NSApp.stopModalWithCode_(1)      # macOS ignores a program that presses its button
         else:
             from qtpy.QtWidgets import QApplication
             w = QApplication.activeModalWidget()
