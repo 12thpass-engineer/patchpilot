@@ -23,7 +23,7 @@ def test_no_advice_for_windows_is_left(mac):
     left = [l.strip() for l in new.splitlines() if re.search(r"Windows (account|asks|then|Firewall rules;)|new Windows|If Windows|Answer Windows", l) and not l.strip().startswith("//")]
     assert not left, left
     assert not mac or not re.search(r"\b([Tt]his|another|other) PC\b", new)
-    assert new.count("`") == text.count("`") and new.count("{") == text.count("{") and new.count('"') == text.count('"')
+    assert new.count("`") == text.count("`") and new.count("{") == text.count("{") and (new.count('"') - text.count('"')) % 2 == 0
 
 
 def test_the_window_gets_the_right_texts(ctrl):

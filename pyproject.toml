@@ -6,5 +6,7 @@ dependencies = ["mcp>=1.23,<2", "cryptography", "paramiko", "pypsrp>=0.8,<1", "p
   "psutil>=6; sys_platform != 'win32'", "certifi; sys_platform != 'win32'", "QtPy; sys_platform == 'linux'", "PySide6; sys_platform == 'linux'"]
 [project.scripts]
 patchpilot = "patchpilot.cli:main"
+[tool.setuptools]
+packages = ["patchpilot"]
 [tool.setuptools.package-data]
 patchpilot = ["web/*"]

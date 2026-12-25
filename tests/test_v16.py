@@ -353,6 +353,7 @@ def test_which_machines_and_in_which_order(v):
     v.add_host("ct", "via pve", "debian", "root", extra={"parent": "pve", "vmid": 101, "via": "pct"}); v.add_host("me", "127.0.0.1", "windows", "sam", password="x"); v.add_host("port", "https://x", "portainer", "root", password="x")
     got = lambda **s: schedule.members(v, {"all": False, "hosts": [], "groups": [], "types": [], **s})
     assert got(groups=["Home"]) == ["pve", "ct"] and got(types=["network"]) == ["gw"] and got(hosts=["gw", "gone"]) == ["gw"] and "port" not in got(all=True)
+    if os.name != "nt": return                   # which machine is this PC is told apart in another way there: check_unix.py
     assert schedule.waves(v, got(all=True)) == [["ct"], ["root-box", "pi-box", "plain-box"], ["pve"], ["gw"], ["me"]]
     v.add_host("vm", "127.0.0.1", "debian", "root", 2222, password="x"); assert schedule.this_pc(v.host("me")) and not schedule.this_pc(v.host("vm"))      # a virtual machine on this PC may be restarted
     v.add_host("chr", "localhost", "mikrotik", "admin", 2202, password="x"); assert schedule.waves(v, ["me", "chr", "vm"]) == [["vm"], ["chr"], ["me"]]

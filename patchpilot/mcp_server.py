@@ -5,7 +5,7 @@ a change or a revoke takes effect at once. A token only works for the app that w
 PC only unless the owner opens it to the local network, and then only tokens that are allowed to be used from other devices get in. Its
 address is HTTPS with PatchPilot's own certificate (certs.py). A plain HTTP address exists only on this PC, for apps that were connected
 before, and only while the owner keeps it on."""
-import asyncio, contextvars, functools, ipaddress, json, logging, os, socket, ssl, struct, threading, time, urllib.parse, urllib.request
+import asyncio, contextlib, contextvars, functools, ipaddress, json, logging, os, socket, ssl, struct, threading, time, urllib.parse, urllib.request
 import anyio
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -488,7 +488,7 @@ class Gate:
     others are dropped before anything is sent, so they never see the certificate or a refusal."""
     def __init__(self, v, host, port, allow):
         self.v, self.allow, self.told, self.open = v, [ipaddress.ip_network(a) for a in allow], {}, True
-        self.sock = socket.socket()
+        self.sock, self.thread = socket.socket(), None
         if os.name != "nt":
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             if host == "0.0.0.0":
@@ -523,10 +523,14 @@ class Gate:
                             self.told[ip] = time.time(); log.warning("dropped a connection from %s: not on the list", ip)
                             self.v.emit("*", f"ignored a connection from {ip}: not one of the allowed addresses", "warn")
                 except (OSError, RuntimeError): conn.close()
-        threading.Thread(target=run, daemon=True).start()
+        self.thread = threading.Thread(target=run, daemon=True); self.thread.start()
 
     def close(self):
-        self.open = False; self.sock.close()
+        self.open = False
+        if os.name != "nt":                      # the thread waiting at this port would keep it busy for another moment
+            with contextlib.suppress(OSError): self.sock.shutdown(socket.SHUT_RDWR)
+            if self.thread: self.thread.join(1)
+        self.sock.close()
 
 
 def serve_in_thread(v, port=DEFAULT_PORT, lan=False, tls=False, allow=()):

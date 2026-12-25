@@ -1,5 +1,5 @@
 """What PatchPilot needs from macOS and Linux. On Windows nothing here is used: the other modules ask for it only where os.name is not "nt"."""
-import contextlib, ctypes, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, time
+import contextlib, ctypes, logging, os, re, shutil, socket, ssl, struct, subprocess, sys, tempfile, time
 
 MAC = sys.platform == "darwin"
 HOME = os.path.expanduser("~")
@@ -141,7 +141,7 @@ def _listeners(port):
 
 def own_ssh(address, port):
     """Does this address lead to the PC PatchPilot runs on? A virtual machine or container can answer at an address of this PC too; if an
-    ordinary user runs it, that shows. In doubt it is this PC, which is never restarted."""
+    ordinary user runs it, that shows. Otherwise it is taken for this PC, which is never restarted."""
     if MAC: return False
     from . import certs
     a = str(address).lower()
@@ -150,8 +150,7 @@ def own_ssh(address, port):
             import psutil
             if a not in {x.address.split("%")[0] for l in psutil.net_if_addrs().values() for x in l}: return False
         except ImportError: return False
-    who = _listeners(int(port or 22))
-    return not who or 0 in who
+    return 0 in _listeners(int(port or 22))
 
 
 @contextlib.contextmanager
@@ -229,7 +228,8 @@ def silence(sock, port, allow):
     raw = b"".join(struct.pack("=HBBI", op, len(code) - 2 - i if yes == "yes" else yes, no, k) for i, (op, yes, no, k) in enumerate(code))
     buf = ctypes.create_string_buffer(raw, len(raw))
     try: sock.setsockopt(socket.SOL_SOCKET, 26, struct.pack("@HP", len(code), ctypes.addressof(buf)))      # SO_ATTACH_FILTER
-    except OSError: return False
+    except OSError as e:
+        logging.getLogger("patchpilot").warning("strangers cannot be left without an answer here: %r", e); return False
     SILENT[port] = sorted(allow); return True
 
 
