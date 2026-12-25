@@ -73,7 +73,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(contains(github.event.head_commit.message, '[release]') && '[{"os":"macos-15","name":"apple-chip"},{"os":"macos-15-intel","name":"intel"}]' || '[{"os":"macos-15","name":"apple-chip"}]') }}
+        include: ${{ fromJSON(contains(github.event.head_commit.message, '[release]') && '[{"os":"macos-latest","name":"apple-chip"},{"os":"macos-15-intel","name":"intel"}]' || '[{"os":"macos-latest","name":"apple-chip"}]') }}
     name: mac-${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
@@ -86,6 +86,7 @@ jobs:
           python -m pip install -q -e . pytest pyinstaller typer pillow; wait
       - name: Tests
         id: tests
+        timeout-minutes: 5
         continue-on-error: true
         run: python -m pytest -q -rs tests/check_unix.py tests/test_v13.py tests/test_v15.py tests/test_v16.py
       - run: bash packaging/mac.sh
