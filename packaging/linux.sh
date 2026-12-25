@@ -31,7 +31,7 @@ Version: $version
 Architecture: amd64
 Maintainer: PatchPilot <noreply@localhost>
 Installed-Size: $(du -sk $d/opt | cut -f1)
-Depends: libc6 (>= 2.35), ca-certificates, libegl1, libgl1, libopengl0, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcb1, libdbus-1-3, libglib2.0-0 | libglib2.0-0t64, libasound2 | libasound2t64, libgbm1, libdrm2
+Depends: libc6 (>= 2.35), ca-certificates, libegl1, libgl1, libopengl0, libfontconfig1, libfreetype6, libx11-6, libx11-xcb1, libxcb1, libdbus-1-3, libglib2.0-0 | libglib2.0-0t64, libasound2 | libasound2t64, libgbm1, libdrm2, libwayland-server0, libwayland-client0, libwayland-cursor0, libwayland-egl1
 Recommends: xdg-utils, pkexec | policykit-1, fonts-dejavu-core
 Section: admin
 Priority: optional
