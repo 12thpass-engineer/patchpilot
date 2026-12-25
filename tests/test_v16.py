@@ -1,7 +1,7 @@
 """Tests for v0.16: what updates are for, updating by category, tokens that belong to one app, planned updates and restarts."""
 import datetime, json, os, re, shlex, ssl, subprocess, threading, time, urllib.error, urllib.request
 import pytest
-from patchpilot import backup, engine, link, mcp_server, pairing, peer, scan, schedule, sorting, ssh, vulns, windows
+from patchpilot import backup, engine, link, mcp_server, pairing, peer, scan, schedule, sorting, ssh, vulns, windows, words
 from patchpilot.vault import Vault, VaultError
 from test_v09 import ran, serve, session, v                                   # noqa: F401 (fixtures)
 from test_v13 import PW, App, controller
@@ -225,7 +225,7 @@ def test_an_app_says_hello_and_gets_its_token(ctrl):
     got = []; t = threading.Thread(target=lambda: got.append(tool(ctrl, mine))); t.start(); time.sleep(0.5); assert not got    # its first question waits for the owner
     ctrl.confirm_agent({"id": inv["id"], **ASK}); t.join(20); assert "install_updates" in got[0]
     st = ctrl.get_state(); assert st["invites"] == [] and st["agents"][0]["lock"]["key"] and "install_updates" in tool(ctrl, mine) and KEY not in json.dumps(st) + json.dumps(ctrl.v.data)
-    assert ctrl.get_state()["agents"][0]["used"]["place"].endswith("on this PC")
+    assert ctrl.get_state()["agents"][0]["used"]["place"].endswith(words.say("on this PC"))
 
     for leaked in (tok, f"{tok}.{'x' * 32}"): assert tool(ctrl, leaked) == 403                                                 # found in the chat: useless
     a = [x for x in ctrl.get_state()["alerts"] if x["about"] == "token"]; assert len(a) >= 1 and "The token of Claude Code was used" in a[0]["msg"] and "without the app's own key" in a[0]["msg"]
@@ -253,7 +253,7 @@ def test_confirming_checks_what_was_entered(ctrl):
 
 def test_who_is_who():
     here = {"where": "here", "program": "claude.exe", "key": pairing.digest(KEY)}; away = {"where": "10.0.0.8", "program": "", "key": ""}
-    assert not pairing.differs(here, dict(here)) and "belongs to claude.exe on this PC" in pairing.differs(here, dict(here, program="python.exe")) and "without the app's own key" in pairing.differs(here, dict(here, key=""))
+    assert not pairing.differs(here, dict(here)) and words.say("belongs to claude.exe on this PC") in pairing.differs(here, dict(here, program="python.exe")) and "without the app's own key" in pairing.differs(here, dict(here, key=""))
     assert "the device 10.0.0.9" in pairing.differs(away, dict(away, where="10.0.0.9")) and pairing.differs(here, dict(here, where="proxy")) and not pairing.differs(away, dict(away, key="x"))
     p = pairing.Pairing(); p.invite("k", True); assert "another device" in p.hello("k", here, {}) and p.hello("k", away, {"app": "x", "version": ""}) == "" and p.hello("k", dict(away, where="10.0.0.9"), {})
     m = {"params": {"_meta": {"io.modelcontextprotocol/clientInfo": {"name": "codex-mcp-client", "version": "<b>1"}}}}

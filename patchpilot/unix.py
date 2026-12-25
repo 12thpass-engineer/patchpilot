@@ -400,9 +400,12 @@ def answer_dialog(win):
 
     def look():
         if MAC:
-            from AppKit import NSApp
-            w = NSApp.modalWindow()
-            if w is not None: seen.append(1); w.ok_(None); w.orderOut_(None); NSApp.stopModalWithCode_(1)      # macOS ignores a program that presses its button
+            import AppKit
+            w = AppKit.NSApp.modalWindow()
+            if w is not None:                                    # macOS lets no program press the button, so the dialog is ended from outside
+                seen.append(1); AppKit.NSApp.stopModalWithCode_(1); w.orderOut_(None)
+                AppKit.NSApp.postEvent_atStart_(AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                    AppKit.NSEventTypeApplicationDefined, (0, 0), 0, 0, 0, None, 0, 0, 0), True)      # it looks only when something happens
         else:
             from qtpy.QtWidgets import QApplication
             w = QApplication.activeModalWidget()
