@@ -12,7 +12,7 @@ q=$app/_internal/PySide6/Qt
 rm -rf $q/qml $q/translations/qtwebengine_locales/[!e]*.pak $q/resources/*devtools* $q/resources/*debug*      # not used by a window that shows one page in English
 for x in Quick3D 3D Multimedia SpatialAudio TextToSpeech Charts Graphs DataVisualization Designer Location Sensors RemoteObjects Scxml StateMachine Test ShaderTools Pdf VirtualKeyboard; do rm -f $q/lib/libQt6$x*; done
 rm -rf $q/plugins/{multimedia,designer,sensors,geoservices,position,qmltooling,assetimporters,sceneparsers,geometryloaders,renderers,texttospeech,sqldrivers,virtualkeyboard}
-du -sh $app; du -a $app | sort -rn | sed -n "2,30p"; exit 0
+du -sh $app; ls $app/_internal/*.so* | xargs -n1 basename | xargs; exit 0
 fi
 
 # The tar.xz: unpack anywhere; install.sh adds it to the menu of this account

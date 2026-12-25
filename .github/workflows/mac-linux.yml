@@ -55,6 +55,7 @@ jobs:
         continue-on-error: true
         run: python tests/check_clients.py dist/PatchPilot/PatchPilot
       - run: echo "${{ steps.window.outcome }} ${{ steps.clients.outcome }}"; test "${{ steps.window.outcome }}${{ steps.clients.outcome }}" = successsuccess
+      - run: gh release view mac-linux-next > /dev/null 2>&1 || gh release create mac-linux-next --draft --title next --notes "" --target ${{ github.sha }}; gh release upload mac-linux-next window.png --clobber
       - run: bash packaging/linux.sh pack
       - name: Installed on fresh systems
         run: |

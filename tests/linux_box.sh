@@ -11,7 +11,6 @@ else
   useradd -m owner; cd /home/owner; tar xJf /pp/PatchPilot-linux.tar.xz; chown -R owner PatchPilot
   su owner -c './PatchPilot/install.sh'; rm -rf PatchPilot; app=/home/owner/.local/opt/patchpilot/PatchPilot; test -f /home/owner/.local/share/applications/PatchPilot.desktop
 fi
-missing=$(find "$(dirname $app)" -name '*.so*' -path '*platforms/libqxcb*' -exec ldd {} \; ; ldd "$(dirname $app)/_internal/PySide6/Qt/libexec/QtWebEngineProcess"); echo "$missing" | grep 'not found' || true
 cd /tmp; su owner -c "PATCHPILOT_SMOKE_OUT=/tmp/smoke-box.txt timeout 150 xvfb-run -a -s '-screen 0 1280x900x24' $app --smoke" > /tmp/out.txt 2>&1 || true
 cat /tmp/smoke-box.txt 2>/dev/null || { echo "no result"; tail -30 /tmp/out.txt; }
-echo; grep -q '^SMOKE OK' /tmp/smoke-box.txt
+echo; grep -q '^SMOKE OK' /tmp/smoke-box.txt || { grep -E 'Error|undefined|cannot open' /tmp/out.txt | sort -u | head -20; exit 1; }
