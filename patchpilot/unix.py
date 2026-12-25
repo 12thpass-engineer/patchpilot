@@ -348,7 +348,7 @@ def evaluate(win, js, timeout=15):
     got, done = [], threading.Event()
     text = "(function () { try { return JSON.stringify([(" + js + ")]); } catch (e) { return JSON.stringify({ error: String(e) }); } })()"
 
-    def answer(value, *_): got.append(value); done.set()
+    def answer(value, error=None): got.append(value); done.set()
 
     def run():
         try:
@@ -357,7 +357,7 @@ def evaluate(win, js, timeout=15):
                 BrowserView.instances[win.uid].webview.evaluateJavaScript_completionHandler_(text, answer)
             else: win.native.webview.page().runJavaScript(text, 0, answer)
         except Exception as e: got.append(json.dumps({"error": repr(e)})); done.set()
-    on_window_thread(win, run)
+    win.events.loaded.wait(20); on_window_thread(win, run)      # a question asked before the page is there would get lost
     if not done.wait(timeout): raise TimeoutError("the window does not answer")
     r = json.loads(got[0]) if got[0] else [None]                 # nothing: the page is just being loaded
     if isinstance(r, dict): raise RuntimeError(r["error"])

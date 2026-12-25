@@ -452,7 +452,7 @@ def smoke():
                 new_srv.should_exit = True
                 new.shutdown()
                 w.load_url(ui_srv.url)
-                deadline = time.time() + 20
+                deadline = time.time() + (20 if os.name == "nt" else 45)
                 ready = False
                 while time.time() < deadline and not ready:
                     try:

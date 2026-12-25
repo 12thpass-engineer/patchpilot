@@ -519,7 +519,7 @@ class Gate:
                             self.told[ip] = time.time(); log.warning("dropped a connection from %s: not on the list", ip)
                             self.v.emit("*", f"ignored a connection from {ip}: not one of the allowed addresses", "warn")
                 except (OSError, RuntimeError): conn.close()
-        self.thread = threading.Thread(target=run, daemon=True); self.thread.start()
+        t = threading.Thread(target=run, daemon=True); t.start(); self.thread = t
 
     def close(self):
         self.open = False
