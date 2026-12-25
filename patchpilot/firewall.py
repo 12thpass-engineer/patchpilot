@@ -45,7 +45,9 @@ def _names(port, allow):
 
 def status(port, allow):
     """'on': everybody else gets no answer. 'old': the rules are for another list, port or program. 'missing', or 'disabled' if the firewall is off."""
-    if os.name != "nt": return "missing"
+    if os.name != "nt":
+        from . import unix
+        return unix.firewall_status(port, allow)
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, KEY + r"\FirewallRules") as k:
@@ -80,7 +82,7 @@ REMOVE = f"$ErrorActionPreference='Stop'; Get-NetFirewallRule -Group '{GROUP}' -
 
 def apply(port, allow):
     """Set the rules for this list. Raises if they are not in force afterwards, for example because the owner answered No."""
-    if os.name != "nt": raise VaultError("This works on Windows only")
+    if os.name != "nt": return                   # Linux: the Gate does it (unix.silence); macOS: not possible
     if status(port, allow) == "on": return
     block, allowed = _names(port, allow)
     many = lambda items: ",".join(f"'{i}'" for i in items)

@@ -4,6 +4,7 @@ it does; an AI app can only propose one. Machines are done in an order that cann
 then the Proxmox hosts they run on, routers last. The PC PatchPilot runs on is never restarted."""
 import contextlib, concurrent.futures, ctypes, datetime, json, logging, os, re, socket, threading, time, uuid
 from . import certs, engine, sorting
+from .words import say
 from .vault import VaultError
 
 log = logging.getLogger("patchpilot.schedule")
@@ -102,6 +103,9 @@ def members(v, s):
 def this_pc(h):
     """Is this the PC PatchPilot runs on? Restarting it would end the work in the middle. PatchPilot only runs on Windows, so any other system
     that answers at an address of this PC is a virtual machine on it."""
+    if os.name != "nt":
+        from . import unix
+        return h["kind"] not in ("windows", "portainer", *ROUTERS) and unix.own_ssh(h["address"], h.get("port"))
     if h["kind"] != "windows": return False
     a = str(h["address"]).lower()
     if a.startswith("127.") or a in ("::1", *certs.own_names()): return True
@@ -197,6 +201,10 @@ def fail_interrupted(v):
 @contextlib.contextmanager
 def awake():
     """Keeps this PC from falling asleep meanwhile. The screen may still turn off."""
+    if os.name != "nt":
+        from . import unix
+        with unix.awake(): yield
+        return
     say = ctypes.windll.kernel32.SetThreadExecutionState if os.name == "nt" else lambda flags: None
     say(0x80000001)
     try: yield
@@ -254,7 +262,7 @@ class Planner:
             self._step(sid, s)
             v.data["runs"].append({"id": uuid.uuid4().hex[:8], "sid": sid, "name": s["name"], "t": planned, "end": planned, "how": "plan", "result": "missed", "hosts": []})
             s["last"] = {"t": planned, "result": "missed"}
-        v.alert("*", "warn", f"{s['name']} did not run on {time.strftime('%d %b at %H:%M', time.localtime(planned))}: PatchPilot was closed or locked, or this PC was asleep.", "schedule")
+        v.alert("*", "warn", say(f"{s['name']} did not run on {time.strftime('%d %b at %H:%M', time.localtime(planned))}: PatchPilot was closed or locked, or this PC was asleep."), "schedule")
         v.log(f"schedule missed: {s['name']}")
 
     def stop(self):
@@ -334,7 +342,7 @@ class Planner:
             left = engine.waiting(v.host(n), None if s["apps"] else ["system"], ["unsorted"]) if s["cats"] and "unsorted" not in s["cats"] else []
             if left: said.append(f"{sorting.text(left)} left out")
         if s["restart"] == "always" or s["restart"] == "needed" and v.host(n)["last_scan"].get("reboot_required"):
-            if this_pc(v.host(n)): said.append("restart this PC yourself, PatchPilot runs on it")
+            if this_pc(v.host(n)): said.append(say("restart this PC yourself, PatchPilot runs on it"))
             else:
                 try: restart(v, n, by)
                 except Exception as e:

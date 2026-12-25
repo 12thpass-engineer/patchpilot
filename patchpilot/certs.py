@@ -17,6 +17,9 @@ DAY = datetime.timedelta(days=1)
 
 
 def pc_name():
+    if os.name != "nt":
+        from . import unix
+        return unix.pc_name()
     return socket.gethostname().lower()
 
 
@@ -108,7 +111,10 @@ def publish(appdir, url, ca):
 
 # ---- trust on this PC (Windows certificate store of the signed-in user; Windows itself asks the user to confirm)
 def is_trusted(ca):
-    if os.name != "nt" or not ca: return False
+    if not ca: return False
+    if os.name != "nt":
+        from . import unix
+        return unix.is_trusted(ca)
     der = ssl.PEM_cert_to_DER_cert(ca)
     return any(c == der for c, _, _ in ssl.enum_certificates("ROOT"))
 
@@ -121,11 +127,17 @@ def _certutil(*args):
 
 
 def trust(ca, path):
+    if os.name != "nt":
+        from . import unix
+        return unix.trust(ca, path)
     if not is_trusted(ca): _certutil("-addstore", "Root", path)
     if not is_trusted(ca): raise VaultError("The certificate is not trusted: the Windows question was answered with No, or Windows refused it.")
 
 
 def untrust(ca):
+    if os.name != "nt":
+        from . import unix
+        return unix.untrust(ca)
     if is_trusted(ca):
         _certutil("-delstore", "Root", x509.load_pem_x509_certificate(ca.encode()).fingerprint(hashes.SHA1()).hex())
     if is_trusted(ca): raise VaultError("Windows still trusts the certificate: its question was answered with No, or an administrator installed it.")

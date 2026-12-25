@@ -7,6 +7,7 @@ From then on the token only works together with the app's own key, and only from
 token in a chat, a screenshot or a config file cannot use it, and the owner is told about the attempt.
 What this cannot stop: a program that already runs under the owner's own Windows account and takes over the app itself."""
 import hashlib, hmac, re, threading, time
+from .words import say
 
 TTL = 30 * 60                                                    # an invitation nobody has used
 WAIT_TOLD = 600                                                  # tell the owner about the same stranger once in ten minutes
@@ -43,7 +44,7 @@ def introduce(msg, agent=""):
 
 def place(who):
     """'claude.exe on this PC', 'the device 10.0.0.8'"""
-    if who["where"] == "here": return f"{who['program'] or 'an unknown program'} on this PC"
+    if who["where"] == "here": return say(f"{who['program'] or 'an unknown program'} on this PC")
     return "another device, through a proxy" if who["where"] == "proxy" else f"the device {who['where']}"
 
 
@@ -90,7 +91,7 @@ class Pairing:
                     if x and not i["hello"][k]: i["hello"][k] = x
                 return ""
             if (who["where"] != "here") != i["network"]:
-                return "this invitation is for an app on another device" if i["network"] else "this invitation is for an app on the PC that runs PatchPilot"
+                return "this invitation is for an app on another device" if i["network"] else say("this invitation is for an app on the PC that runs PatchPilot")
             i["hello"] = {**who, "app": "", "version": "", "t": int(time.time()), **about}
             return ""
 

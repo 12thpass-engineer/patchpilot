@@ -9,7 +9,7 @@ Security guarantees:
 import asyncio, base64, concurrent.futures, json, logging, mimetypes, os, re, secrets, socket, subprocess, sys, threading, time
 import urllib.parse
 from .vault import Vault, VaultError
-from . import __version__, backup, certs, engine, firewall, folders, link, mcp_server, pairing, scan, schedule, sorting, ssh, theme
+from . import __version__, backup, certs, engine, firewall, folders, link, mcp_server, pairing, scan, schedule, sorting, ssh, theme, words
 
 log = logging.getLogger("patchpilot.ui")
 
@@ -65,6 +65,9 @@ def web_dir():
 
 def link_command():
     """How an AI app on this PC starts the link (link.py)."""
+    if os.name != "nt":
+        from . import unix
+        unix.program_place()
     return (sys.executable, ["--link"]) if getattr(sys, "frozen", False) else (sys.executable, ["-m", "patchpilot.link"])
 
 
@@ -81,10 +84,11 @@ def _claude_code(tok, name="patchpilot"):
 
 def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
     """What the owner pastes into an app that cannot set itself up. remote: the app runs on another device."""
+    say = words.say
     hdr = f"Bearer {tok}"
     exe, args = link_command()
     link = json.dumps({"mcpServers": {name: {"command": exe, "args": args, "env": _env(tok)}}}, indent=2)
-    keep = " It starts PatchPilot.exe from where it is now, so do not move or rename that file."
+    keep = f" It starts {'PatchPilot.exe' if os.name == 'nt' else 'PatchPilot'} from where it is now, so do not move or rename that file."
     antigravity = "Paste into ~/.gemini/config/mcp_config.json (IDE: agent panel '...' > MCP Servers > Manage MCP Servers > View raw config), then refresh MCP servers."
     cert = f"First copy {certs.CA_FILE} to that device and let it trust the file (AI Access > Certificate > Show file). " if remote else ""
     out = {
@@ -98,7 +102,7 @@ def client_configs(url, tok, name="patchpilot", remote=False, trusted=False):
         },
         "Other / generic": {
             "hint": cert + "Any client that supports Streamable HTTP MCP servers:" if remote else
-                    "Most apps can start a program as their MCP server; use the first part then. An app that only takes an address needs the second part, and this PC must trust "
+                    say("Most apps can start a program as their MCP server; use the first part then. An app that only takes an address needs the second part, and this PC must trust ")
                     + ("PatchPilot's certificate (it does)." if trusted else "PatchPilot's certificate (AI Access > Certificate)."),
             "text": ("" if remote else f"{link}\n\n") + f"URL:      {url}\nHeader:   Authorization: {hdr}",
         },
@@ -120,7 +124,7 @@ def invitation(url, tok, until, remote=False, ca=""):
             f"The token is an invitation for one app. It works once and only until {until}; after that it belongs to you alone. Do not save it anywhere else.")
     restart = "If I have to restart you or refresh something for that, tell me exactly what to do."
     if not remote:
-        return (f"Please connect yourself to PatchPilot. It runs on this PC, looks after the updates of my machines, and is an MCP server.\n\n"
+        return (words.say("Please connect yourself to PatchPilot. It runs on this PC") + ", looks after the updates of my machines, and is an MCP server.\n\n"
                 f"1. Add it to your own MCP servers, for all projects (if there is one named patchpilot already, replace it):\n   name: patchpilot\n   command: {exe}\n   arguments: {' '.join(args)}\n{env}\n"
                 f"   In Claude Code that is: {_claude_code(tok)}\n"
                 f"2. Start it once, so that it says hello to PatchPilot. In Claude Code: claude mcp list\n   {restart}\n3. {last}")
@@ -141,6 +145,9 @@ def downloads_dir():
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
                 return os.path.expandvars(winreg.QueryValueEx(k, "{374DE290-123F-4565-9164-39C4925E467B}")[0])
         except OSError: pass
+    if os.name != "nt":
+        from . import unix
+        return unix.downloads()
     return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
@@ -326,7 +333,7 @@ class AppController:
                 "host": "app" if host == "*" else str(host),
                 "level": tag,
                 "job": job.id if job else 0,
-                "text": str(text),
+                "text": words.say(str(text)),
             })
             if len(self.logbuf) > 500:
                 self.logbuf = self.logbuf[-500:]
@@ -429,6 +436,9 @@ class AppController:
         path = os.path.join(self.appdir, certs.CA_FILE)
         if not os.path.exists(path): raise VaultError("Turn on the MCP server first")
         if os.name == "nt": subprocess.Popen(f'explorer /select,"{path}"')
+        else:
+            from . import unix
+            unix.show_file(path)
         return path
 
     def firewall_state(self):
@@ -673,6 +683,9 @@ class AppController:
 
     def show_backup(self):
         if self.last_backup and os.name == "nt": subprocess.Popen(f'explorer /select,"{self.last_backup}"')
+        elif self.last_backup:
+            from . import unix
+            unix.show_file(self.last_backup)
 
     def import_backup(self, blob, pw, mode, new_master="", given=None):
         """mode "replace" or "add". Without a vault (a new PC) this creates one in the folders given, protected by new_master."""
@@ -1496,6 +1509,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 return
             idx_path = os.path.join(assets_root, "index.html")
             html = open(idx_path, "r", encoding="utf-8").read()
+            if os.name != "nt": html = words.adapt("index.html", html)
             html = html.replace("__PP_TOKEN__", ui_token)
             await send_bytes(send, 200, html.encode("utf-8"), "text/html; charset=utf-8")
             return
@@ -1518,7 +1532,9 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 ".json": "application/json; charset=utf-8",
             }
             ctype = explicit.get(ext) or ((mimetypes.guess_type(fpath)[0] or "application/octet-stream") + "; charset=utf-8")
-            await send_bytes(send, 200, open(fpath, "rb").read(), ctype)
+            data = open(fpath, "rb").read()
+            if os.name != "nt" and rel in words.FILES: data = words.adapt(rel, data.decode("utf-8")).encode("utf-8")
+            await send_bytes(send, 200, data, ctype)
             return
 
         # Authenticated API
@@ -1820,6 +1836,9 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                 opened = hasattr(os, "startfile") and os.path.exists(ctrl.log_path)
                 if opened:
                     os.startfile(ctrl.log_path)
+                elif os.name != "nt" and os.path.exists(ctrl.log_path):
+                    from . import unix
+                    opened = unix.open_file(ctrl.log_path)
                 await send_json(send, 200, {"ok": True, "opened": opened})
                 return
 
@@ -1833,7 +1852,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
             await send_json(send, 404, {"ok": False, "error": f"Unknown endpoint: {method} {path}"})
         except VaultError as e:
             status = 423 if "locked" in str(e).lower() else 400
-            await send_json(send, status, {"ok": False, "error": str(e)})
+            await send_json(send, status, {"ok": False, "error": words.say(str(e))})
         except Exception as e:
             log.exception("UI API error on %s %s", method, path)
             await send_json(send, 500, {"ok": False, "error": f"{type(e).__name__}: {e}"})

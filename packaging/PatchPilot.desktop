@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PatchPilot
+Comment=Scan and patch the machines of your home lab
+Exec="@APP@"
+Icon=@ICON@
+Terminal=false
+Categories=System;
+StartupWMClass=PatchPilot

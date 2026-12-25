@@ -56,9 +56,12 @@ def chain(port, server):
 def program(port, server, link=False):
     """'claude.exe', or '' if this cannot be found out. link: the connection comes from PatchPilot's own bridge (link.py), so the app that
     started the bridge is meant."""
-    if os.name != "nt": return ""
-    try: names = chain(port, server)
-    except OSError: return ""
+    try:
+        if os.name == "nt": names = chain(port, server)
+        else:
+            from . import unix
+            names = unix.chain(port, server); SHELLS.update(unix.SHELLS)
+    except (OSError, ImportError): return ""
     if not names: return ""
     if not link: return names[0]
     above = list(itertools.dropwhile(lambda n: n == names[0], names))             # the bridge itself is two processes of one file

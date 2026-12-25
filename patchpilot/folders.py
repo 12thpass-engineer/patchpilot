@@ -14,6 +14,7 @@ CLOUD = ("onedrive", "dropbox", "google drive", "googledrive", "my drive", "iclo
 def clean(text):
     """The folder somebody typed, pasted or picked, as a full path. VaultError says what is wrong with it."""
     p = os.path.expandvars(str(text or "").strip().strip('"').strip())
+    if os.name != "nt": p = os.path.expanduser(p)
     if not p: raise VaultError("Enter a folder")
     if os.name == "nt":
         p = p.replace("/", "\\")
@@ -22,10 +23,10 @@ def clean(text):
         if p.startswith(("\\\\?\\", "\\\\.\\")) or not drive or not (rest.startswith("\\") or share and not rest):
             raise VaultError(r"Write the whole path, for example D:\PatchPilot")
         if re.search(r'[<>"|?*:\x00-\x1f]', rest): raise VaultError('A folder name cannot contain < > " | ? * or :')
-    elif not os.path.isabs(p): raise VaultError("Write the whole path")
+    elif not os.path.isabs(p): raise VaultError("Write the whole path. It starts with /")
     p = os.path.abspath(p)
     if p.startswith("\\\\.\\"): raise VaultError("Windows does not allow this folder name")
-    if len(p) > LONGEST: raise VaultError("This path is too long for Windows. Choose a shorter one.")
+    if len(p) > (LONGEST if os.name == "nt" else 900): raise VaultError("This path is too long for Windows. Choose a shorter one." if os.name == "nt" else "This path is too long. Choose a shorter one.")
     return p
 
 
@@ -36,7 +37,9 @@ def same(a, b):
 def kind(path):
     """What the owner should know about this place: "cloud", "network", "removable", or "" for a normal folder on this PC."""
     if any(part == c or part.startswith(c + " -") for part in re.split(r"[\\/]", path.lower()) for c in CLOUD): return "cloud"
-    if os.name != "nt": return ""
+    if os.name != "nt":
+        from . import unix
+        return "cloud" if re.search(r"/Library/(CloudStorage|Mobile Documents)(/|$)", path) else unix.kind(path)
     if path.startswith("\\\\"): return "network"
     return {2: "removable", 4: "network"}.get(ctypes.windll.kernel32.GetDriveTypeW(os.path.splitdrive(path)[0] + "\\"), "")
 

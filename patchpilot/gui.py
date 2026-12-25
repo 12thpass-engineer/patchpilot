@@ -4,7 +4,8 @@ Falls back cleanly to Microsoft Edge / Chrome --app mode (or system browser) if 
 Secrets never leave the encrypted vault and are never returned to the UI or to AI tools.
 """
 import json, logging, logging.handlers, os, re, shutil, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request, webbrowser
-from . import engine, folders, mcp_server, theme, ui_server
+from . import engine, folders, mcp_server, theme, ui_server, words
+if os.name != "nt": from . import unix
 
 APPDIR = ui_server.APPDIR
 
@@ -23,6 +24,7 @@ def setup_logging():
 
 def _launch_browser_fallback(url):
     """Fallback if pywebview/WebView2 cannot initialize: open in Edge/Chrome app mode or default browser."""
+    if os.name != "nt": return unix.open_window(url)
     candidates = [
         os.path.join(os.environ.get("ProgramFiles(x86)", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
         os.path.join(os.environ.get("ProgramFiles", ""), "Microsoft", "Edge", "Application", "msedge.exe"),
@@ -85,6 +87,7 @@ class CloseGuard:
             return False
         self._prompting = True
         try:
+            if os.name != "nt": return unix.ask(self.win, close_warning(names))
             import ctypes
             # Yes/No, warning icon, "No" preselected, in front of other windows; 7 = No
             return ctypes.windll.user32.MessageBoxW(None, close_warning(names), "PatchPilot", 0x4 | 0x30 | 0x100 | 0x10000 | 0x40000) != 7
@@ -157,11 +160,14 @@ def run_desktop():
             )
             CloseGuard(ctrl, win)
             ctrl.pick_folder = folder_picker(win)
-            webview.start()
+            webview.start(**(unix.window_options() if os.name != "nt" else {}))
         except Exception as e:
             logging.getLogger("patchpilot").warning("pywebview unavailable (%s); using browser fallback", e)
             ctrl.pick_folder = None              # a browser cannot show it, so folders are typed there
-            _run_fallback_wait_window(ui_srv.url, ctrl)
+            try: _run_fallback_wait_window(ui_srv.url, ctrl)
+            except Exception:
+                if os.name == "nt": raise
+                unix.wait_in_browser(ui_srv.url, ctrl)
     finally:
         ui_srv.should_exit = True
         ctrl.shutdown()
@@ -260,7 +266,8 @@ def _first_start_check(win, ctrl, folder):
         if not mcp_server.self_test(ctrl.srv.url, bearer, ca=ctrl.srv.ca)[0]:
             return "the invitation did not work"
         who = get("document.getElementById('gd_connect_ok') && document.getElementById('gd_connect').innerText", "the question about the app")
-        if "says hello" not in who or ".exe on this PC" not in who:
+        caller = ".exe on this PC" if os.name == "nt" else words.say(f"{unix.program_name(unix.me())} on this PC")
+        if "says hello" not in who or caller not in who:
             return f"the window does not say who is calling: {who[:200]!r}"
         click("gd_connect_ok")
         get("document.getElementById('gd_connect').innerText.indexOf('is connected') >= 0", "the confirmation")
@@ -271,7 +278,7 @@ def _first_start_check(win, ctrl, folder):
         at("PatchPilot is ready")
         if ctrl.v.locked or not os.path.isfile(os.path.join(folder, folders.VAULT)):
             return "the vault is not in the chosen folder"
-        got = _folder_dialog_check(ctrl, folder)
+        got = _folder_dialog_check(ctrl, folder) if os.name == "nt" else _unix_dialog_check(win, ctrl, folder)
         if got != "ok":
             return got
         click("gd_other")
@@ -283,6 +290,20 @@ def _first_start_check(win, ctrl, folder):
         return "Home did not open after the guide"
     except AssertionError as e:
         return str(e)
+
+
+def _unix_dialog_check(win, ctrl, folder):
+    """The same for macOS and Linux."""
+    got, opened = [], False
+    t = threading.Thread(target=lambda: got.append(ctrl.browse(folder)), daemon=True)
+    t.start()
+    end = time.time() + 15
+    while t.is_alive() and time.time() < end:
+        t.join(0.7)
+        opened = unix.answer_dialog(win) or opened
+    if got and got[0] and os.path.samefile(got[0], folder):
+        return "ok"
+    return f"the folder dialog {'gave ' + repr(got) if opened else 'did not open'}"
 
 
 def _folder_dialog_check(ctrl, folder):
@@ -317,6 +338,7 @@ def _folder_dialog_check(ctrl, folder):
 
 def _press_x(win):
     """What Windows sends when the user clicks the X, presses Alt+F4 or closes from the taskbar."""
+    if os.name != "nt": return unix.press_close(win)
     import ctypes
     from ctypes import wintypes
     ctypes.windll.user32.PostMessageW(wintypes.HWND(win.native.Handle.ToInt64()), 0x0010, 0, 0)
@@ -440,6 +462,11 @@ def smoke():
                     time.sleep(0.25)
                 if ready:
                     pages = w.evaluate_js(PAGE_CHECK)
+                    if os.name != "nt" and pages == "ok":
+                        import ssl
+                        pages = w.evaluate_js(unix.LOOK_CHECK)
+                        if len(ssl.create_default_context().get_ca_certs()) < 50: pages = "no certificates for the internet"
+                        if shot := os.environ.get("PATCHPILOT_SMOKE_SHOT"): time.sleep(1); unix.picture(w, shot)
                     closing = _close_check(w, ctrl) if pages == "ok" else "not run"
                     wv_res["ok"] = first == pages == closing == "ok"
                     wv_res["detail"] = f"first start: {first}; pages: {pages}; closing: {closing}"
@@ -455,7 +482,7 @@ def smoke():
                 except Exception:
                     pass
 
-        webview.start(check_window, win)
+        webview.start(check_window, win, **(unix.window_options() if os.name != "nt" else {}))
         wv_done.wait(10)                         # the last check closes the window itself, so let it write its result
 
         # Locked vault => MCP 503
@@ -511,6 +538,7 @@ def smoke():
 
 
 def main():
+    if os.name != "nt": unix.prepare()
     smoke() if "--smoke" in sys.argv else (setup_logging(), run_desktop())
 
 
