@@ -1,5 +1,5 @@
 """Tests for v0.15: the first start on a new PC, folders the owner chooses, moving the vault, and a vault whose drive is not there."""
-import base64, json, logging, os, re, shutil, sys, threading, time, urllib.error, urllib.request
+import base64, json, logging, os, re, select, shutil, socket, sys, threading, time, urllib.error, urllib.parse, urllib.request
 import pytest
 from patchpilot import backup, folders, link, mcp_server, theme, ui_server, vault
 from patchpilot.vault import Vault, VaultError
@@ -21,7 +21,7 @@ def new(tmp_path):
         r = urllib.request.Request(s.base_url + path, None if body is None else json.dumps(body).encode(), {"X-PP-Token": s.token})
         try: x = urllib.request.urlopen(r, timeout=40); return x.status, json.loads(x.read())
         except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
-    c.call = call
+    c.call, c.web = call, s
     yield c
     s.should_exit = True; c.shutdown()
     for h in folders._handlers(): logging.getLogger().removeHandler(h); h.close()
@@ -141,6 +141,18 @@ def test_move_that_fails_changes_nothing(new, tmp_path, monkeypatch):
     monkeypatch.setattr(vault, "AESGCM", Broken)
     assert "stays where it was" in new.call("/api/folders", {"vault": str(own)})[1]["error"]
     monkeypatch.undo(); assert not os.listdir(own); new.v.add_memory("still works"); w = Vault(old); w.unlock(PW); assert w.data["memory"] == ["still works"]
+
+
+def test_a_refusal_never_gets_lost(new):
+    """Answered before the whole request was there, the refusal of a locked window sometimes ended as a broken connection."""
+    new.call("/api/vault/create", {"passphrase": PW}); new.settings["mcp_keep"] = 60; new.lock(); assert new.app_locked; u, body = urllib.parse.urlsplit(new.web.base_url), b'{"path": "x"}'
+    for path, code in (("/api/folders/look", 423), ("/api/activity", 200)):
+        with socket.create_connection((u.hostname, u.port), timeout=10) as c:
+            c.sendall(f"POST {path} HTTP/1.1\r\nHost: {u.netloc}\r\nX-PP-Token: {new.web.token}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode())
+            assert not select.select([c], [], [], 0.4)[0], path              # no answer yet, because the rest is still missing
+            c.sendall(body); got = b""
+            while chunk := c.recv(65536): got += chunk
+            assert got.startswith(f"HTTP/1.1 {code}".encode()), got[:200]
 
 
 def test_locked_app_keeps_its_vault(new, tmp_path):

@@ -1534,6 +1534,9 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
         try:
             if method != "GET":
                 ctrl.touch()
+            # Always read the request first, also when it is refused: Windows can throw away an answer that was sent before the rest had arrived
+            big = path in ("/api/backup/inspect", "/api/backup/import")
+            body = await read_json(receive, backup.MAX_FILE * 3 // 2 if big else 2_000_000) if method in ("POST", "PUT", "PATCH") else {}
 
             if method == "GET" and path == "/api/state":
                 since = int((qs.get("since") or ["0"])[0] or 0)
@@ -1546,8 +1549,6 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
 
             if ctrl.app_locked and path not in ("/api/vault/unlock", "/api/vault/lock", "/api/settings", "/api/system/quit"):
                 raise VaultError("PatchPilot is locked")
-            big = path in ("/api/backup/inspect", "/api/backup/import")
-            body = await read_json(receive, backup.MAX_FILE * 3 // 2 if big else 2_000_000) if method in ("POST", "PUT", "PATCH") else {}
 
             # Backup. Import also works before there is a vault: that is how one moves to a new PC
             if method == "POST" and path == "/api/backup/export":
