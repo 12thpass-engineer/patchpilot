@@ -83,7 +83,7 @@ jobs:
         with: {python-version: "3.12"}
       - run: |
           npm install -g --silent @anthropic-ai/claude-code &
-          python -m pip install -q -e . pytest pyinstaller typer pillow; wait
+          python -m pip install -q --only-binary cryptography,pydantic-core,cffi,psutil -e . pytest pyinstaller typer pillow; python -m pip list | grep -i -E "crypto|pyobjc-core|pywebview|pydantic"; wait      # compiled here, they would clash with Python's own OpenSSL
       - name: Tests
         id: tests
         timeout-minutes: 5
