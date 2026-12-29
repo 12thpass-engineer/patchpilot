@@ -1031,6 +1031,8 @@ class AppController:
                     del self.v.data["hosts"][n]
                     removed.append(n)
             for s in self.v.data["schedules"].values(): s["hosts"] = [n for n in s["hosts"] if n not in removed]
+            for a in self.v.data["agents"].values():       # another machine may get the same name later; apps must not be let onto that one unasked
+                if a["hosts"] != "*": a["hosts"] = [n for n in a["hosts"] if n not in removed]
         if removed:
             with self._lock:
                 for n in removed:
@@ -1374,9 +1376,16 @@ class AppController:
             raise VaultError("Unknown AI app token")
         self.v.set_policy(key, policy)
 
-    def set_agent_perms(self, key: str, perms: dict):
+    def set_agent_perms(self, key: str, perms: dict, hosts=None):
+        """What an app may do and, if hosts is given, on which machines ("*" or a list of names). Either both are changed or nothing."""
         self.require_unlocked()
-        return self.v.set_perms(key, perms)
+        with self.v.lock:
+            scope = None if hosts is None else self._scope(hosts)
+            p = self.v.set_perms(key, perms); a = self.v.data["agents"][key]
+            if scope is not None and scope != a["hosts"]:
+                a["hosts"] = scope
+                self.v.log(f"agent {a['name']} may use: {'all machines' if scope == '*' else ', '.join(scope)}")
+        return p
 
     def check_access(self, name: str):
         self.require_unlocked()
@@ -1759,7 +1768,7 @@ def build_asgi(ctrl: AppController, ui_token: str, port: int):
                     return
                 if method == "PUT" and rest.endswith("/perms"):
                     key = urllib.parse.unquote(rest[:-len("/perms")])
-                    ctrl.set_agent_perms(key, body.get("perms") or {})
+                    ctrl.set_agent_perms(key, body.get("perms") or {}, body.get("hosts"))
                     await send_json(send, 200, {"ok": True, "state": ctrl.get_state()})
                     return
                 if method == "DELETE":

@@ -3154,6 +3154,28 @@
     if (only || callers().length) draw(); else invite();
   }
 
+  // Which machines an app may use: when it says hello, and later under Permissions. now: "*" or the names it has.
+  function machineChoice(pre, now) {
+    const all = now === "*";
+    return `
+      <fieldset class="fieldset">
+        <legend class="field-label">Machines it may use</legend>
+        <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="all" ${all ? "checked" : ""} /><span>All machines, including ones you add later</span></label>
+        <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="some" ${all ? "" : "checked"} /><span>Only the ones I choose</span></label>
+        <div id="${pre}_hosts" class="pick-list ${all ? "hidden" : ""}">
+          ${(ui.state?.hosts || []).map((x) => `<label class="checkbox-label" ${x.parent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" value="${esc(x.name)}" ${!all && now.includes(x.name) ? "checked" : ""} /><span>${esc(x.name)}</span></label>`).join("")}
+        </div>
+      </fieldset>`;
+  }
+
+  // Returns a function that gives the choice: "*" or a list of names
+  function wireMachineChoice(pre, onChange) {
+    const some = () => document.querySelector(`input[name="${pre}_scope"]:checked`)?.value === "some", list = $(`${pre}_hosts`);
+    document.querySelectorAll(`input[name="${pre}_scope"]`).forEach((r) => r.addEventListener("change", () => { list.classList.toggle("hidden", !some()); onChange(); }));
+    list?.addEventListener("change", onChange);
+    return () => (some() ? [...list.querySelectorAll("input:checked")].map((c) => c.value) : "*");
+  }
+
   // Who says hello, and the owner's decision
   function helloHtml(pre, i) {
     const hosts = ui.state?.hosts || [], h = i.hello;
@@ -3184,15 +3206,8 @@
           </select>
           <div id="${pre}_perms" class="hidden" style="margin-top:8px;"></div>
         </div>
-        ${hosts.length ? `
-          <fieldset class="fieldset">
-            <legend class="field-label">Machines it may use</legend>
-            <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="all" checked /><span>All machines, including ones you add later</span></label>
-            <label class="checkbox-label"><input type="radio" name="${pre}_scope" value="some" /><span>Only the ones I choose</span></label>
-            <div id="${pre}_hosts" class="pick-list hidden">
-              ${hosts.map((x) => `<label class="checkbox-label" ${x.parent ? 'style="padding-left:22px;"' : ""}><input type="checkbox" value="${esc(x.name)}" /><span>${esc(x.name)}</span></label>`).join("")}
-            </div>
-          </fieldset>` : `<p class="row-sub">It may use every machine you add.</p>`}
+        ${hosts.length ? machineChoice(pre, "*") : `<p class="row-sub">It may use every machine you add.</p>`}
+        <p class="row-sub">You can change its machines and permissions later under AI Access.</p>
         <div id="${pre}_risk" class="caution-box hidden" role="alert"></div>
         <div id="${pre}_err" class="field-err hidden" role="alert"></div>
         <div class="btn-row" style="justify-content:space-between;">
@@ -3205,7 +3220,7 @@
   function wireHello(pre, i, done) {
     const f = (x) => $(`${pre}_${x}`);
     const fail = (msg) => { f("err").textContent = msg; f("err").classList.toggle("hidden", !msg); };
-    const some = () => document.querySelector(`input[name="${pre}_scope"]:checked`)?.value === "some";
+    const machines = wireMachineChoice(pre, () => fail(""));
     let custom = null, armed = false;
     const chosen = () => ({ ...(f("policy").value === "custom" ? custom : PRESETS[f("policy").value]), network: i.network });
     // Whatever goes beyond "ask me first" is said in plain words, and needs a second click
@@ -3216,7 +3231,6 @@
       f("risk").innerHTML = risks.map((r) => `<div>${esc(r)}</div>`).join("");
       f("risk").classList.toggle("hidden", !risks.length);
     };
-    document.querySelectorAll(`input[name="${pre}_scope"]`).forEach((r) => r.addEventListener("change", () => { f("hosts").classList.toggle("hidden", !some()); fail(""); }));
     f("policy").addEventListener("change", () => {
       const own = f("policy").value === "custom";
       if (own && !custom) custom = permEditor(`${pre}_perms`, { ...PRESETS.approve, network: i.network }, { network: false, onChange: calm });
@@ -3230,7 +3244,7 @@
     f("form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = f("name").value.trim(), days = Number(f("days").value), perms = chosen();
-      const hosts = some() ? [...f("hosts").querySelectorAll("input:checked")].map((c) => c.value) : "*";
+      const hosts = machines();
       fail("");
       if (!name) { fieldError(`${pre}_name`, "Give this app a name."); f("name").focus(); return; }
       if (!Number.isInteger(days) || days < 1 || days > 365) { fieldError(`${pre}_days`, "Enter 1 to 365 days."); f("days").focus(); return; }
@@ -4326,32 +4340,36 @@
       let armed = false, changed = false;
       openModal(
         `Permissions of ${agent.name}`,
-        `${agent.hosts === "*" ? "Applies to all machines" : `Applies to ${agent.hosts.join(", ")}`}. Changes work at once, also for a connected app.`,
+        "Which machines it may use and what it may do there. Changes work at once, also for a connected app.",
         `
           <div class="form-stack">
+            ${(ui.state.hosts || []).length ? machineChoice("perm", agent.hosts) : ""}
             <div id="permBox"></div>
             <div id="permMsg" role="status"></div>
             <div class="btn-row" style="justify-content:flex-end;">
               <button id="permCancel" class="btn">Cancel</button>
-              <button id="permSave" class="btn-acc">Save permissions</button>
+              <button id="permSave" class="btn-acc">Save</button>
             </div>
           </div>
         `,
-        () => (changed ? "Close without saving? The permissions stay as they were." : "")
+        () => (changed ? "Close without saving? Its machines and permissions stay as they were." : "")
       );
       const old = permRisks(agent.perms);
-      const p = permEditor("permBox", agent.perms, { onChange: () => { changed = true; armed = false; $("permSave").textContent = "Save permissions"; } });
+      const touched = () => { changed = true; armed = false; $("permSave").textContent = "Save"; $("permMsg").textContent = ""; };
+      const p = permEditor("permBox", agent.perms, { onChange: touched }), machines = $("perm_hosts") ? wireMachineChoice("perm", touched) : () => undefined;
       $("permCancel").addEventListener("click", requestCloseModal);
       $("permSave").addEventListener("click", async () => {
+        const hosts = machines();
+        if (hosts && !hosts.length) { $("permMsg").innerHTML = resultBox(false, "Choose at least one machine, or pick All machines. To shut the app out, revoke it."); return; }
         if (permRisks(p).some((r) => !old.includes(r)) && !armed) {
           armed = true;
           $("permSave").textContent = "Yes, allow this";
           return;
         }
         try {
-          await withBusy($("permSave"), "Saving…", () => api("PUT", `/api/agents/${encodeURIComponent(key)}/perms`, { perms: p }));
+          await withBusy($("permSave"), "Saving…", () => api("PUT", `/api/agents/${encodeURIComponent(key)}/perms`, { perms: p, hosts }));
           closeModal();
-          toast(`Permissions of ${agent.name} saved`);
+          toast(`Saved for ${agent.name}`);
         } catch (ex) {
           if ($("permMsg")) $("permMsg").innerHTML = resultBox(false, ex.message);
         }
