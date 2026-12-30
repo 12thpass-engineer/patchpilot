@@ -1,7 +1,7 @@
 """Tests for v0.16: what updates are for, updating by category, tokens that belong to one app, planned updates and restarts."""
 import datetime, json, os, re, shlex, ssl, subprocess, threading, time, urllib.error, urllib.request
 import pytest
-from patchpilot import backup, engine, link, mcp_server, pairing, peer, scan, schedule, sorting, ssh, vulns, windows, words
+from patchpilot import backup, engine, link, mcp_server, pairing, peer, scan, schedule, sorting, ssh, ui_server, vulns, windows, words
 from patchpilot.vault import Vault, VaultError
 from test_v09 import ran, serve, session, v                                   # noqa: F401 (fixtures)
 from test_v13 import PW, App, controller
@@ -249,6 +249,27 @@ def test_confirming_checks_what_was_entered(ctrl):
         with pytest.raises(VaultError): ctrl.confirm_agent({"id": inv["id"], **ASK, **bad})
     ctrl.confirm_agent({"id": inv["id"], **ASK, "perms": {"network": True}, "hosts": ["pve"]})
     a = ctrl.v.data["agents"][inv["id"]]; assert a["hosts"] == ["pve"] and a["perms"]["network"] is False and a["lock"]["key"] == ""     # an app on this PC stays on this PC
+
+
+def test_the_machines_of_an_app_can_be_changed_later(ctrl):
+    ctrl.v.add_host("nas", "10.0.0.9", "debian", "root", password="x"); inv = ctrl.invite_agent(); mine = f"{token(inv)}.{KEY}"; rpc(ctrl, mine)
+    ctrl.confirm_agent({"id": inv["id"], **ASK, "hosts": ["pve"]}); a = ctrl.v.data["agents"][inv["id"]]; seen = lambda: json.dumps(rpc(ctrl, mine, "tools/call", name="list_hosts", arguments={}))
+    assert "pve" in seen() and "nas" not in seen()
+    s = ui_server.serve_ui_in_thread(ctrl); assert ui_server.wait_ui_ready(s)
+    def put(**body):
+        r = urllib.request.Request(f"{s.base_url}/api/agents/{inv['id']}/perms", json.dumps(body).encode(), {"X-PP-Token": s.token}, method="PUT")
+        try: return urllib.request.urlopen(r, timeout=20).status
+        except urllib.error.HTTPError as e: return e.code
+    try:
+        assert put(perms={"patch": "auto"}, hosts=["nas"]) == 200 and "nas" in seen() and "pve" not in seen() and a["perms"]["patch"] == "auto"      # at once, with the same token
+        assert put(perms={}, hosts=["pve", "nas"]) == 200 and "nas" in seen() and "pve" in seen()
+        for bad in ([], ["gone"], "nas", {}): assert put(perms={"patch": "off"}, hosts=bad) == 400
+        assert put(perms={"patch": "bad"}, hosts="*") == 400 and a["hosts"] == ["pve", "nas"] and a["perms"]["patch"] == "auto"                    # all or nothing
+        assert put(perms={"patch": "ask"}) == 200 and a["hosts"] == ["pve", "nas"]                                                                    # not mentioned: unchanged
+        ctrl.remove_hosts(["nas"]); ctrl.v.add_host("nas", "10.0.0.99", "debian", "root", password="x"); assert a["hosts"] == ["pve"] and "nas" not in seen()
+        ctrl.remove_hosts(["pve"]); assert a["hosts"] == [] and "nas" not in seen()                                                               # none left is not "all"
+        assert put(perms={}, hosts="*") == 200 and "nas" in seen()
+    finally: s.should_exit = True
 
 
 def test_who_is_who():

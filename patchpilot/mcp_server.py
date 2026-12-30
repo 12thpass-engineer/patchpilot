@@ -70,7 +70,7 @@ def build(v, host="127.0.0.1", port=DEFAULT_PORT):
         return a["hosts"] == "*" or name in a["hosts"]
 
     def allowed(name):
-        if not in_scope(name): raise VaultError(f"host '{name}' not permitted for this agent")
+        if not in_scope(name): raise VaultError(f"host '{name}' not permitted for this agent. The owner can add it in PatchPilot under AI Access > Permissions.")
 
     def visible():
         return [n for n in v.data["hosts"] if in_scope(n)]
