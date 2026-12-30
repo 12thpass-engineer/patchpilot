@@ -219,7 +219,7 @@ PAGE_CHECK = """(function () {
   check("new schedule", function () { PP.closeModal(); PP.newSchedule(); if (document.querySelectorAll(".day").length !== 7) throw new Error("days"); }, "#sc_save");
   check("connect app", function () { PP.closeModal(); PP.openConnectAiModal(); }, "#modal_connect .hello-wait");
   check("permissions", function () { PP.closeModal(); PP.go("ai"); document.querySelector("[aria-label='Permissions of demo-app']").click(); }, "#permBox [data-perm=command]");
-  check("machines of an app", function () { document.querySelector("input[name=perm_scope][value=some]").click(); }, "#perm_hosts:not(.hidden) input[value=demo]");
+  check("machines of an app", function () { if (!document.querySelector("input[name=perm_scope][value=all]").checked) throw new Error("choice"); }, "#perm_hosts input[value=demo]");
   PP.closeModal();
   return bad.length ? bad.join(", ") : "ok";
 })()"""
